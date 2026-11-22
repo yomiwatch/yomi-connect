@@ -1,0 +1,123 @@
+package pairing
+
+import (
+	"sync"
+	"testing"
+	"time"
+)
+
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *clock) add(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+func newM() (*Manager, *clock) {
+	c := &clock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	return New(c.now), c
+}
+
+func TestStartPending(t *testing.T) {
+	m, c := newM()
+	code, tok, exp := m.Start()
+	if len(code) != 6 || tok == "" || !exp.Equal(c.now().Add(10*time.Minute)) {
+		t.Fatalf("bad start: %q %q %v", code, tok, exp)
+	}
+	if _, err := m.Poll(tok); err != ErrPending {
+		t.Fatalf("want ErrPending, got %v", err)
+	}
+}
+
+func TestClaimThenPoll(t *testing.T) {
+	m, _ := newM()
+	code, tok, _ := m.Start()
+	if err := m.Claim(code, "https://a.s.yomi.watch"); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := m.Poll(tok); err != nil || u != "https://a.s.yomi.watch" {
+		t.Fatalf("got %q %v", u, err)
+	}
+	if err := m.Claim(code, "https://b"); err != ErrClaimed {
+		t.Fatalf("want ErrClaimed, got %v", err)
+	}
+}
+
+func TestClaimUnknownAndExpired(t *testing.T) {
+	m, c := newM()
+	if err := m.Claim("ZZZZZZ", "x"); err != ErrUnknown {
+		t.Fatalf("got %v", err)
+	}
+	code, tok, _ := m.Start()
+	c.add(10*time.Minute + time.Second)
+	if err := m.Claim(code, "x"); err != ErrExpired {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := m.Poll(tok); err != ErrExpired {
+		t.Fatalf("poll got %v", err)
+	}
+	c.add(11 * time.Minute)
+	if _, err := m.Poll(tok); err != ErrUnknown {
+		t.Fatalf("late poll got %v", err)
+	}
+}
+
+func TestPollUnknown(t *testing.T) {
+	m, _ := newM()
+	if _, err := m.Poll("nope"); err != ErrUnknown {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestPollWindowAfterSuccess(t *testing.T) {
+	m, c := newM()
+	code, tok, _ := m.Start()
+	m.Claim(code, "https://a")
+	c.add(5 * time.Minute)
+	m.Poll(tok)
+	c.add(59 * time.Second)
+	if u, err := m.Poll(tok); err != nil || u != "https://a" {
+		t.Fatalf("within window: %q %v", u, err)
+	}
+	c.add(2 * time.Second)
+	if _, err := m.Poll(tok); err != ErrUnknown {
+		t.Fatalf("after window: %v", err)
+	}
+}
+
+func TestClaimedPastExpiryStillPolls(t *testing.T) {
+	m, c := newM()
+	code, tok, _ := m.Start()
+	m.Claim(code, "https://a")
+	c.add(15 * time.Minute)
+	if u, err := m.Poll(tok); err != nil || u != "https://a" {
+		t.Fatalf("got %q %v", u, err)
+	}
+}
+
+func TestConcurrentStartsUnique(t *testing.T) {
+	m, _ := newM()
+	const n = 500
+	codes := make([]string, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			codes[i], _, _ = m.Start()
+		}(i)
+	}
+	wg.Wait()
+	seen := map[string]bool{}
+	for _, c := range codes {
+		if seen[c] {
+			t.Fatalf("duplicate %s", c)
+		}
+		seen[c] = true
+	}
+}
