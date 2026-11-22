@@ -59,7 +59,7 @@ export CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ZONE_ID=... TMDB_KEY=...
 docker compose up -d --build
 ```
 
-Het compose-netwerk heeft een vast subnet (`172.30.0.0/24`); dat staat in `YOMI_CONNECT_TRUSTED_PROXIES`, zodat het echte client-IP uit `X-Forwarded-For` van Caddy gebruikt wordt voor rate limits. De database staat in het volume `data`. Zorg dat `connect.yomi.watch` naar de host wijst en poort 80/443 open staan.
+Het compose-netwerk heeft een vast subnet (`172.30.0.0/24`); dat staat in `YOMI_CONNECT_TRUSTED_PROXIES`, zodat het echte client-IP uit `X-Forwarded-For` van Caddy gebruikt wordt voor rate limits. De database staat in het volume `data`. Let op: als de host poort 443 via IPv6 of Docker's userland proxy bereikbaar maakt, ziet Caddy mogelijk een gateway-IP in plaats van het client-IP (dat raakt de limieten per IP); publiceer de poorten zo dat het echte client-IP Caddy bereikt. Zorg dat `connect.yomi.watch` naar de host wijst en poort 80/443 open staan.
 
 ## DNS-provider instellen
 
