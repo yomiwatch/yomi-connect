@@ -1,4 +1,4 @@
-module github.com/flowan/yomi-connect
+module github.com/yomiwatch/yomi-connect
 
 go 1.27.4
 

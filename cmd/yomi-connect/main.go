@@ -11,10 +11,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/flowan/yomi-connect/internal/api"
-	"github.com/flowan/yomi-connect/internal/dns"
-	"github.com/flowan/yomi-connect/internal/pairing"
-	"github.com/flowan/yomi-connect/internal/store"
+	"github.com/yomiwatch/yomi-connect/internal/api"
+	"github.com/yomiwatch/yomi-connect/internal/dns"
+	"github.com/yomiwatch/yomi-connect/internal/pairing"
+	"github.com/yomiwatch/yomi-connect/internal/store"
 )
 
 func main() {

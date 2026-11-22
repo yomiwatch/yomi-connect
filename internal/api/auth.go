@@ -8,8 +8,8 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/flowan/yomi-connect/internal/store"
-	"github.com/flowan/yomi-connect/protocol"
+	"github.com/yomiwatch/yomi-connect/internal/store"
+	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 const maxBody = 64 << 10

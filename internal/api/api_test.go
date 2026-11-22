@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/flowan/yomi-connect/client"
-	"github.com/flowan/yomi-connect/internal/api"
-	"github.com/flowan/yomi-connect/internal/dns"
-	"github.com/flowan/yomi-connect/internal/ids"
-	"github.com/flowan/yomi-connect/internal/pairing"
-	"github.com/flowan/yomi-connect/internal/store"
-	"github.com/flowan/yomi-connect/protocol"
+	"github.com/yomiwatch/yomi-connect/client"
+	"github.com/yomiwatch/yomi-connect/internal/api"
+	"github.com/yomiwatch/yomi-connect/internal/dns"
+	"github.com/yomiwatch/yomi-connect/internal/ids"
+	"github.com/yomiwatch/yomi-connect/internal/pairing"
+	"github.com/yomiwatch/yomi-connect/internal/store"
+	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 const zone = "s.yomi.watch"
@@ -70,7 +70,7 @@ func newEnvFull(t *testing.T, d dns.Provider, mod func(*api.Config), pmod func(*
 	cfg := api.Config{
 		Zone:           zone,
 		TMDBKey:        "tmdb-secret",
-		AllowedOrigins: []string{"https://flowan.github.io"},
+		AllowedOrigins: []string{"https://yomiwatch.github.io"},
 		Now:            clk.Now,
 	}
 	if mod != nil {
@@ -443,7 +443,7 @@ func TestPairCORS(t *testing.T) {
 	e := newEnv(t)
 	for _, path := range []string{"/v1/pair", "/v1/pair/sometoken"} {
 		req, _ := http.NewRequest("OPTIONS", e.srv.URL+path, nil)
-		req.Header.Set("Origin", "https://flowan.github.io")
+		req.Header.Set("Origin", "https://yomiwatch.github.io")
 		req.Header.Set("Access-Control-Request-Method", "POST")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -453,7 +453,7 @@ func TestPairCORS(t *testing.T) {
 		if resp.StatusCode/100 != 2 {
 			t.Fatalf("%s preflight: %d", path, resp.StatusCode)
 		}
-		if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://flowan.github.io" {
+		if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://yomiwatch.github.io" {
 			t.Fatalf("%s: Access-Control-Allow-Origin = %q", path, got)
 		}
 		if !strings.Contains(resp.Header.Get("Access-Control-Allow-Methods"), "POST") {
@@ -462,13 +462,13 @@ func TestPairCORS(t *testing.T) {
 	}
 	// A real POST gets the header too.
 	req, _ := http.NewRequest("POST", e.srv.URL+"/v1/pair", nil)
-	req.Header.Set("Origin", "https://flowan.github.io")
+	req.Header.Set("Origin", "https://yomiwatch.github.io")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.Header.Get("Access-Control-Allow-Origin") != "https://flowan.github.io" {
+	if resp.Header.Get("Access-Control-Allow-Origin") != "https://yomiwatch.github.io" {
 		t.Fatal("POST /v1/pair without CORS header")
 	}
 	// Unknown origin: no header.
@@ -484,7 +484,7 @@ func TestPairCORS(t *testing.T) {
 	}
 	// Other endpoints: no CORS.
 	req, _ = http.NewRequest("POST", e.srv.URL+"/v1/servers", strings.NewReader("{}"))
-	req.Header.Set("Origin", "https://flowan.github.io")
+	req.Header.Set("Origin", "https://yomiwatch.github.io")
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

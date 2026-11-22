@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/flowan/yomi-connect/client"
-	"github.com/flowan/yomi-connect/protocol"
+	"github.com/yomiwatch/yomi-connect/client"
+	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 func newClient(t *testing.T, h http.HandlerFunc) *client.Client {

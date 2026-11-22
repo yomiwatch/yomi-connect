@@ -2,9 +2,9 @@
 
 Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a code and gives every server its own address `<id>.s.yomi.watch` with a valid certificate. **No video ever passes through this service**: it only manages pairing codes, DNS records (A records pointing to private IPv4 addresses) and ACME DNS-01 challenges.
 
-- Design (central document): [yomi-server/docs/superpowers/specs/2026-11-21-yomi-design.md](https://github.com/flowan/yomi-server/blob/main/docs/superpowers/specs/2026-11-21-yomi-design.md)
-- Server: [yomi-server](https://github.com/flowan/yomi-server)
-- TV app: [yomi-app](https://github.com/flowan/yomi-app)
+- Design (central document): [yomi-server/docs/superpowers/specs/2026-11-21-yomi-design.md](https://github.com/yomiwatch/yomi-server/blob/main/docs/superpowers/specs/2026-11-21-yomi-design.md)
+- Server: [yomi-server](https://github.com/yomiwatch/yomi-server)
+- TV app: [yomi-app](https://github.com/yomiwatch/yomi-app)
 
 ## Routes
 
@@ -147,4 +147,4 @@ Because all servers live under `s.yomi.watch`, request that `s.yomi.watch` be ad
 
 ## Client package
 
-`github.com/flowan/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `SetAddress`, `SetCustomURL`, `SetChallenge`, `ClearChallenge`, `ClaimPairing` and `Config`. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The shared types and signing live in `protocol`.
+`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `SetAddress`, `SetCustomURL`, `SetChallenge`, `ClearChallenge`, `ClaimPairing` and `Config`. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The shared types and signing live in `protocol`.

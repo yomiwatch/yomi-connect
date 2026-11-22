@@ -11,12 +11,12 @@ import (
 	"slices"
 	"time"
 
-	"github.com/flowan/yomi-connect/internal/dns"
-	"github.com/flowan/yomi-connect/internal/ids"
-	"github.com/flowan/yomi-connect/internal/pairing"
-	"github.com/flowan/yomi-connect/internal/ratelimit"
-	"github.com/flowan/yomi-connect/internal/store"
-	"github.com/flowan/yomi-connect/protocol"
+	"github.com/yomiwatch/yomi-connect/internal/dns"
+	"github.com/yomiwatch/yomi-connect/internal/ids"
+	"github.com/yomiwatch/yomi-connect/internal/pairing"
+	"github.com/yomiwatch/yomi-connect/internal/ratelimit"
+	"github.com/yomiwatch/yomi-connect/internal/store"
+	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 // Config configures the API.

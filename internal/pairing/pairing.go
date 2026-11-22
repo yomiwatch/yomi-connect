@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/flowan/yomi-connect/internal/ids"
+	"github.com/yomiwatch/yomi-connect/internal/ids"
 )
 
 const (

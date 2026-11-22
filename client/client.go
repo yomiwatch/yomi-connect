@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/flowan/yomi-connect/protocol"
+	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 // Error is an error response from the service.

@@ -4,7 +4,7 @@
 
 **Goal:** The Yomi pairing service: servers register with their own key pair, get an address `<id>.s.yomi.watch` that points to their LAN IP, can set DNS-01 records for Let's Encrypt, and TVs pair with a server using a 6-character code. Plus a Go client package used by `yomi-server`.
 
-**Architecture:** One Go module `github.com/flowan/yomi-connect`. Public packages `protocol` (types, signing/verification, validation) and `client` (used by yomi-server). Internal packages for storage (SQLite), DNS (interface + memory + Cloudflare), pairing codes (in memory), rate limiting and the HTTP API. `cmd/yomi-connect` starts the service; it runs behind Caddy (TLS via Let's Encrypt) at `https://connect.yomi.watch`.
+**Architecture:** One Go module `github.com/yomiwatch/yomi-connect`. Public packages `protocol` (types, signing/verification, validation) and `client` (used by yomi-server). Internal packages for storage (SQLite), DNS (interface + memory + Cloudflare), pairing codes (in memory), rate limiting and the HTTP API. `cmd/yomi-connect` starts the service; it runs behind Caddy (TLS via Let's Encrypt) at `https://connect.yomi.watch`.
 
 **Tech Stack:** Go ≥ 1.23 (`net/http` ServeMux with method patterns, `crypto/ed25519`, `log/slog`), `modernc.org/sqlite` (pure Go), Cloudflare API v4 via `net/http` (no SDK). No other dependencies.
 
@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Module: `github.com/flowan/yomi-connect`; Go ≥ 1.23; only external dependency: `modernc.org/sqlite`.
+- Module: `github.com/yomiwatch/yomi-connect`; Go ≥ 1.23; only external dependency: `modernc.org/sqlite`.
 - **No video ever** passes through this service.
 - Server addresses: `<id>.s.yomi.watch`; `id` = 10 characters from `abcdefghijkmnpqrstuvwxyz23456789` (lower case, without `l`, `o`, `0`, `1`). The zone (`s.yomi.watch`) comes from configuration.
 - DNS A records only to **private IPv4**: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. Everything else (public, loopback, link-local, IPv6) → 400.
@@ -36,7 +36,7 @@
 ### Task 0: Preparation
 
 - [ ] **Step 1:** Update Go: `brew upgrade go`; Expected: `go version` ≥ `go1.23`.
-- [ ] **Step 2:** In `/Users/jesse/dev/yomi/yomi-connect`: `go mod init github.com/flowan/yomi-connect`, `.gitignore` with `/yomi-connect` and `*.db`.
+- [ ] **Step 2:** In `/Users/jesse/dev/yomi/yomi-connect`: `go mod init github.com/yomiwatch/yomi-connect`, `.gitignore` with `/yomi-connect` and `*.db`.
 - [ ] **Step 3:** Owner (no code): DNS for `yomi.watch` at a provider with an API; for Cloudflare an API token with *Zone → DNS → Edit* for that zone, plus the zone ID. Later: Public Suffix List request for `s.yomi.watch` (see spec).
 - [ ] **Step 4: Commit** `git add -A && git commit -m "Go module"`
 
@@ -190,7 +190,7 @@ Auth middleware: `ParseAuth`, look up the server (unknown → 401), id in header
   - `TestSignatureFromOtherServer`: client A signs a request for server B's path → 403; wrong key → 401; clock +301 s → 401.
   - `TestPairingFlow`: TV `POST /v1/pair` (plain `http.Post`) → server `ClaimPairing` (the real code in "k7p 4qx" style, lower case with a space) → TV `GET /v1/pair/{token}` → 200 with `https://<id>.s.yomi.watch:8443`.
   - `TestClaimWithoutAddress` → 409; `TestClaimTwice` → 409; `TestClaimExpired` (clock +11 min) → 410; `TestPollUnknown` → 404.
-  - `TestPairCORS`: `OPTIONS /v1/pair` with `Origin: https://flowan.github.io` → `Access-Control-Allow-Origin` present.
+  - `TestPairCORS`: `OPTIONS /v1/pair` with `Origin: https://yomiwatch.github.io` → `Access-Control-Allow-Origin` present.
   - `TestRegisterRateLimit`: 6th registration from the same IP within the hour → 429.
   - `TestACMEChallenge`: set → TXT present; clear → gone.
   - `TestConfigReturnsTMDBKey`.
