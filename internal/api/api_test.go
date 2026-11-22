@@ -69,7 +69,7 @@ func newEnvFull(t *testing.T, d dns.Provider, mod func(*api.Config), pmod func(*
 	clk := &clock{t: time.Now()}
 	cfg := api.Config{
 		Zone:           zone,
-		TMDBKey:        "tmdb-geheim",
+		TMDBKey:        "tmdb-secret",
 		AllowedOrigins: []string{"https://flowan.github.io"},
 		Now:            clk.Now,
 	}
@@ -101,7 +101,7 @@ func newKey(t *testing.T) ed25519.PrivateKey {
 	return priv
 }
 
-// register geeft een geregistreerde client die de nepklok gebruikt.
+// register returns a registered client that uses the fake clock.
 func (e *env) register(t *testing.T) *client.Client {
 	t.Helper()
 	c := client.New(e.srv.URL, newKey(t), "")
@@ -116,17 +116,31 @@ func (e *env) register(t *testing.T) *client.Client {
 	return c
 }
 
-func wantStatus(t *testing.T, err error, status int) {
+// wantError checks that err is a *client.Error with the given status and code
+// and a non-empty message.
+func wantError(t *testing.T, err error, status int, code string) {
 	t.Helper()
 	var ce *client.Error
 	if !errors.As(err, &ce) {
-		t.Fatalf("verwachtte *client.Error met status %d, kreeg %v", status, err)
+		t.Fatalf("expected *client.Error with status %d, got %v", status, err)
 	}
-	if ce.Status != status {
-		t.Fatalf("status %d (%q), verwachtte %d", ce.Status, ce.Fout, status)
+	if ce.Status != status || ce.Code != code {
+		t.Fatalf("got %d %s (%q), expected %d %s", ce.Status, ce.Code, ce.Message, status, code)
 	}
-	if ce.Fout == "" {
-		t.Fatalf("lege foutmelding bij status %d", status)
+	if ce.Message == "" {
+		t.Fatalf("empty error message for status %d", status)
+	}
+}
+
+// readError decodes an error response body and checks the status and code.
+func readError(t *testing.T, resp *http.Response, status int, code string) {
+	t.Helper()
+	var er protocol.ErrorResponse
+	if err := json.NewDecoder(resp.Body).Decode(&er); err != nil {
+		t.Fatalf("status %d: decoding error body: %v", resp.StatusCode, err)
+	}
+	if resp.StatusCode != status || er.Code != code || er.Message == "" {
+		t.Fatalf("got %d %+v, expected %d %s", resp.StatusCode, er, status, code)
 	}
 }
 
@@ -139,38 +153,39 @@ func TestRegisterAndSetAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := e.mem.A(c.ID + "." + zone); got != "192.168.2.6" {
-		t.Fatalf("A-record = %q", got)
+		t.Fatalf("A record = %q", got)
 	}
 	srv, err := e.st.GetServer(ctx, c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if srv.LANIP != "192.168.2.6" || srv.Port != 8443 {
-		t.Fatalf("opgeslagen: %+v", srv)
+		t.Fatalf("stored: %+v", srv)
 	}
 }
 
 func TestSetCustomURL(t *testing.T) {
 	e := newEnv(t)
 	c := e.register(t)
-	if err := c.SetCustomURL(ctx, "https://media.mijndomein.nl"); err != nil {
+	if err := c.SetCustomURL(ctx, "https://media.mydomain.example"); err != nil {
 		t.Fatal(err)
 	}
 	srv, _ := e.st.GetServer(ctx, c.ID)
-	if srv.CustomURL != "https://media.mijndomein.nl" {
-		t.Fatalf("opgeslagen: %+v", srv)
+	if srv.CustomURL != "https://media.mydomain.example" {
+		t.Fatalf("stored: %+v", srv)
 	}
-	wantStatus(t, c.SetCustomURL(ctx, "https://abc.s.yomi.watch"), 400)
-	wantStatus(t, c.SetCustomURL(ctx, "http://media.mijndomein.nl"), 400)
+	wantError(t, c.SetCustomURL(ctx, "https://abc.s.yomi.watch"), 400, protocol.CodeInvalidCustomURL)
+	wantError(t, c.SetCustomURL(ctx, "http://media.mydomain.example"), 400, protocol.CodeInvalidCustomURL)
 }
 
 func TestRegisterRejectsBadKey(t *testing.T) {
 	e := newEnv(t)
-	for _, body := range []string{
-		`{"publicKey":"abc"}`,
-		`{"publicKey":"` + base64.StdEncoding.EncodeToString(make([]byte, 32)) + `="}`,
-		`{"publicKey":"` + base64.RawURLEncoding.EncodeToString(make([]byte, 31)) + `"}`,
-		`{}`, `nope`,
+	for body, code := range map[string]string{
+		`{"publicKey":"abc"}`: protocol.CodeInvalidPublicKey,
+		`{"publicKey":"` + base64.StdEncoding.EncodeToString(make([]byte, 32)) + `="}`:   protocol.CodeInvalidPublicKey,
+		`{"publicKey":"` + base64.RawURLEncoding.EncodeToString(make([]byte, 31)) + `"}`: protocol.CodeInvalidPublicKey,
+		`{}`:   protocol.CodeInvalidPublicKey,
+		`nope`: protocol.CodeInvalidJSON,
 	} {
 		resp, err := http.Post(e.srv.URL+"/v1/servers", "application/json", strings.NewReader(body))
 		if err != nil {
@@ -179,8 +194,8 @@ func TestRegisterRejectsBadKey(t *testing.T) {
 		var er protocol.ErrorResponse
 		json.NewDecoder(resp.Body).Decode(&er)
 		resp.Body.Close()
-		if resp.StatusCode != 400 || er.Fout == "" {
-			t.Errorf("%s: status %d, fout %q", body, resp.StatusCode, er.Fout)
+		if resp.StatusCode != 400 || er.Code != code || er.Message == "" {
+			t.Errorf("%s: status %d, error %+v, expected code %s", body, resp.StatusCode, er, code)
 		}
 	}
 }
@@ -188,36 +203,38 @@ func TestRegisterRejectsBadKey(t *testing.T) {
 func TestSetAddressRejectsPublicIP(t *testing.T) {
 	e := newEnv(t)
 	c := e.register(t)
-	wantStatus(t, c.SetAddress(ctx, "8.8.8.8", 8443), 400)
+	wantError(t, c.SetAddress(ctx, "8.8.8.8", 8443), 400, protocol.CodeInvalidLANIP)
 	if got := e.mem.A(c.ID + "." + zone); got != "" {
-		t.Fatalf("A-record gezet: %q", got)
+		t.Fatalf("A record set: %q", got)
 	}
-	wantStatus(t, c.SetAddress(ctx, "192.168.2.6", 0), 400)
-	wantStatus(t, c.SetAddress(ctx, "192.168.2.6", 65536), 400)
+	wantError(t, c.SetAddress(ctx, "192.168.2.6", 0), 400, protocol.CodeInvalidPort)
+	wantError(t, c.SetAddress(ctx, "192.168.2.6", 65536), 400, protocol.CodeInvalidPort)
 }
 
 type failingDNS struct{}
 
-func (failingDNS) SetA(context.Context, string, string) error      { return errors.New("kapot") }
-func (failingDNS) SetTXT(context.Context, string, string) error    { return errors.New("kapot") }
-func (failingDNS) DeleteTXT(context.Context, string, string) error { return errors.New("kapot") }
+func (failingDNS) SetA(context.Context, string, string) error      { return errors.New("broken") }
+func (failingDNS) SetTXT(context.Context, string, string) error    { return errors.New("broken") }
+func (failingDNS) DeleteTXT(context.Context, string, string) error { return errors.New("broken") }
 
 func TestSetAddressDNSFailure(t *testing.T) {
 	e := newEnvWith(t, failingDNS{})
 	c := e.register(t)
-	wantStatus(t, c.SetAddress(ctx, "192.168.2.6", 8443), 502)
+	wantError(t, c.SetAddress(ctx, "192.168.2.6", 8443), 502, protocol.CodeDNSFailed)
 	srv, err := e.st.GetServer(ctx, c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if srv.LANIP != "" || srv.Port != 0 {
-		t.Fatalf("toch opgeslagen: %+v", srv)
+		t.Fatalf("stored anyway: %+v", srv)
 	}
-	wantStatus(t, c.SetChallenge(ctx, "abc"), 502)
-	wantStatus(t, c.ClearChallenge(ctx, "abc"), 502)
+	wantError(t, c.SetChallenge(ctx, "abc"), 502, protocol.CodeDNSFailed)
+	wantError(t, c.ClearChallenge(ctx, "abc"), 502, protocol.CodeDNSFailed)
 }
 
-func signedRequest(t *testing.T, e *env, priv ed25519.PrivateKey, id, method, path string, body []byte, ts time.Time) *http.Response {
+// signedRequest sends a signed request and returns the status and the
+// decoded error code ("" if the body is not an error response).
+func signedRequest(t *testing.T, e *env, priv ed25519.PrivateKey, id, method, path string, body []byte, ts time.Time) (int, string) {
 	t.Helper()
 	req, err := http.NewRequest(method, e.srv.URL+path, bytes.NewReader(body))
 	if err != nil {
@@ -229,8 +246,10 @@ func signedRequest(t *testing.T, e *env, priv ed25519.PrivateKey, id, method, pa
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
-	return resp
+	defer resp.Body.Close()
+	var er protocol.ErrorResponse
+	json.NewDecoder(resp.Body).Decode(&er)
+	return resp.StatusCode, er.Code
 }
 
 func TestSignatureFromOtherServer(t *testing.T) {
@@ -243,21 +262,21 @@ func TestSignatureFromOtherServer(t *testing.T) {
 	}
 	b := e.register(t)
 
-	// A tekent (correct, met eigen sleutel en id) een verzoek voor het pad van B.
+	// A signs (correctly, with its own key and id) a request for B's path.
 	body := []byte(`{"lanIP":"192.168.2.7","port":8443}`)
-	resp := signedRequest(t, e, privA, a.ID, "PUT", "/v1/servers/"+b.ID+"/address", body, e.clock.Now())
-	if resp.StatusCode != 403 {
-		t.Fatalf("pad van B: status %d, verwachtte 403", resp.StatusCode)
+	st, code := signedRequest(t, e, privA, a.ID, "PUT", "/v1/servers/"+b.ID+"/address", body, e.clock.Now())
+	if st != 403 || code != protocol.CodeForbidden {
+		t.Fatalf("B's path: %d %s, expected 403 %s", st, code, protocol.CodeForbidden)
 	}
-	// A beweert B te zijn, maar tekent met de eigen sleutel.
-	resp = signedRequest(t, e, privA, b.ID, "PUT", "/v1/servers/"+b.ID+"/address", body, e.clock.Now())
-	if resp.StatusCode != 401 {
-		t.Fatalf("id van B met sleutel A: status %d, verwachtte 401", resp.StatusCode)
+	// A claims to be B, but signs with its own key.
+	st, code = signedRequest(t, e, privA, b.ID, "PUT", "/v1/servers/"+b.ID+"/address", body, e.clock.Now())
+	if st != 401 || code != protocol.CodeInvalidSignature {
+		t.Fatalf("B's id with A's key: %d %s, expected 401 %s", st, code, protocol.CodeInvalidSignature)
 	}
 	if got := e.mem.A(b.ID + "." + zone); got != "" {
-		t.Fatalf("A-record van B gewijzigd: %q", got)
+		t.Fatalf("B's A record changed: %q", got)
 	}
-	// Handtekening voor ander pad dan aangevraagd.
+	// Signature for a different path than requested.
 	req, _ := http.NewRequest("PUT", e.srv.URL+"/v1/servers/"+a.ID+"/address", bytes.NewReader(body))
 	req.Header.Set("Authorization", protocol.SignRequest(privA, a.ID, "PUT", "/v1/servers/"+a.ID+"/acme-challenge", e.clock.Now(), body))
 	r2, err := http.DefaultClient.Do(req)
@@ -266,10 +285,10 @@ func TestSignatureFromOtherServer(t *testing.T) {
 	}
 	r2.Body.Close()
 	if r2.StatusCode != 401 {
-		t.Fatalf("ander pad getekend: status %d", r2.StatusCode)
+		t.Fatalf("other path signed: status %d", r2.StatusCode)
 	}
-	// Rommelhandtekening met bestaand id en pad van een ander: 401, niet 403,
-	// zodat het bestaan van een id niet te peilen is.
+	// Garbage signature with an existing id and someone else's path: 401, not
+	// 403, so the existence of an id cannot be probed.
 	req, _ = http.NewRequest("PUT", e.srv.URL+"/v1/servers/"+b.ID+"/address", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Yomi-Sig id="+a.ID+",ts="+strconv.FormatInt(e.clock.Now().Unix(), 10)+",sig=AAAA")
 	r4, err := http.DefaultClient.Do(req)
@@ -278,27 +297,25 @@ func TestSignatureFromOtherServer(t *testing.T) {
 	}
 	r4.Body.Close()
 	if r4.StatusCode != 401 {
-		t.Fatalf("rommelhandtekening met ander pad: status %d, verwachtte 401", r4.StatusCode)
+		t.Fatalf("garbage signature with other path: status %d, expected 401", r4.StatusCode)
 	}
-	// Onbekend id, ontbrekende header.
-	if resp := signedRequest(t, e, privA, "onbekend22", "GET", "/v1/config", nil, e.clock.Now()); resp.StatusCode != 401 {
-		t.Fatalf("onbekend id: %d", resp.StatusCode)
+	// Unknown id, missing header.
+	if st, code := signedRequest(t, e, privA, "unknown234", "GET", "/v1/config", nil, e.clock.Now()); st != 401 || code != protocol.CodeInvalidSignature {
+		t.Fatalf("unknown id: %d %s", st, code)
 	}
 	r3, err := http.Get(e.srv.URL + "/v1/config")
 	if err != nil {
 		t.Fatal(err)
 	}
-	r3.Body.Close()
-	if r3.StatusCode != 401 {
-		t.Fatalf("zonder header: %d", r3.StatusCode)
-	}
+	defer r3.Body.Close()
+	readError(t, r3, 401, protocol.CodeInvalidSignature)
 
-	// Verkeerde sleutel via de client.
+	// Wrong key via the client.
 	wrong := client.New(e.srv.URL, newKey(t), a.ID)
 	wrong.Now = e.clock.Now
-	wantStatus(t, wrong.SetAddress(ctx, "192.168.2.6", 8443), 401)
+	wantError(t, wrong.SetAddress(ctx, "192.168.2.6", 8443), 401, protocol.CodeInvalidSignature)
 
-	// Klok van de dienst 301 s verder dan die van de client.
+	// The service's clock is 301 s ahead of the client's.
 	stale := client.New(e.srv.URL, privA, a.ID)
 	signTime := e.clock.Now()
 	stale.Now = func() time.Time { return signTime }
@@ -307,7 +324,7 @@ func TestSignatureFromOtherServer(t *testing.T) {
 	}
 	e.clock.Add(301 * time.Second)
 	_, err = stale.Config(ctx)
-	wantStatus(t, err, 401)
+	wantError(t, err, 401, protocol.CodeInvalidSignature)
 }
 
 func startPair(t *testing.T, e *env) protocol.PairStartResponse {
@@ -373,7 +390,7 @@ func TestClaimWithoutAddress(t *testing.T) {
 	e := newEnv(t)
 	c := e.register(t)
 	ps := startPair(t, e)
-	wantStatus(t, c.ClaimPairing(ctx, ps.Code), 412)
+	wantError(t, c.ClaimPairing(ctx, ps.Code), 412, protocol.CodeNoAddress)
 }
 
 func TestClaimTwice(t *testing.T) {
@@ -386,7 +403,7 @@ func TestClaimTwice(t *testing.T) {
 	if err := c.ClaimPairing(ctx, ps.Code); err != nil {
 		t.Fatal(err)
 	}
-	wantStatus(t, c.ClaimPairing(ctx, ps.Code), 409)
+	wantError(t, c.ClaimPairing(ctx, ps.Code), 409, protocol.CodePairingCodeClaimed)
 }
 
 func TestClaimExpired(t *testing.T) {
@@ -397,9 +414,9 @@ func TestClaimExpired(t *testing.T) {
 	}
 	ps := startPair(t, e)
 	e.clock.Add(11 * time.Minute)
-	wantStatus(t, c.ClaimPairing(ctx, ps.Code), 410)
+	wantError(t, c.ClaimPairing(ctx, ps.Code), 410, protocol.CodePairingCodeExpired)
 	if st, _ := poll(t, e, ps.PollToken); st != 410 {
-		t.Fatalf("poll na verlopen: %d", st)
+		t.Fatalf("poll after expiry: %d", st)
 	}
 }
 
@@ -409,14 +426,16 @@ func TestClaimUnknownOrInvalidCode(t *testing.T) {
 	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
 		t.Fatal(err)
 	}
-	wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 404)
-	wantStatus(t, c.ClaimPairing(ctx, "0OI1L!"), 404)
+	wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown)
+	wantError(t, c.ClaimPairing(ctx, "0OI1L!"), 404, protocol.CodePairingCodeUnknown)
 }
 
 func TestPollUnknown(t *testing.T) {
 	e := newEnv(t)
-	if st, body := poll(t, e, "bestaatniet"); st != 404 || !strings.Contains(string(body), `"fout"`) {
-		t.Fatalf("poll onbekend: %d %s", st, body)
+	st, body := poll(t, e, "doesnotexist")
+	var er protocol.ErrorResponse
+	if err := json.Unmarshal(body, &er); err != nil || st != 404 || er.Code != protocol.CodePairingUnknown || er.Message == "" {
+		t.Fatalf("poll unknown: %d %s", st, body)
 	}
 }
 
@@ -441,7 +460,7 @@ func TestPairCORS(t *testing.T) {
 			t.Fatalf("%s: Allow-Methods = %q", path, resp.Header.Get("Access-Control-Allow-Methods"))
 		}
 	}
-	// Echte POST krijgt ook de header.
+	// A real POST gets the header too.
 	req, _ := http.NewRequest("POST", e.srv.URL+"/v1/pair", nil)
 	req.Header.Set("Origin", "https://flowan.github.io")
 	resp, err := http.DefaultClient.Do(req)
@@ -450,20 +469,20 @@ func TestPairCORS(t *testing.T) {
 	}
 	resp.Body.Close()
 	if resp.Header.Get("Access-Control-Allow-Origin") != "https://flowan.github.io" {
-		t.Fatal("POST /v1/pair zonder CORS-header")
+		t.Fatal("POST /v1/pair without CORS header")
 	}
-	// Onbekende herkomst: geen header.
+	// Unknown origin: no header.
 	req, _ = http.NewRequest("OPTIONS", e.srv.URL+"/v1/pair", nil)
-	req.Header.Set("Origin", "https://kwaad.example")
+	req.Header.Set("Origin", "https://evil.example")
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
 	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("onbekende herkomst kreeg %q", got)
+		t.Fatalf("unknown origin got %q", got)
 	}
-	// Andere eindpunten: geen CORS.
+	// Other endpoints: no CORS.
 	req, _ = http.NewRequest("POST", e.srv.URL+"/v1/servers", strings.NewReader("{}"))
 	req.Header.Set("Origin", "https://flowan.github.io")
 	resp, err = http.DefaultClient.Do(req)
@@ -472,7 +491,7 @@ func TestPairCORS(t *testing.T) {
 	}
 	resp.Body.Close()
 	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("/v1/servers kreeg CORS %q", got)
+		t.Fatalf("/v1/servers got CORS %q", got)
 	}
 }
 
@@ -481,7 +500,7 @@ func TestPairCORSWildcard(t *testing.T) {
 	defer st.Close()
 	h := api.New(api.Config{Zone: zone, AllowedOrigins: []string{"*"}, Now: time.Now}, st, dns.NewMemory(), pairing.New(time.Now))
 	req := httptest.NewRequest("OPTIONS", "/v1/pair", nil)
-	req.Header.Set("Origin", "https://wat.dan.ook")
+	req.Header.Set("Origin", "https://anything.example")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
@@ -496,7 +515,7 @@ func TestRegisterRateLimit(t *testing.T) {
 	}
 	c := client.New(e.srv.URL, newKey(t), "")
 	_, err := c.Register(ctx)
-	wantStatus(t, err, 429)
+	wantError(t, err, 429, protocol.CodeRateLimited)
 	e.clock.Add(61 * time.Minute)
 	e.register(t)
 }
@@ -516,31 +535,31 @@ func registerFrom(h http.Handler, remote, xff string) int {
 
 func TestClientIPFromTrustedProxy(t *testing.T) {
 	e := newEnv(t)
-	// Via de vertrouwde proxy (loopback) telt de laatste X-Forwarded-For-waarde.
+	// Via the trusted proxy (loopback) the last X-Forwarded-For value counts.
 	for i := 0; i < 5; i++ {
 		if st := registerFrom(e.h, "127.0.0.1:5000", "10.9.9.9, 203.0.113.9"); st != 201 {
-			t.Fatalf("registratie %d: %d", i, st)
+			t.Fatalf("registration %d: %d", i, st)
 		}
 	}
 	if st := registerFrom(e.h, "127.0.0.1:5001", "203.0.113.9"); st != 429 {
-		t.Fatalf("6e registratie voor 203.0.113.9: %d", st)
+		t.Fatalf("6th registration for 203.0.113.9: %d", st)
 	}
-	// Een ander klant-IP achter dezelfde proxy heeft een eigen budget.
+	// Another client IP behind the same proxy has its own budget.
 	if st := registerFrom(e.h, "127.0.0.1:5002", "203.0.113.10"); st != 201 {
-		t.Fatalf("ander IP achter proxy: %d", st)
+		t.Fatalf("other IP behind proxy: %d", st)
 	}
-	// Van een niet-vertrouwd adres telt de header niet: vervalsen helpt niet.
+	// From an untrusted address the header does not count: spoofing does not help.
 	for i := 0; i < 5; i++ {
 		if st := registerFrom(e.h, "198.51.100.7:4000", "192.0.2."+string(rune('1'+i))); st != 201 {
-			t.Fatalf("onvertrouwd %d: %d", i, st)
+			t.Fatalf("untrusted %d: %d", i, st)
 		}
 	}
 	if st := registerFrom(e.h, "198.51.100.7:4000", "192.0.2.99"); st != 429 {
-		t.Fatalf("6e onvertrouwd: %d", st)
+		t.Fatalf("6th untrusted: %d", st)
 	}
-	// En de header van een onvertrouwd adres verbruikt niet het budget van dat IP.
+	// And the header from an untrusted address does not use up that IP's budget.
 	if st := registerFrom(e.h, "198.51.100.8:4000", "203.0.113.10"); st != 201 {
-		t.Fatalf("onvertrouwd met header van ander IP: %d", st)
+		t.Fatalf("untrusted with header of other IP: %d", st)
 	}
 }
 
@@ -551,28 +570,28 @@ func TestClaimRateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 10; i++ {
-		wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 404)
+		wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown)
 	}
-	wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 429)
+	wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 429, protocol.CodeRateLimited)
 }
 
 func TestACMEChallenge(t *testing.T) {
 	e := newEnv(t)
 	c := e.register(t)
 	name := "_acme-challenge." + c.ID + "." + zone
-	if err := c.SetChallenge(ctx, "waarde-1"); err != nil {
+	if err := c.SetChallenge(ctx, "value-1"); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.mem.TXT(name); len(got) != 1 || got[0] != "waarde-1" {
+	if got := e.mem.TXT(name); len(got) != 1 || got[0] != "value-1" {
 		t.Fatalf("TXT = %v", got)
 	}
-	if err := c.ClearChallenge(ctx, "waarde-1"); err != nil {
+	if err := c.ClearChallenge(ctx, "value-1"); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.mem.TXT(name); len(got) != 0 {
-		t.Fatalf("TXT na wissen = %v", got)
+		t.Fatalf("TXT after clearing = %v", got)
 	}
-	wantStatus(t, c.SetChallenge(ctx, ""), 400)
+	wantError(t, c.SetChallenge(ctx, ""), 400, protocol.CodeInvalidChallenge)
 }
 
 func TestConfigReturnsTMDBKey(t *testing.T) {
@@ -582,7 +601,7 @@ func TestConfigReturnsTMDBKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.TMDBKey != "tmdb-geheim" {
+	if cfg.TMDBKey != "tmdb-secret" {
 		t.Fatalf("TMDBKey = %q", cfg.TMDBKey)
 	}
 }
@@ -594,21 +613,19 @@ func TestBodyTooLarge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != 413 {
-		t.Fatalf("status %d, verwachtte 413", resp.StatusCode)
-	}
+	defer resp.Body.Close()
+	readError(t, resp, 413, protocol.CodeRequestTooLarge)
 }
 
 func TestUnsignedClientMethodsNeedID(t *testing.T) {
 	c := client.New("http://127.0.0.1:1", newKey(t), "")
 	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err == nil {
-		t.Fatal("verwachtte fout zonder id")
+		t.Fatal("expected error without id")
 	}
 }
 
-// newServerClient maakt een server rechtstreeks in de store (buiten de
-// registratielimiet om) en geeft een client die de nepklok gebruikt.
+// newServerClient creates a server directly in the store (bypassing the
+// registration limit) and returns a client that uses the fake clock.
 func (e *env) newServerClient(t *testing.T) *client.Client {
 	t.Helper()
 	c, _ := e.newServerKey(t)
@@ -627,8 +644,8 @@ func (e *env) newServerKey(t *testing.T) (*client.Client, ed25519.PrivateKey) {
 	return c, priv
 }
 
-// claimer is een server met adres die claimt vanaf een opgegeven klant-IP
-// (via X-Forwarded-For van de vertrouwde loopback-proxy).
+// claimer is a server with an address that claims from a given client IP
+// (via X-Forwarded-For from the trusted loopback proxy).
 type claimer struct {
 	e    *env
 	id   string
@@ -659,12 +676,12 @@ func TestClaimRateLimitPerIP(t *testing.T) {
 	e := newEnv(t)
 	for i := 0; i < 10; i++ {
 		c := e.newServerClient(t)
-		wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 412) // geen adres; telt wel mee
+		wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 412, protocol.CodeNoAddress) // no address; still counts
 	}
 	c := e.newServerClient(t)
-	wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 429)
+	wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 429, protocol.CodeRateLimited)
 	e.clock.Add(61 * time.Second)
-	wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 412)
+	wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 412, protocol.CodeNoAddress)
 }
 
 func TestIPv6SameSlash64SharesLimit(t *testing.T) {
@@ -672,23 +689,23 @@ func TestIPv6SameSlash64SharesLimit(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		xff := "2001:db8:1:2::" + strconv.Itoa(i+1)
 		if st := registerFrom(e.h, "127.0.0.1:5000", xff); st != 201 {
-			t.Fatalf("registratie %d: %d", i, st)
+			t.Fatalf("registration %d: %d", i, st)
 		}
 	}
 	if st := registerFrom(e.h, "127.0.0.1:5000", "2001:db8:1:2:ffff:ffff:ffff:ffff"); st != 429 {
-		t.Fatalf("zelfde /64: %d, verwachtte 429", st)
+		t.Fatalf("same /64: %d, expected 429", st)
 	}
 	if st := registerFrom(e.h, "127.0.0.1:5000", "2001:db8:1:3::1"); st != 201 {
-		t.Fatalf("andere /64: %d, verwachtte 201", st)
+		t.Fatalf("other /64: %d, expected 201", st)
 	}
-	// Ook rechtstreeks (zonder proxy) geldt de /64.
+	// Directly (without a proxy) the /64 applies too.
 	for i := 0; i < 5; i++ {
 		if st := registerFrom(e.h, "[2001:db8:9:9::"+strconv.Itoa(i+1)+"]:4000", ""); st != 201 {
-			t.Fatalf("rechtstreeks %d: %d", i, st)
+			t.Fatalf("direct %d: %d", i, st)
 		}
 	}
 	if st := registerFrom(e.h, "[2001:db8:9:9::abcd]:4000", ""); st != 429 {
-		t.Fatalf("rechtstreeks zelfde /64: %d", st)
+		t.Fatalf("direct same /64: %d", st)
 	}
 }
 
@@ -702,16 +719,16 @@ func TestGlobalFailedClaimCap(t *testing.T) {
 	if err := b.SetAddress(ctx, "192.168.2.7", 8443); err != nil {
 		t.Fatal(err)
 	}
-	wantStatus(t, a.ClaimPairing(ctx, "AAAAAA"), 404)
-	wantStatus(t, a.ClaimPairing(ctx, "0OI1L!"), 404) // ongeldig telt ook
-	wantStatus(t, b.ClaimPairing(ctx, "AAAAAA"), 404) // over servers heen
-	wantStatus(t, b.ClaimPairing(ctx, "AAAAAA"), 429)
+	wantError(t, a.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown)
+	wantError(t, a.ClaimPairing(ctx, "0OI1L!"), 404, protocol.CodePairingCodeUnknown) // malformed counts too
+	wantError(t, b.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown) // across servers
+	wantError(t, b.ClaimPairing(ctx, "AAAAAA"), 429, protocol.CodeRateLimited)
 
-	// Ook een geldige code wordt geweigerd zolang het venster loopt.
+	// Even a valid code is refused while the window lasts.
 	ps := startPair(t, e)
-	wantStatus(t, a.ClaimPairing(ctx, ps.Code), 429)
+	wantError(t, a.ClaimPairing(ctx, ps.Code), 429, protocol.CodeRateLimited)
 	if st, _ := poll(t, e, ps.PollToken); st != 202 {
-		t.Fatalf("koppeling aangeraakt: poll %d", st)
+		t.Fatalf("pairing touched: poll %d", st)
 	}
 
 	e.clock.Add(61 * time.Minute)
@@ -733,61 +750,61 @@ func TestSuccessfulClaimsDoNotCountGlobally(t *testing.T) {
 			t.Fatalf("claim %d: %v", i, err)
 		}
 	}
-	wantStatus(t, a.ClaimPairing(ctx, "AAAAAA"), 404)
-	wantStatus(t, a.ClaimPairing(ctx, "AAAAAA"), 429)
+	wantError(t, a.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown)
+	wantError(t, a.ClaimPairing(ctx, "AAAAAA"), 429, protocol.CodeRateLimited)
 }
 
 func TestFailedClaimBudgetPerCaller(t *testing.T) {
-	// Globale rem op 21: telden geweigerde pogingen mee, dan raakte die op.
+	// Global cap at 21: if refused attempts counted, it would run out.
 	e := newEnvCfg(t, dns.NewMemory(), func(c *api.Config) { c.MaxFailedClaims = 21 })
 	a := e.newClaimer(t)
 	for i := 0; i < 30; i++ {
 		if i > 0 && i%10 == 0 {
-			e.clock.Add(61 * time.Second) // buiten de limiet van 10/min
+			e.clock.Add(61 * time.Second) // past the 10/min limit
 		}
 		want := 404
 		if i >= 20 {
 			want = 429
 		}
 		if st := a.claim("AAAAAA", "203.0.113.1"); st != want {
-			t.Fatalf("poging %d: %d, verwachtte %d", i+1, st, want)
+			t.Fatalf("attempt %d: %d, expected %d", i+1, st, want)
 		}
 	}
 	e.clock.Add(61 * time.Second)
-	// Zelfde server vanaf een ander IP: budget per server is op.
+	// Same server from another IP: the per-server budget is used up.
 	if st := a.claim("AAAAAA", "203.0.113.2"); st != 429 {
-		t.Fatalf("zelfde server, ander IP: %d", st)
+		t.Fatalf("same server, other IP: %d", st)
 	}
-	// Andere server vanaf hetzelfde IP: budget per IP is op.
+	// Other server from the same IP: the per-IP budget is used up.
 	b := e.newClaimer(t)
 	if st := b.claim("AAAAAA", "203.0.113.1"); st != 429 {
-		t.Fatalf("andere server, zelfde IP: %d", st)
+		t.Fatalf("other server, same IP: %d", st)
 	}
-	// Een geldige claim van elders lukt: de globale rem is niet uitgeput.
+	// A valid claim from elsewhere succeeds: the global cap is not exhausted.
 	ps := startPair(t, e)
 	if st := e.newClaimer(t).claim(ps.Code, "198.51.100.5"); st != 204 {
-		t.Fatalf("geldige claim van elders: %d", st)
+		t.Fatalf("valid claim from elsewhere: %d", st)
 	}
-	// Na een uur is er weer budget.
+	// After an hour there is budget again.
 	e.clock.Add(61 * time.Minute)
 	if st := a.claim("AAAAAA", "203.0.113.1"); st != 404 {
-		t.Fatalf("na een uur: %d", st)
+		t.Fatalf("after an hour: %d", st)
 	}
 }
 
 func TestFailedClaimBudgetIPv6Slash48(t *testing.T) {
 	e := newEnv(t)
 	for i := 0; i < 20; i++ {
-		ip := "2001:db8:1:" + strconv.FormatInt(int64(i), 16) + "::1" // steeds een andere /64
+		ip := "2001:db8:1:" + strconv.FormatInt(int64(i), 16) + "::1" // a different /64 each time
 		if st := e.newClaimer(t).claim("AAAAAA", ip); st != 404 {
-			t.Fatalf("poging %d: %d", i+1, st)
+			t.Fatalf("attempt %d: %d", i+1, st)
 		}
 	}
 	if st := e.newClaimer(t).claim("AAAAAA", "2001:db8:1:ffff::abcd"); st != 429 {
-		t.Fatalf("zelfde /48: %d, verwachtte 429", st)
+		t.Fatalf("same /48: %d, expected 429", st)
 	}
 	if st := e.newClaimer(t).claim("AAAAAA", "2001:db8:2::1"); st != 404 {
-		t.Fatalf("andere /48: %d, verwachtte 404", st)
+		t.Fatalf("other /48: %d, expected 404", st)
 	}
 }
 
@@ -795,25 +812,25 @@ func TestDefaultGlobalFailedCap(t *testing.T) {
 	if testing.Short() {
 		t.Skip("3000 claims")
 	}
-	// 300 verschillende server/IP-paren met elk 10 foute codes (binnen alle
-	// limieten per paar): samen 3000 mislukte claims.
+	// 300 different server/IP pairs with 10 wrong codes each (within all
+	// per-pair limits): 3000 failed claims in total.
 	e := newEnv(t)
 	for i := 0; i < 300; i++ {
 		c := e.newClaimer(t)
 		ip := "203.0." + strconv.Itoa(i/200) + "." + strconv.Itoa(i%200+1)
 		for j := 0; j < 10; j++ {
 			if st := c.claim("AAAAAA", ip); st != 404 {
-				t.Fatalf("paar %d poging %d: %d", i, j+1, st)
+				t.Fatalf("pair %d attempt %d: %d", i, j+1, st)
 			}
 		}
 	}
 	ps := startPair(t, e)
 	if st := e.newClaimer(t).claim(ps.Code, "198.51.100.5"); st != 429 {
-		t.Fatalf("na 3000 mislukte claims: %d, verwachtte 429", st)
+		t.Fatalf("after 3000 failed claims: %d, expected 429", st)
 	}
 }
 
-// countingDNS telt SetA-aanroepen.
+// countingDNS counts SetA calls.
 type countingDNS struct {
 	*dns.Memory
 	mu   sync.Mutex
@@ -838,17 +855,17 @@ func TestSetAddressSameIPSkipsDNS(t *testing.T) {
 		t.Fatal(err)
 	}
 	if d.setA != 1 {
-		t.Fatalf("SetA %d keer, verwachtte 1", d.setA)
+		t.Fatalf("SetA %d times, expected 1", d.setA)
 	}
 	srv, _ := e.st.GetServer(ctx, c.ID)
 	if srv.Port != 9443 {
-		t.Fatalf("poort niet opgeslagen: %+v", srv)
+		t.Fatalf("port not stored: %+v", srv)
 	}
 	if err := c.SetAddress(ctx, "192.168.2.7", 9443); err != nil {
 		t.Fatal(err)
 	}
 	if d.setA != 2 || d.A(c.ID+"."+zone) != "192.168.2.7" {
-		t.Fatalf("SetA %d keer, A = %q", d.setA, d.A(c.ID+"."+zone))
+		t.Fatalf("SetA %d times, A = %q", d.setA, d.A(c.ID+"."+zone))
 	}
 }
 
@@ -857,15 +874,15 @@ func TestSetAddressRateLimit(t *testing.T) {
 	c := e.register(t)
 	for i := 0; i < 20; i++ {
 		if err := c.SetAddress(ctx, "192.168.2."+strconv.Itoa(i+1), 8443); err != nil {
-			t.Fatalf("wijziging %d: %v", i+1, err)
+			t.Fatalf("change %d: %v", i+1, err)
 		}
 	}
-	wantStatus(t, c.SetAddress(ctx, "192.168.3.1", 8443), 429)
-	wantStatus(t, c.SetCustomURL(ctx, "https://media.mijndomein.nl"), 429)
+	wantError(t, c.SetAddress(ctx, "192.168.3.1", 8443), 429, protocol.CodeRateLimited)
+	wantError(t, c.SetCustomURL(ctx, "https://media.mydomain.example"), 429, protocol.CodeRateLimited)
 	if got := e.mem.A(c.ID + "." + zone); got != "192.168.2.20" {
 		t.Fatalf("A = %q", got)
 	}
-	// Een andere server heeft een eigen budget.
+	// Another server has its own budget.
 	if err := e.register(t).SetAddress(ctx, "192.168.2.6", 8443); err != nil {
 		t.Fatal(err)
 	}
@@ -884,8 +901,8 @@ func TestACMEChallengeMaxValues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	wantStatus(t, c.SetChallenge(ctx, "w5"), 409)
-	// Dezelfde waarde nog eens is geen nieuwe waarde.
+	wantError(t, c.SetChallenge(ctx, "w5"), 409, protocol.CodeTooManyChallenges)
+	// The same value again is not a new value.
 	if err := c.SetChallenge(ctx, "w4"); err != nil {
 		t.Fatal(err)
 	}
@@ -908,10 +925,9 @@ func TestPairStartFull(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	var er protocol.ErrorResponse
-	json.NewDecoder(resp.Body).Decode(&er)
-	if resp.StatusCode != 503 || er.Fout == "" {
-		t.Fatalf("status %d, fout %q", resp.StatusCode, er.Fout)
+	readError(t, resp, 503, protocol.CodeTooManyPendingCodes)
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("503 without Retry-After")
 	}
 }
 
@@ -919,14 +935,14 @@ func TestSetAddressRejectsNonPrivate(t *testing.T) {
 	e := newEnv(t)
 	c := e.register(t)
 	for _, ip := range []string{"127.0.0.1", "169.254.1.1", "::1", "192.168.1.300"} {
-		wantStatus(t, c.SetAddress(ctx, ip, 8443), 400)
+		wantError(t, c.SetAddress(ctx, ip, 8443), 400, protocol.CodeInvalidLANIP)
 	}
 	if got := e.mem.A(c.ID + "." + zone); got != "" {
-		t.Fatalf("A-record gezet: %q", got)
+		t.Fatalf("A record set: %q", got)
 	}
 	srv, _ := e.st.GetServer(ctx, c.ID)
 	if srv.LANIP != "" {
-		t.Fatalf("opgeslagen: %+v", srv)
+		t.Fatalf("stored: %+v", srv)
 	}
 }
 
@@ -947,12 +963,49 @@ func TestPollKeepsAddressAtClaimTime(t *testing.T) {
 	var pr protocol.PairPollResponse
 	json.Unmarshal(body, &pr)
 	if want := "https://" + c.ID + "." + zone + ":8443"; st != 200 || pr.ServerURL != want {
-		t.Fatalf("poll: %d %q, verwachtte %q", st, pr.ServerURL, want)
+		t.Fatalf("poll: %d %q, expected %q", st, pr.ServerURL, want)
 	}
-	if err := c.SetCustomURL(ctx, "https://media.mijndomein.nl"); err != nil {
+	if err := c.SetCustomURL(ctx, "https://media.mydomain.example"); err != nil {
 		t.Fatal(err)
 	}
 	if _, body := poll(t, e, ps.PollToken); !strings.Contains(string(body), ":8443") {
-		t.Fatalf("tweede poll: %s", body)
+		t.Fatalf("second poll: %s", body)
+	}
+}
+
+func TestUnknownRoute(t *testing.T) {
+	e := newEnv(t)
+	for _, path := range []string{"/nope", "/v1/pair/claim"} {
+		req, _ := http.NewRequest("OPTIONS", e.srv.URL+path, nil)
+		if path == "/nope" {
+			req.Method = "GET"
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readError(t, resp, 404, protocol.CodeNotFound)
+		resp.Body.Close()
+	}
+}
+
+func TestAddressRequestNeedsExactlyOneKind(t *testing.T) {
+	e := newEnv(t)
+	priv := newKey(t)
+	c := client.New(e.srv.URL, priv, "")
+	c.Now = e.clock.Now
+	if _, err := c.Register(ctx); err != nil {
+		t.Fatal(err)
+	}
+	path := "/v1/servers/" + c.ID + "/address"
+	for body, code := range map[string]string{
+		`{}`: protocol.CodeInvalidAddressRequest,
+		`{"lanIP":"192.168.2.6","port":8443,"customURL":"https://media.mydomain.example"}`: protocol.CodeInvalidAddressRequest,
+		`{"port":8443,"customURL":"https://media.mydomain.example"}`:                       protocol.CodeInvalidAddressRequest,
+		`not json`: protocol.CodeInvalidJSON,
+	} {
+		if st, got := signedRequest(t, e, priv, c.ID, "PUT", path, []byte(body), e.clock.Now()); st != 400 || got != code {
+			t.Errorf("%s: %d %s, expected 400 %s", body, st, got, code)
+		}
 	}
 }

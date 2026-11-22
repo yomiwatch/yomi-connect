@@ -47,20 +47,20 @@ func TestExhaustedDoesNotCount(t *testing.T) {
 	l := New(2, time.Hour, clk.now)
 	for i := 0; i < 5; i++ {
 		if l.Exhausted("a") {
-			t.Fatal("Exhausted vóór gebruik")
+			t.Fatal("Exhausted before use")
 		}
 	}
 	l.Allow("a")
 	if l.Exhausted("a") {
-		t.Fatal("Exhausted na 1 van 2")
+		t.Fatal("Exhausted after 1 of 2")
 	}
 	l.Allow("a")
 	if !l.Exhausted("a") {
-		t.Fatal("niet Exhausted na 2 van 2")
+		t.Fatal("not Exhausted after 2 of 2")
 	}
 	clk.t = clk.t.Add(time.Hour)
 	if l.Exhausted("a") {
-		t.Fatal("Exhausted na afloop venster")
+		t.Fatal("Exhausted after window ended")
 	}
 }
 
@@ -69,17 +69,17 @@ func TestSweepAmortized(t *testing.T) {
 	l := New(2, time.Hour, clk.now)
 	l.Allow("a")
 	clk.t = clk.t.Add(time.Hour)
-	l.lastSweep = clk.t // net geveegd
+	l.lastSweep = clk.t // just swept
 	l.Allow("b")
 	if _, ok := l.windows["a"]; !ok {
-		t.Fatal("binnen een seconde geveegd")
+		t.Fatal("swept within a second")
 	}
 	clk.t = clk.t.Add(time.Second)
 	l.Allow("c")
 	if _, ok := l.windows["a"]; ok {
-		t.Fatal("na een seconde niet geveegd")
+		t.Fatal("not swept after a second")
 	}
 	if len(l.windows) != 2 {
-		t.Fatalf("windows = %d, verwachtte b en c", len(l.windows))
+		t.Fatalf("windows = %d, expected b and c", len(l.windows))
 	}
 }

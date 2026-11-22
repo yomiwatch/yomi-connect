@@ -1,4 +1,4 @@
-// Package ids genereert server-id's, koppelcodes en tokens met crypto/rand.
+// Package ids generates server ids, pairing codes and tokens with crypto/rand.
 package ids
 
 import (
@@ -11,7 +11,7 @@ const (
 	codeAlphabet   = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 )
 
-// pick kiest n tekens uit alphabet, zonder modulo-bias (rejection sampling).
+// pick picks n characters from alphabet without modulo bias (rejection sampling).
 func pick(alphabet string, n int) string {
 	limit := 256 - 256%len(alphabet)
 	out := make([]byte, 0, n)
@@ -29,13 +29,13 @@ func pick(alphabet string, n int) string {
 	return string(out)
 }
 
-// NewServerID geeft een id van 10 tekens.
+// NewServerID returns a 10-character id.
 func NewServerID() string { return pick(serverAlphabet, 10) }
 
-// NewCode geeft een koppelcode van 6 tekens.
+// NewCode returns a 6-character pairing code.
 func NewCode() string { return pick(codeAlphabet, 6) }
 
-// NewToken geeft 32 willekeurige bytes als base64url zonder padding.
+// NewToken returns 32 random bytes as base64url without padding.
 func NewToken() string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {

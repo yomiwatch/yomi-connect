@@ -15,8 +15,8 @@ import (
 )
 
 var (
-	ErrExists   = errors.New("store: server bestaat al")
-	ErrNotFound = errors.New("store: server niet gevonden")
+	ErrExists   = errors.New("store: server already exists")
+	ErrNotFound = errors.New("store: server not found")
 )
 
 // Server is a registered media server.

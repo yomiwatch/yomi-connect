@@ -15,7 +15,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Addr != ":8080" || c.DB != "yomi-connect.db" || c.Zone != "s.yomi.watch" || c.DNS != "memory" {
-		t.Fatalf("standaarden: %+v", c)
+		t.Fatalf("defaults: %+v", c)
 	}
 	if len(c.Origins) != 1 || c.Origins[0] != "*" {
 		t.Fatalf("origins: %v", c.Origins)
@@ -42,9 +42,9 @@ func TestLoadConfigLists(t *testing.T) {
 }
 
 func TestLoadConfigInvalidCIDR(t *testing.T) {
-	_, err := loadConfig(env(map[string]string{"YOMI_CONNECT_TRUSTED_PROXIES": "geen-cidr"}))
+	_, err := loadConfig(env(map[string]string{"YOMI_CONNECT_TRUSTED_PROXIES": "not-a-cidr"}))
 	if err == nil {
-		t.Fatal("verwachtte fout")
+		t.Fatal("expected error")
 	}
 }
 
@@ -56,7 +56,7 @@ func TestLoadConfigCloudflare(t *testing.T) {
 	} {
 		_, err := loadConfig(env(m))
 		if err == nil || !strings.Contains(err.Error(), "CLOUDFLARE") {
-			t.Fatalf("%v: fout = %v", m, err)
+			t.Fatalf("%v: err = %v", m, err)
 		}
 	}
 	c, err := loadConfig(env(map[string]string{"YOMI_DNS": "cloudflare", "CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ZONE_ID": "z"}))
@@ -67,13 +67,13 @@ func TestLoadConfigCloudflare(t *testing.T) {
 
 func TestLoadConfigUnknownDNS(t *testing.T) {
 	if _, err := loadConfig(env(map[string]string{"YOMI_DNS": "route53"})); err == nil {
-		t.Fatal("verwachtte fout")
+		t.Fatal("expected error")
 	}
 }
 
 func TestLoadConfigTrimsTMDBKey(t *testing.T) {
-	c, err := loadConfig(env(map[string]string{"TMDB_KEY": "  sleutel\n"}))
-	if err != nil || c.TMDBKey != "sleutel" {
+	c, err := loadConfig(env(map[string]string{"TMDB_KEY": "  key\n"}))
+	if err != nil || c.TMDBKey != "key" {
 		t.Fatalf("TMDBKey = %q, %v", c.TMDBKey, err)
 	}
 }

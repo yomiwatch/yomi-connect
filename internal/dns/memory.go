@@ -6,13 +6,14 @@ import (
 	"sync"
 )
 
-// Memory is een in-memory Provider voor tests en lokaal gebruik.
+// Memory is an in-memory Provider for tests and local use.
 type Memory struct {
 	mu  sync.Mutex
 	a   map[string]string
 	txt map[string][]string
 }
 
+// NewMemory creates an empty Memory provider.
 func NewMemory() *Memory {
 	return &Memory{a: map[string]string{}, txt: map[string][]string{}}
 }
@@ -55,14 +56,14 @@ func (m *Memory) DeleteTXT(_ context.Context, name, value string) error {
 	return nil
 }
 
-// A geeft het A-record voor name, of "".
+// A returns the A record for name, or "".
 func (m *Memory) A(name string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.a[name]
 }
 
-// TXT geeft een kopie van de TXT-waarden voor name.
+// TXT returns a copy of the TXT values for name.
 func (m *Memory) TXT(name string) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()

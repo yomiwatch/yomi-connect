@@ -1,8 +1,8 @@
-// Package client is de Go-client voor Yomi Connect, bedoeld voor yomi-server.
+// Package client is the Go client for Yomi Connect, intended for yomi-server.
 //
-// Alle verzoeken behalve Register worden ondertekend met de Ed25519-sleutel
-// van de server. Een Client is veilig voor gelijktijdig gebruik zolang ID en
-// Now niet worden gewijzigd terwijl er verzoeken lopen.
+// All requests except Register are signed with the server's Ed25519 key. A
+// Client is safe for concurrent use as long as ID and Now are not changed
+// while requests are in flight.
 package client
 
 import (
@@ -22,22 +22,26 @@ import (
 	"github.com/flowan/yomi-connect/protocol"
 )
 
-// Error is een foutantwoord van de dienst.
+// Error is an error response from the service.
 type Error struct {
-	Status int    // HTTP-status
-	Fout   string // Nederlandse foutmelding van de dienst
+	Status  int    // HTTP status
+	Code    string // machine-readable code (protocol.Code*); "" if the response had none
+	Message string // English error message from the service
 }
 
 func (e *Error) Error() string {
-	return fmt.Sprintf("yomi connect: %d: %s", e.Status, e.Fout)
+	if e.Code == "" {
+		return fmt.Sprintf("yomi connect: %d: %s", e.Status, e.Message)
+	}
+	return fmt.Sprintf("yomi connect: %d %s: %s", e.Status, e.Code, e.Message)
 }
 
-// Client praat met Yomi Connect namens één thuisserver.
+// Client talks to Yomi Connect on behalf of one home server.
 type Client struct {
-	// ID is het server-id; leeg vóór registratie. Register vult het in.
-	// Bewaar het samen met de privésleutel.
+	// ID is the server id; empty before registration. Register sets it.
+	// Store it together with the private key.
 	ID string
-	// Now levert de tijd voor handtekeningen; standaard time.Now.
+	// Now provides the time for signatures; time.Now by default.
 	Now func() time.Time
 
 	base string
@@ -45,7 +49,7 @@ type Client struct {
 	http *http.Client
 }
 
-// New maakt een Client. id is "" vóór registratie.
+// New creates a Client. id is "" before registration.
 func New(baseURL string, priv ed25519.PrivateKey, id string) *Client {
 	return &Client{
 		ID:   id,
@@ -56,11 +60,11 @@ func New(baseURL string, priv ed25519.PrivateKey, id string) *Client {
 	}
 }
 
-// Register registreert de publieke sleutel en zet c.ID.
+// Register registers the public key and sets c.ID.
 func (c *Client) Register(ctx context.Context) (protocol.RegisterResponse, error) {
 	pub, ok := c.priv.Public().(ed25519.PublicKey)
 	if !ok {
-		return protocol.RegisterResponse{}, errors.New("yomi connect: ongeldige sleutel")
+		return protocol.RegisterResponse{}, errors.New("yomi connect: invalid key")
 	}
 	var res protocol.RegisterResponse
 	req := protocol.RegisterRequest{PublicKey: base64.RawURLEncoding.EncodeToString(pub)}
@@ -71,35 +75,36 @@ func (c *Client) Register(ctx context.Context) (protocol.RegisterResponse, error
 	return res, nil
 }
 
-// SetAddress stelt het LAN-adres in; de dienst zet het A-record <id>.<zone>.
+// SetAddress sets the LAN address; the service sets the A record <id>.<zone>.
 func (c *Client) SetAddress(ctx context.Context, lanIP string, port int) error {
 	return c.serverCall(ctx, http.MethodPut, "address", protocol.AddressRequest{LANIP: lanIP, Port: port})
 }
 
-// SetCustomURL stelt een eigen https-adres in in plaats van een LAN-adres.
+// SetCustomURL sets a custom https URL instead of a LAN address.
 func (c *Client) SetCustomURL(ctx context.Context, url string) error {
 	return c.serverCall(ctx, http.MethodPut, "address", protocol.AddressRequest{CustomURL: url})
 }
 
-// SetChallenge zet een ACME DNS-01 TXT-waarde op _acme-challenge.<id>.<zone>.
+// SetChallenge sets an ACME DNS-01 TXT value on _acme-challenge.<id>.<zone>.
 func (c *Client) SetChallenge(ctx context.Context, value string) error {
 	return c.serverCall(ctx, http.MethodPut, "acme-challenge", protocol.ChallengeRequest{Value: value})
 }
 
-// ClearChallenge verwijdert een eerder gezette ACME TXT-waarde.
+// ClearChallenge removes a previously set ACME TXT value.
 func (c *Client) ClearChallenge(ctx context.Context, value string) error {
 	return c.serverCall(ctx, http.MethodDelete, "acme-challenge", protocol.ChallengeRequest{Value: value})
 }
 
-// ClaimPairing koppelt een op de tv getoonde code aan deze server.
-// Hoofdletters en spaties maken niet uit. Fouten (*Error) hebben status 404
-// (onbekende code), 409 (al gebruikt), 410 (verlopen), 412 (eerst een adres
-// instellen) of 429 (te veel pogingen).
+// ClaimPairing pairs a code shown on the TV with this server. Case and
+// spaces do not matter. Errors (*Error) have status 404
+// (protocol.CodePairingCodeUnknown), 409 (CodePairingCodeClaimed), 410
+// (CodePairingCodeExpired), 412 (CodeNoAddress: set an address first) or 429
+// (CodeRateLimited: too many attempts).
 func (c *Client) ClaimPairing(ctx context.Context, code string) error {
 	return c.do(ctx, http.MethodPost, "/v1/pair/claim", protocol.ClaimRequest{Code: code}, true, nil)
 }
 
-// Config haalt de configuratie voor servers op.
+// Config fetches the configuration for servers.
 func (c *Client) Config(ctx context.Context) (protocol.ConfigResponse, error) {
 	var res protocol.ConfigResponse
 	if err := c.do(ctx, http.MethodGet, "/v1/config", nil, true, &res); err != nil {
@@ -110,7 +115,7 @@ func (c *Client) Config(ctx context.Context) (protocol.ConfigResponse, error) {
 
 func (c *Client) serverCall(ctx context.Context, method, what string, body any) error {
 	if c.ID == "" {
-		return errors.New("yomi connect: nog niet geregistreerd")
+		return errors.New("yomi connect: not registered yet")
 	}
 	return c.do(ctx, method, "/v1/servers/"+url.PathEscape(c.ID)+"/"+what, body, true, nil)
 }
@@ -119,7 +124,7 @@ const maxResponse = 1 << 20
 
 func (c *Client) do(ctx context.Context, method, path string, in any, signed bool, out any) error {
 	if signed && c.ID == "" {
-		return errors.New("yomi connect: nog niet geregistreerd")
+		return errors.New("yomi connect: not registered yet")
 	}
 	var body []byte
 	if in != nil {
@@ -141,8 +146,8 @@ func (c *Client) do(ctx context.Context, method, path string, in any, signed boo
 		if c.Now != nil {
 			now = c.Now
 		}
-		// Teken precies het pad dat wordt aangevraagd (inclusief een eventueel
-		// pad in baseURL); de dienst verifieert met r.URL.Path.
+		// Sign exactly the path being requested (including any path in
+		// baseURL); the service verifies against r.URL.Path.
 		req.Header.Set("Authorization", protocol.SignRequest(c.priv, c.ID, method, req.URL.Path, now(), body))
 	}
 	resp, err := c.http.Do(req)
@@ -156,14 +161,17 @@ func (c *Client) do(ctx context.Context, method, path string, in any, signed boo
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		var er protocol.ErrorResponse
-		if json.Unmarshal(data, &er) != nil || er.Fout == "" {
-			er.Fout = http.StatusText(resp.StatusCode)
+		if json.Unmarshal(data, &er) != nil {
+			er = protocol.ErrorResponse{}
 		}
-		return &Error{Status: resp.StatusCode, Fout: er.Fout}
+		if er.Message == "" {
+			er.Message = http.StatusText(resp.StatusCode)
+		}
+		return &Error{Status: resp.StatusCode, Code: er.Code, Message: er.Message}
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("yomi connect: ongeldig antwoord: %w", err)
+			return fmt.Errorf("yomi connect: invalid response: %w", err)
 		}
 	}
 	return nil

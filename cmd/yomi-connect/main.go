@@ -1,4 +1,4 @@
-// Command yomi-connect draait de koppeldienst van Yomi.
+// Command yomi-connect runs the Yomi pairing service.
 package main
 
 import (
@@ -21,7 +21,7 @@ func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(log)
 	if err := run(log); err != nil {
-		log.Error("gestopt met fout", "fout", err.Error())
+		log.Error("stopped with error", "error", err.Error())
 		os.Exit(1)
 	}
 }
@@ -62,11 +62,11 @@ func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Geen geheimen loggen: alleen of een token/TMDB-sleutel is gezet.
+	// Do not log secrets: only whether a token/TMDB key is set.
 	log.Info("yomi-connect start",
 		"addr", cfg.Addr, "db", cfg.DB, "zone", cfg.Zone, "dns", cfg.DNS,
 		"origins", cfg.Origins, "trustedProxies", cfg.TrustedProxies,
-		"tmdbKeyGezet", cfg.TMDBKey != "")
+		"tmdbKeySet", cfg.TMDBKey != "")
 
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
@@ -75,7 +75,7 @@ func run(log *slog.Logger) error {
 		return err
 	case <-ctx.Done():
 	}
-	log.Info("afsluiten")
+	log.Info("shutting down")
 	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil && !errors.Is(err, http.ErrServerClosed) {

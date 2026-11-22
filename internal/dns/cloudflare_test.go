@@ -78,7 +78,7 @@ func TestCloudflareTXTAddDelete(t *testing.T) {
 			if q.Get("type") != "TXT" || q.Get("name") != "_acme-challenge.a.s.yomi.watch" {
 				t.Errorf("bad GET %s", r.URL.String())
 			}
-			if posted == nil { // SetTXT kijkt eerst wat er al staat
+			if posted == nil { // SetTXT first checks what is already there
 				w.Write([]byte(`{"success":true,"result":[]}`))
 				return
 			}
@@ -111,17 +111,17 @@ func TestCloudflareTXTAddDelete(t *testing.T) {
 func TestCloudflareErrorSurfaces(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(500)
-		w.Write([]byte(`{"success":false,"errors":[{"message":"kapot"}]}`))
+		w.Write([]byte(`{"success":false,"errors":[{"message":"broken"}]}`))
 	}))
 	defer srv.Close()
 	c := NewCloudflare("tok", "z1", srv.URL)
 	err := c.SetA(context.Background(), "a", "10.0.0.1")
-	if err == nil || !strings.Contains(err.Error(), "kapot") {
+	if err == nil || !strings.Contains(err.Error(), "broken") {
 		t.Fatalf("err = %v", err)
 	}
 }
 
-// fakeTXT is een nep-API met vaste bestaande TXT-records; het telt POST's.
+// fakeTXT is a fake API with fixed existing TXT records; it counts POSTs.
 func fakeTXT(t *testing.T, existing string, posts *int) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +135,7 @@ func fakeTXT(t *testing.T, existing string, posts *int) *httptest.Server {
 			*posts++
 			w.Write([]byte(`{"success":true,"result":{"id":"new"}}`))
 		default:
-			t.Errorf("onverwacht %s", r.Method)
+			t.Errorf("unexpected %s", r.Method)
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -150,9 +150,9 @@ func TestCloudflareSetTXTIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if posts != 0 {
-		t.Fatalf("dubbel aangemaakt: %d POST's", posts)
+		t.Fatalf("created twice: %d POSTs", posts)
 	}
-	// Cloudflare kan TXT-inhoud met aanhalingstekens teruggeven.
+	// Cloudflare may return TXT content wrapped in quotes.
 	srv = fakeTXT(t, `{"id":"t1","type":"TXT","name":"n.s.yomi.watch","content":"\"two\""}`, &posts)
 	c = NewCloudflare("tok", "z1", srv.URL)
 	if err := c.SetTXT(context.Background(), "n.s.yomi.watch", "two"); err != nil || posts != 0 {
@@ -169,13 +169,13 @@ func TestCloudflareSetTXTMax(t *testing.T) {
 	srv := fakeTXT(t, strings.Join(recs, ","), &posts)
 	c := NewCloudflare("tok", "z1", srv.URL)
 	if err := c.SetTXT(context.Background(), "n.s.yomi.watch", "e"); !errors.Is(err, ErrTooManyTXT) {
-		t.Fatalf("vijfde waarde: %v", err)
+		t.Fatalf("fifth value: %v", err)
 	}
 	if err := c.SetTXT(context.Background(), "n.s.yomi.watch", "d"); err != nil {
-		t.Fatalf("bestaande waarde: %v", err)
+		t.Fatalf("existing value: %v", err)
 	}
 	if posts != 0 {
-		t.Fatalf("%d POST's", posts)
+		t.Fatalf("%d POSTs", posts)
 	}
 }
 
@@ -196,7 +196,7 @@ func TestCloudflareSetARemovesExtras(t *testing.T) {
 			deleted = append(deleted, r.URL.Path)
 			w.Write([]byte(`{"success":true,"result":{"id":"x"}}`))
 		default:
-			t.Errorf("onverwacht %s", r.Method)
+			t.Errorf("unexpected %s", r.Method)
 		}
 	}))
 	defer srv.Close()

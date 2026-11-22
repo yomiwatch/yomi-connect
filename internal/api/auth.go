@@ -14,28 +14,28 @@ import (
 
 const maxBody = 64 << 10
 
-// readBody leest de body één keer, met een limiet van 64 KB. Bij een fout is
-// het antwoord al geschreven en is ok false.
+// readBody reads the body once, with a limit of 64 KB. On error the response
+// has already been written and ok is false.
 func readBody(w http.ResponseWriter, r *http.Request) (body []byte, ok bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			writeError(w, http.StatusRequestEntityTooLarge, "verzoek te groot")
+			writeError(w, http.StatusRequestEntityTooLarge, protocol.CodeRequestTooLarge, "request too large")
 		} else {
-			writeError(w, http.StatusBadRequest, "verzoek kon niet gelezen worden")
+			writeError(w, http.StatusBadRequest, protocol.CodeUnreadableRequest, "request could not be read")
 		}
 		return nil, false
 	}
 	return body, true
 }
 
-// signedHandler krijgt de geverifieerde server en de (al gelezen) body.
+// signedHandler receives the verified server and the (already read) body.
 type signedHandler func(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte)
 
-// signed controleert de handtekening. Met pathID moet het {id} in het pad
-// gelijk zijn aan het id in de header. De handtekening wordt gecontroleerd
-// over r.Method, r.URL.Path en precies de body die aan next wordt gegeven.
+// signed verifies the signature. With pathID, the {id} in the path must
+// equal the id in the header. The signature is checked over r.Method,
+// r.URL.Path and exactly the body that is passed to next.
 func (a *api) signed(pathID bool, next signedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		body, ok := readBody(w, r)
@@ -44,26 +44,26 @@ func (a *api) signed(pathID bool, next signedHandler) http.HandlerFunc {
 		}
 		id, ts, sig, err := protocol.ParseAuth(r.Header.Get("Authorization"))
 		if err != nil {
-			writeError(w, http.StatusUnauthorized, "niet geautoriseerd")
+			writeError(w, http.StatusUnauthorized, protocol.CodeInvalidSignature, "unauthorized")
 			return
 		}
 		srv, err := a.st.GetServer(r.Context(), id)
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusUnauthorized, "niet geautoriseerd")
+			writeError(w, http.StatusUnauthorized, protocol.CodeInvalidSignature, "unauthorized")
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "interne fout")
+			writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
 			return
 		}
-		// Eerst de handtekening, dan pas het pad: anders verraadt 403-vs-401
-		// of een id bestaat.
+		// Signature first, path second: otherwise 403 vs 401 would reveal
+		// whether an id exists.
 		if err := protocol.VerifyRequest(srv.PublicKey, r.Method, r.URL.Path, ts, body, sig, a.cfg.Now()); err != nil {
-			writeError(w, http.StatusUnauthorized, "niet geautoriseerd")
+			writeError(w, http.StatusUnauthorized, protocol.CodeInvalidSignature, "unauthorized")
 			return
 		}
 		if pathID && r.PathValue("id") != srv.ID {
-			writeError(w, http.StatusForbidden, "geen toegang tot deze server")
+			writeError(w, http.StatusForbidden, protocol.CodeForbidden, "no access to this server")
 			return
 		}
 		next(w, r, srv, body)
@@ -75,10 +75,10 @@ var defaultTrustedProxies = []netip.Prefix{
 	netip.MustParsePrefix("::1/128"),
 }
 
-// clientIP geeft het IP van de klant (zonder zone, IPv4-in-IPv6 uitgepakt).
-// X-Forwarded-For (de laatste waarde, die de vertrouwde proxy zelf toevoegt)
-// telt alleen als het verzoek van een vertrouwde proxy komt. Een onleesbaar
-// RemoteAddr geeft een ongeldig adres.
+// clientIP returns the client's IP (without zone, IPv4-in-IPv6 unmapped).
+// X-Forwarded-For (the last value, which the trusted proxy appends itself)
+// only counts if the request comes from a trusted proxy. An unparsable
+// RemoteAddr yields an invalid address.
 func (a *api) clientIP(r *http.Request) netip.Addr {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -107,11 +107,11 @@ func (a *api) clientIP(r *http.Request) netip.Addr {
 	return fwd.Unmap().WithZone("")
 }
 
-// limitKey is de sleutel voor limieten per IP: het adres voor IPv4, de /64
-// voor IPv6 (een aansluiting krijgt doorgaans een heel /64).
+// limitKey is the key for per-IP limits: the address for IPv4, the /64 for
+// IPv6 (a connection usually gets a whole /64).
 func limitKey(addr netip.Addr) string {
 	if !addr.IsValid() {
-		return "ongeldig"
+		return "invalid"
 	}
 	if addr.Is6() {
 		return netip.PrefixFrom(addr, 64).Masked().String()
@@ -119,11 +119,11 @@ func limitKey(addr netip.Addr) string {
 	return addr.String()
 }
 
-// failedKey is de sleutel voor het budget aan mislukte claims per IP: het
-// adres voor IPv4, de /48 voor IPv6 (wat één klant doorgaans kan krijgen).
+// failedKey is the key for the per-IP budget of failed claims: the address
+// for IPv4, the /48 for IPv6 (what a single customer can usually get).
 func failedKey(addr netip.Addr) string {
 	if !addr.IsValid() {
-		return "ongeldig"
+		return "invalid"
 	}
 	if addr.Is6() {
 		return netip.PrefixFrom(addr, 48).Masked().String()

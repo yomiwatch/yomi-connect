@@ -1,54 +1,109 @@
-// Package protocol bevat de gedeelde typen en de ondertekening van Yomi Connect.
+// Package protocol contains the shared types and request signing of Yomi Connect.
 package protocol
 
 import "time"
 
-// RegisterRequest registreert een server met zijn publieke Ed25519-sleutel (base64url).
+// RegisterRequest registers a server with its public Ed25519 key (base64url).
 type RegisterRequest struct {
 	PublicKey string `json:"publicKey"`
 }
 
-// RegisterResponse bevat het toegekende id en de bijbehorende hostnaam.
+// RegisterResponse contains the assigned id and the matching hostname.
 type RegisterResponse struct {
 	ID       string `json:"id"`
 	Hostname string `json:"hostname"`
 }
 
-// AddressRequest stelt het adres in: óf LANIP+Port óf CustomURL.
+// AddressRequest sets the address: either LANIP+Port or CustomURL.
 type AddressRequest struct {
 	LANIP     string `json:"lanIP,omitempty"`
 	Port      int    `json:"port,omitempty"`
 	CustomURL string `json:"customURL,omitempty"`
 }
 
-// ChallengeRequest zet een ACME DNS-01 challengewaarde.
+// ChallengeRequest sets an ACME DNS-01 challenge value.
 type ChallengeRequest struct {
 	Value string `json:"value"`
 }
 
-// PairStartResponse is het antwoord op het starten van een koppeling.
+// PairStartResponse is the response to starting a pairing.
 type PairStartResponse struct {
 	Code      string    `json:"code"`
 	PollToken string    `json:"pollToken"`
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
-// PairPollResponse is het antwoord op pollen; ServerURL is gevuld zodra gekoppeld.
+// PairPollResponse is the response to polling; ServerURL is set once paired.
 type PairPollResponse struct {
 	ServerURL string `json:"serverURL"`
 }
 
-// ClaimRequest claimt een koppelcode.
+// ClaimRequest claims a pairing code.
 type ClaimRequest struct {
 	Code string `json:"code"`
 }
 
-// ConfigResponse bevat de configuratie voor servers.
+// ConfigResponse contains the configuration for servers.
 type ConfigResponse struct {
 	TMDBKey string `json:"tmdbKey"`
 }
 
-// ErrorResponse is de JSON-foutvorm.
+// ErrorResponse is the JSON error shape. Message is an English description
+// for logs and developers; clients should translate Code (one of the Code*
+// constants) for display.
 type ErrorResponse struct {
-	Fout string `json:"fout"`
+	Message string `json:"error"`
+	Code    string `json:"code"`
 }
+
+// Error codes returned in ErrorResponse.Code. They are stable: clients may
+// rely on them to show a translated message.
+const (
+	// CodeNotFound (404): unknown route.
+	CodeNotFound = "not_found"
+	// CodeRateLimited (429): too many requests; see the Retry-After header.
+	CodeRateLimited = "rate_limited"
+	// CodeInvalidJSON (400): the request body is not valid JSON.
+	CodeInvalidJSON = "invalid_json"
+	// CodeRequestTooLarge (413): the request body exceeds 64 KB.
+	CodeRequestTooLarge = "request_too_large"
+	// CodeUnreadableRequest (400): the request body could not be read.
+	CodeUnreadableRequest = "unreadable_request"
+	// CodeInternal (500): internal error.
+	CodeInternal = "internal_error"
+	// CodeIDAllocationFailed (500): no free server id could be assigned.
+	CodeIDAllocationFailed = "id_allocation_failed"
+	// CodeInvalidSignature (401): missing, malformed or invalid signature,
+	// unknown server id or clock skew too large.
+	CodeInvalidSignature = "invalid_signature"
+	// CodeForbidden (403): the signed server id does not match the {id} in the path.
+	CodeForbidden = "forbidden"
+	// CodeInvalidPublicKey (400): the public key is not a base64url Ed25519 key.
+	CodeInvalidPublicKey = "invalid_public_key"
+	// CodeInvalidAddressRequest (400): neither or both of LAN address and custom URL given.
+	CodeInvalidAddressRequest = "invalid_address_request"
+	// CodeInvalidCustomURL (400): the custom URL is not acceptable (see ValidCustomURL).
+	CodeInvalidCustomURL = "invalid_custom_url"
+	// CodeInvalidLANIP (400): the LAN IP is not a private IPv4 address.
+	CodeInvalidLANIP = "invalid_lan_ip"
+	// CodeInvalidPort (400): the port is not between 1 and 65535.
+	CodeInvalidPort = "invalid_port"
+	// CodeDNSFailed (502): the DNS provider could not set or delete the record.
+	CodeDNSFailed = "dns_failed"
+	// CodeInvalidChallenge (400): the ACME challenge value is not 1–255 base64url characters.
+	CodeInvalidChallenge = "invalid_challenge"
+	// CodeTooManyChallenges (409): the maximum number of ACME TXT values is already set.
+	CodeTooManyChallenges = "too_many_challenges"
+	// CodeTooManyPendingCodes (503): too many open pairing codes; try again later.
+	CodeTooManyPendingCodes = "too_many_pending_codes"
+	// CodePairingUnknown (404): unknown poll token (or already fetched and past its window).
+	CodePairingUnknown = "pairing_unknown"
+	// CodePairingCodeUnknown (404): unknown or malformed pairing code.
+	CodePairingCodeUnknown = "pairing_code_unknown"
+	// CodePairingCodeExpired (410): the pairing code has expired.
+	CodePairingCodeExpired = "pairing_code_expired"
+	// CodePairingCodeClaimed (409): the pairing code has already been used.
+	CodePairingCodeClaimed = "pairing_code_claimed"
+	// CodeNoAddress (412): the server has no address yet; set one first.
+	CodeNoAddress = "no_address"
+)

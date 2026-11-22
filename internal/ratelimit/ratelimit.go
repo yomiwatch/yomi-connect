@@ -1,5 +1,5 @@
-// Package ratelimit beperkt het aantal verzoeken per sleutel (bijv. IP of server-id)
-// met een vast venster.
+// Package ratelimit limits the number of requests per key (e.g. IP or server
+// id) with a fixed window.
 package ratelimit
 
 import (
@@ -12,9 +12,8 @@ type window struct {
 	count int
 }
 
-// Limiter staat maximaal limit verzoeken per sleutel toe binnen een venster van per.
-// Een venster begint bij het eerste toegestane verzoek van de sleutel. Veilig voor
-// gelijktijdig gebruik.
+// Limiter allows at most limit requests per key within a window of per. A
+// window starts at the key's first allowed request. Safe for concurrent use.
 type Limiter struct {
 	limit int
 	per   time.Duration
@@ -25,9 +24,9 @@ type Limiter struct {
 	lastSweep time.Time
 }
 
-const sweepEvery = time.Second // vegen hoogstens zo vaak
+const sweepEvery = time.Second // sweep at most this often
 
-// New maakt een Limiter. now levert de huidige tijd (voor tests).
+// New creates a Limiter. now provides the current time (for tests).
 func New(limit int, per time.Duration, now func() time.Time) *Limiter {
 	return &Limiter{
 		limit:   limit,
@@ -37,7 +36,7 @@ func New(limit int, per time.Duration, now func() time.Time) *Limiter {
 	}
 }
 
-// Allow meldt of een verzoek van sleutel key binnen de limiet valt, en telt het mee als dat zo is.
+// Allow reports whether a request for key is within the limit, and counts it if so.
 func (l *Limiter) Allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -57,9 +56,9 @@ func (l *Limiter) Allow(key string) bool {
 	return true
 }
 
-// sweep verwijdert sleutels waarvan het venster is afgelopen, hoogstens eens
-// per seconde. Moet met de lock worden aangeroepen. Allow en Exhausted
-// controleren het venster zelf, dus de uitkomst hangt niet van vegen af.
+// sweep removes keys whose window has ended, at most once per second. Must
+// be called with the lock held. Allow and Exhausted check the window
+// themselves, so the outcome does not depend on sweeping.
 func (l *Limiter) sweep(now time.Time) {
 	if d := now.Sub(l.lastSweep); !l.lastSweep.IsZero() && d >= 0 && d < sweepEvery {
 		return
@@ -72,8 +71,8 @@ func (l *Limiter) sweep(now time.Time) {
 	}
 }
 
-// Exhausted meldt of de limiet voor key in het huidige venster bereikt is,
-// zonder een verzoek mee te tellen.
+// Exhausted reports whether the limit for key has been reached in the
+// current window, without counting a request.
 func (l *Limiter) Exhausted(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -1,4 +1,4 @@
-// Package dns maakt DNS-records aan voor thuisservers.
+// Package dns creates DNS records for home servers.
 package dns
 
 import (
@@ -6,20 +6,20 @@ import (
 	"errors"
 )
 
-// MaxTXT is het maximum aan verschillende TXT-waarden per naam.
+// MaxTXT is the maximum number of distinct TXT values per name.
 const MaxTXT = 4
 
-// ErrTooManyTXT: er staan al MaxTXT andere waarden op de naam.
-var ErrTooManyTXT = errors.New("dns: te veel TXT-waarden")
+// ErrTooManyTXT means the name already has MaxTXT other values.
+var ErrTooManyTXT = errors.New("dns: too many TXT values")
 
-// Provider beheert de DNS-records.
+// Provider manages the DNS records.
 type Provider interface {
-	// SetA maakt of vervangt het A-record (er blijft er één over).
+	// SetA creates or replaces the A record (exactly one remains).
 	SetA(ctx context.Context, name, ip string) error
-	// SetTXT voegt een TXT-waarde toe (meerdere waarden mogelijk). Staat de
-	// waarde er al, dan gebeurt er niets; staan er al MaxTXT andere waarden,
-	// dan ErrTooManyTXT.
+	// SetTXT adds a TXT value (multiple values are possible). If the value
+	// is already present nothing happens; if MaxTXT other values are already
+	// present it returns ErrTooManyTXT.
 	SetTXT(ctx context.Context, name, value string) error
-	// DeleteTXT verwijdert alleen de opgegeven TXT-waarde.
+	// DeleteTXT removes only the given TXT value.
 	DeleteTXT(ctx context.Context, name, value string) error
 }

@@ -45,14 +45,14 @@ func signed(t *testing.T) (ed25519.PublicKey, int64, []byte, time.Time) {
 func TestVerifyRejectsTamperedBody(t *testing.T) {
 	pub, ts, sig, now := signed(t)
 	if VerifyRequest(pub, "POST", "/p", ts, []byte("bodY"), sig, now) == nil {
-		t.Fatal("verwachtte fout")
+		t.Fatal("expected error")
 	}
 }
 
 func TestVerifyRejectsOtherPath(t *testing.T) {
 	pub, ts, sig, now := signed(t)
 	if VerifyRequest(pub, "POST", "/q", ts, []byte("body"), sig, now) == nil {
-		t.Fatal("verwachtte fout")
+		t.Fatal("expected error")
 	}
 }
 
@@ -60,7 +60,7 @@ func TestVerifyRejectsOtherKey(t *testing.T) {
 	_, ts, sig, now := signed(t)
 	other, _ := setup(t)
 	if VerifyRequest(other, "POST", "/p", ts, []byte("body"), sig, now) == nil {
-		t.Fatal("verwachtte fout")
+		t.Fatal("expected error")
 	}
 }
 
@@ -86,7 +86,7 @@ func TestVerifyRejectsClockSkew(t *testing.T) {
 func TestParseAuthRejectsGarbage(t *testing.T) {
 	for _, h := range []string{"Bearer x", "Yomi-Sig id=a", "", "Yomi-Sig id=a,ts=zz,sig=AAAA"} {
 		if _, _, _, err := ParseAuth(h); err == nil {
-			t.Errorf("%q: verwachtte fout", h)
+			t.Errorf("%q: expected error", h)
 		}
 	}
 }

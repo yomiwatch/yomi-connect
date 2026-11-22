@@ -15,7 +15,7 @@ var privateRanges = []netip.Prefix{
 	netip.MustParsePrefix("192.168.0.0/16"),
 }
 
-// ValidPrivateIPv4 meldt of s een IPv4-adres in 10/8, 172.16/12 of 192.168/16 is.
+// ValidPrivateIPv4 reports whether s is an IPv4 address in 10/8, 172.16/12 or 192.168/16.
 func ValidPrivateIPv4(s string) bool {
 	a, err := netip.ParseAddr(s)
 	if err != nil || !a.Is4() {
@@ -29,37 +29,37 @@ func ValidPrivateIPv4(s string) bool {
 	return false
 }
 
-// ValidCustomURL controleert een eigen adres: alleen https, geen userinfo,
-// query, fragment of pad, en de host niet binnen de eigen zone.
+// ValidCustomURL checks a custom URL: https only, no userinfo, query,
+// fragment or path, and the host must not be inside our own zone.
 func ValidCustomURL(raw, zone string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return errors.New("ongeldig adres")
+		return errors.New("invalid URL")
 	}
 	if u.Scheme != "https" {
-		return errors.New("adres moet met https:// beginnen")
+		return errors.New("URL must start with https://")
 	}
 	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	if host == "" {
-		return errors.New("adres mist een hostnaam")
+		return errors.New("URL has no hostname")
 	}
 	if u.User != nil {
-		return errors.New("adres mag geen gebruikersnaam bevatten")
+		return errors.New("URL must not contain a username")
 	}
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
-		return errors.New("adres mag geen query of fragment bevatten")
+		return errors.New("URL must not contain a query or fragment")
 	}
 	if u.Path != "" && u.Path != "/" {
-		return errors.New("adres mag geen pad bevatten")
+		return errors.New("URL must not contain a path")
 	}
 	z := strings.ToLower(strings.Trim(zone, "."))
 	if z != "" && (host == z || strings.HasSuffix(host, "."+z)) {
-		return errors.New("adres mag niet onder de eigen zone vallen")
+		return errors.New("URL must not be inside the Yomi zone")
 	}
 	return nil
 }
 
-// NormalizeCode maakt van invoer een koppelcode in hoofdletters zonder spaties.
+// NormalizeCode turns input into an upper-case pairing code without spaces.
 func NormalizeCode(s string) (string, bool) {
 	c := strings.ToUpper(strings.Join(strings.Fields(s), ""))
 	if len(c) != 6 {
@@ -73,7 +73,7 @@ func NormalizeCode(s string) (string, bool) {
 	return c, true
 }
 
-// FormatCode toont een code als "K7P 4QX".
+// FormatCode displays a code as "K7P 4QX".
 func FormatCode(c string) string {
 	if len(c) != 6 {
 		return c

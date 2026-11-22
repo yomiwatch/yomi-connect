@@ -138,22 +138,22 @@ func TestStartFull(t *testing.T) {
 	m.Start()
 	code, _, _, _ := m.Start()
 	if _, _, _, err := m.Start(); err != ErrFull {
-		t.Fatalf("derde start: %v, verwachtte ErrFull", err)
+		t.Fatalf("third start: %v, expected ErrFull", err)
 	}
-	// Een geclaimde code staat niet meer open.
+	// A claimed code is no longer pending.
 	if err := m.Claim(code, "https://a"); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := m.Start(); err != nil {
-		t.Fatalf("na claim: %v", err)
+		t.Fatalf("after claim: %v", err)
 	}
 	if _, _, _, err := m.Start(); err != ErrFull {
-		t.Fatalf("weer vol: %v", err)
+		t.Fatalf("full again: %v", err)
 	}
-	// Verlopen codes staan ook niet meer open.
+	// Expired codes are no longer pending either.
 	c.add(10*time.Minute + time.Second)
 	if _, _, _, err := m.Start(); err != nil {
-		t.Fatalf("na verlopen: %v", err)
+		t.Fatalf("after expiry: %v", err)
 	}
 }
 
@@ -161,20 +161,20 @@ func TestCleanupAmortized(t *testing.T) {
 	m, c := newM()
 	_, tokA, _, _ := m.Start()
 	m.Start()
-	c.add(20*time.Minute + time.Second) // beide voorbij bewaartijd
+	c.add(20*time.Minute + time.Second) // both past retention
 	m.mu.Lock()
-	m.lastCleanup = c.now() // net opgeruimd
+	m.lastCleanup = c.now() // just cleaned up
 	m.mu.Unlock()
 	m.Poll("x")
 	m.mu.Lock()
 	n := len(m.byToken)
 	m.mu.Unlock()
 	if n != 2 {
-		t.Fatalf("binnen een seconde opgeruimd: %d items", n)
+		t.Fatalf("cleaned up within a second: %d items", n)
 	}
-	// Ook zonder opruimen is een verlopen item onbekend.
+	// Even without cleanup an expired item is unknown.
 	if _, err := m.Poll(tokA); err != ErrUnknown {
-		t.Fatalf("poll verlopen item: %v", err)
+		t.Fatalf("poll expired item: %v", err)
 	}
 	c.add(time.Second)
 	m.Poll("x")
@@ -182,6 +182,6 @@ func TestCleanupAmortized(t *testing.T) {
 	n = len(m.byToken)
 	m.mu.Unlock()
 	if n != 0 {
-		t.Fatalf("na een seconde niet opgeruimd: %d items", n)
+		t.Fatalf("not cleaned up after a second: %d items", n)
 	}
 }

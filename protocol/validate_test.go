@@ -17,8 +17,8 @@ func TestValidPrivateIPv4(t *testing.T) {
 
 func TestValidCustomURL(t *testing.T) {
 	const zone = "s.yomi.watch"
-	ok := []string{"https://media.mijndomein.nl", "https://media.mijndomein.nl:8443", "https://media.mijndomein.nl/"}
-	bad := []string{"http://media.mijndomein.nl", "https://x.nl/pad", "https://abc.s.yomi.watch", "https://s.yomi.watch",
+	ok := []string{"https://media.mydomain.example", "https://media.mydomain.example:8443", "https://media.mydomain.example/"}
+	bad := []string{"http://media.mydomain.example", "https://x.nl/path", "https://abc.s.yomi.watch", "https://s.yomi.watch",
 		"https://abc.s.yomi.watch.", "https://s.yomi.watch.", "https://ABC.S.YOMI.WATCH", "https://.", "https://user@x.nl", "https://x.nl?a=1", "https://x.nl#f", "", "https://"}
 	for _, u := range ok {
 		if err := ValidCustomURL(u, zone); err != nil {

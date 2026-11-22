@@ -38,7 +38,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 	for _, s := range splitList(def("YOMI_CONNECT_TRUSTED_PROXIES", "127.0.0.0/8,::1/128")) {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {
-			return config{}, fmt.Errorf("YOMI_CONNECT_TRUSTED_PROXIES: ongeldige CIDR %q", s)
+			return config{}, fmt.Errorf("YOMI_CONNECT_TRUSTED_PROXIES: invalid CIDR %q", s)
 		}
 		c.TrustedProxies = append(c.TrustedProxies, p)
 	}
@@ -46,10 +46,10 @@ func loadConfig(getenv func(string) string) (config, error) {
 	case "memory":
 	case "cloudflare":
 		if c.CloudflareToken == "" || c.CloudflareZoneID == "" {
-			return config{}, fmt.Errorf("YOMI_DNS=cloudflare vereist CLOUDFLARE_API_TOKEN en CLOUDFLARE_ZONE_ID")
+			return config{}, fmt.Errorf("YOMI_DNS=cloudflare requires CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID")
 		}
 	default:
-		return config{}, fmt.Errorf("YOMI_DNS: onbekende waarde %q (kies memory of cloudflare)", c.DNS)
+		return config{}, fmt.Errorf("YOMI_DNS: unknown value %q (choose memory or cloudflare)", c.DNS)
 	}
 	return c, nil
 }

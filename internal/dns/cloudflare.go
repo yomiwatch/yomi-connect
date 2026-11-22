@@ -14,12 +14,14 @@ import (
 
 const defaultCloudflareURL = "https://api.cloudflare.com/client/v4"
 
-// Cloudflare is een Provider op basis van de Cloudflare DNS-API.
+// Cloudflare is a Provider backed by the Cloudflare DNS API.
 type Cloudflare struct {
 	token, zoneID, baseURL string
 	client                 *http.Client
 }
 
+// NewCloudflare creates a Cloudflare provider. An empty baseURL means the
+// public Cloudflare API.
 func NewCloudflare(token, zoneID string, baseURL string) *Cloudflare {
 	if baseURL == "" {
 		baseURL = defaultCloudflareURL
@@ -105,7 +107,7 @@ func (c *Cloudflare) find(ctx context.Context, typ, name, content string) ([]cfR
 	}
 	var recs []cfRecord
 	if err := json.Unmarshal(res, &recs); err != nil {
-		return nil, fmt.Errorf("cloudflare: ongeldig antwoord: %w", err)
+		return nil, fmt.Errorf("cloudflare: invalid response: %w", err)
 	}
 	return recs, nil
 }
@@ -127,8 +129,8 @@ func (c *Cloudflare) SetA(ctx context.Context, name, ip string) error {
 	if _, err := c.do(ctx, http.MethodPut, c.recordsPath()+"/"+url.PathEscape(recs[0].ID), body); err != nil {
 		return err
 	}
-	// Overgebleven A-records (bijv. van een eerdere halve poging) weg, zodat
-	// de naam naar precies één adres wijst.
+	// Remove leftover A records (e.g. from an earlier partial attempt), so
+	// the name points to exactly one address.
 	for _, r := range recs[1:] {
 		if _, err := c.do(ctx, http.MethodDelete, c.recordsPath()+"/"+url.PathEscape(r.ID), nil); err != nil {
 			return err
@@ -137,8 +139,7 @@ func (c *Cloudflare) SetA(ctx context.Context, name, ip string) error {
 	return nil
 }
 
-// txtContent haalt eventuele aanhalingstekens weg die Cloudflare om
-// TXT-inhoud kan zetten.
+// txtContent strips any quotes Cloudflare may put around TXT content.
 func txtContent(s string) string {
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		return s[1 : len(s)-1]

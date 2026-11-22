@@ -61,16 +61,16 @@ func TestMemorySetTXTMax(t *testing.T) {
 		}
 	}
 	if err := m.SetTXT(ctx, "n", "e"); !errors.Is(err, ErrTooManyTXT) {
-		t.Fatalf("vijfde waarde: %v", err)
+		t.Fatalf("fifth value: %v", err)
 	}
 	if err := m.SetTXT(ctx, "n", "d"); err != nil {
-		t.Fatalf("bestaande waarde opnieuw: %v", err)
+		t.Fatalf("existing value again: %v", err)
 	}
 	if got := m.TXT("n"); len(got) != 4 {
 		t.Fatalf("TXT = %v", got)
 	}
 	m.DeleteTXT(ctx, "n", "a")
 	if err := m.SetTXT(ctx, "n", "e"); err != nil {
-		t.Fatalf("na opruimen: %v", err)
+		t.Fatalf("after cleanup: %v", err)
 	}
 }
