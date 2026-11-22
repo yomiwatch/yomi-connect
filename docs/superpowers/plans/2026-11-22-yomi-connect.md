@@ -4,7 +4,7 @@
 
 **Goal:** De koppeldienst van Yomi: servers registreren met een eigen sleutelpaar, krijgen een adres `<id>.s.yomi.watch` dat naar hun LAN-IP wijst, kunnen DNS-01-records zetten voor Let's Encrypt, en tv's koppelen zich aan een server met een 6-tekencode. Plus een Go-clientpakket dat `yomi-server` gebruikt.
 
-**Architecture:** Eén Go-module `github.com/flowan/yomi-connect`. Publieke pakketten `protocol` (typen, ondertekenen/verifiëren, validatie) en `client` (gebruikt door yomi-server). Interne pakketten voor opslag (SQLite), DNS (interface + geheugen + Cloudflare), koppelcodes (in geheugen), rate limiting en de HTTP-API. `cmd/yomi-connect` start de dienst; draait achter een TLS-proxy op `https://connect.yomi.watch`.
+**Architecture:** Eén Go-module `github.com/flowan/yomi-connect`. Publieke pakketten `protocol` (typen, ondertekenen/verifiëren, validatie) en `client` (gebruikt door yomi-server). Interne pakketten voor opslag (SQLite), DNS (interface + geheugen + Cloudflare), koppelcodes (in geheugen), rate limiting en de HTTP-API. `cmd/yomi-connect` start de dienst; draait achter Caddy (TLS via Let's Encrypt) op `https://connect.yomi.watch`.
 
 **Tech Stack:** Go ≥ 1.23 (`net/http` ServeMux met methode-patronen, `crypto/ed25519`, `log/slog`), `modernc.org/sqlite` (pure Go), Cloudflare API v4 via `net/http` (geen SDK). Geen andere afhankelijkheden.
 
@@ -154,7 +154,7 @@ Geldigheid 10 min. Na een geslaagde `Poll` met adres blijft het token nog 1 min 
 - Produces:
 ```go
 // api
-type Config struct { Zone string; TMDBKey string; AllowedOrigins []string; Now func() time.Time }
+type Config struct { Zone string; TMDBKey string; AllowedOrigins []string; TrustedProxies []netip.Prefix; Now func() time.Time }
 func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) http.Handler
 // client
 func New(baseURL string, priv ed25519.PrivateKey, id string) *Client // id "" vóór registratie
@@ -181,7 +181,7 @@ Routes:
 | `GET /v1/config` | sig | 200 `ConfigResponse` |
 | `OPTIONS *` | – | CORS-preflight voor de pair-routes |
 
-Auth-middleware: `ParseAuth`, server ophalen (onbekend → 401), id in header == `{id}` in pad (anders 403), `VerifyRequest` met `cfg.Now()` (fout → 401). Body max 64 KB (413). Rate limits uit Global Constraints (429). Client-IP: `X-Forwarded-For` alleen als de verbinding van loopback komt (proxy), anders `RemoteAddr`.
+Auth-middleware: `ParseAuth`, server ophalen (onbekend → 401), id in header == `{id}` in pad (anders 403), `VerifyRequest` met `cfg.Now()` (fout → 401). Body max 64 KB (413). Rate limits uit Global Constraints (429). Client-IP: `X-Forwarded-For` (laatste waarde) alleen als `RemoteAddr` binnen `Config.TrustedProxies` valt (standaard loopback), anders `RemoteAddr`. Test: `TestClientIPFromTrustedProxy` (verzoek van 127.0.0.1 met `X-Forwarded-For: 203.0.113.9` telt voor 203.0.113.9; van een niet-vertrouwd adres telt de header niet).
 
 - [ ] **Step 1: Write the failing tests** — met `dns.NewMemory()`, `store.Open(":memory:")`, nepklok:
   - `TestRegisterAndSetAddress`: register → `SetAddress("192.168.2.6", 8443)` → memory-DNS heeft A `<id>.s.yomi.watch` = `192.168.2.6`.
@@ -201,12 +201,13 @@ Auth-middleware: `ParseAuth`, server ophalen (onbekend → 401), id in header ==
 
 ### Task 8: Programma, Docker en documentatie
 
-**Files:** Create `cmd/yomi-connect/main.go`, `Dockerfile`, Modify `README.md`
+**Files:** Create `cmd/yomi-connect/main.go`, `Dockerfile`, `deploy/Caddyfile`, `deploy/compose.yaml`, Modify `README.md`
 
-Configuratie via omgevingsvariabelen: `YOMI_CONNECT_ADDR` (standaard `:8080`), `YOMI_CONNECT_DB` (standaard `yomi-connect.db`), `YOMI_CONNECT_ZONE` (standaard `s.yomi.watch`), `YOMI_CONNECT_ORIGINS` (komma-gescheiden, standaard `*`), `YOMI_DNS` (`memory` | `cloudflare`, standaard `memory`), `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE_ID`, `TMDB_KEY`. Ontbreekt bij `cloudflare` een token/zone-ID → stoppen met duidelijke melding. Logging met `log/slog` (JSON). Graceful shutdown op SIGTERM.
+Configuratie via omgevingsvariabelen: `YOMI_CONNECT_ADDR` (standaard `:8080`), `YOMI_CONNECT_DB` (standaard `yomi-connect.db`), `YOMI_CONNECT_ZONE` (standaard `s.yomi.watch`), `YOMI_CONNECT_ORIGINS` (komma-gescheiden, standaard `*`), `YOMI_CONNECT_TRUSTED_PROXIES` (komma-gescheiden CIDR's, standaard `127.0.0.0/8,::1/128`), `YOMI_DNS` (`memory` | `cloudflare`, standaard `memory`), `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE_ID`, `TMDB_KEY`. Ontbreekt bij `cloudflare` een token/zone-ID → stoppen met duidelijke melding. Logging met `log/slog` (JSON). Graceful shutdown op SIGTERM.
 
 - [ ] **Step 1:** `main.go` en een multi-stage `Dockerfile` (`golang:1.23` → `gcr.io/distroless/static`, `CGO_ENABLED=0`).
 - [ ] **Step 2: Verify** `go build ./... && YOMI_DNS=memory go run ./cmd/yomi-connect &` en `curl -s -X POST localhost:8080/v1/pair` — Expected: JSON met `code` (6 tekens) en `pollToken`.
 - [ ] **Step 3: Verify** `docker build -t yomi-connect .` — Expected: build slaagt.
-- [ ] **Step 4:** README: wat de dienst doet, configuratie, draaien lokaal/Docker, achter een TLS-proxy op `connect.yomi.watch`, DNS-provider instellen, Public Suffix List-aanvraag voor `s.yomi.watch`.
-- [ ] **Step 5: Commit** `git add -A && git commit -m "yomi-connect: programma, Docker en README"`
+- [ ] **Step 4:** `deploy/Caddyfile` (`connect.yomi.watch { reverse_proxy yomi-connect:8080 }`, automatische Let's Encrypt) en `deploy/compose.yaml` (services `caddy` (image `caddy:2`, poorten 80/443, volumes voor data/config) en `yomi-connect` (eigen image, volume voor de database, `YOMI_CONNECT_TRUSTED_PROXIES` = het compose-netwerk)). Verify: `docker compose -f deploy/compose.yaml config` — Expected: geen fouten.
+- [ ] **Step 5:** README: wat de dienst doet, configuratie, draaien lokaal/Docker, achter Caddy op `connect.yomi.watch` (zie `deploy/`), DNS-provider instellen, Public Suffix List-aanvraag voor `s.yomi.watch`.
+- [ ] **Step 6: Commit** `git add -A && git commit -m "yomi-connect: programma, Docker, Caddy en README"`
