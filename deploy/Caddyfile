@@ -1,0 +1,3 @@
+connect.yomi.watch {
+	reverse_proxy yomi-connect:8080
+}
