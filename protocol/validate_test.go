@@ -6,7 +6,7 @@ func TestValidPrivateIPv4(t *testing.T) {
 	tests := map[string]bool{
 		"10.1.2.3": true, "172.16.0.1": true, "172.31.255.255": true, "192.168.2.6": true,
 		"172.32.0.1": false, "127.0.0.1": false, "169.254.1.1": false, "8.8.8.8": false,
-		"::1": false, "192.168.1.300": false, "": false,
+		"::1": false, "::ffff:192.168.1.1": false, "192.168.01.1": false, "192.168.1.300": false, "": false,
 	}
 	for in, want := range tests {
 		if got := ValidPrivateIPv4(in); got != want {
@@ -19,7 +19,7 @@ func TestValidCustomURL(t *testing.T) {
 	const zone = "s.yomi.watch"
 	ok := []string{"https://media.mijndomein.nl", "https://media.mijndomein.nl:8443", "https://media.mijndomein.nl/"}
 	bad := []string{"http://media.mijndomein.nl", "https://x.nl/pad", "https://abc.s.yomi.watch", "https://s.yomi.watch",
-		"https://user@x.nl", "https://x.nl?a=1", "https://x.nl#f", "", "https://"}
+		"https://abc.s.yomi.watch.", "https://s.yomi.watch.", "https://ABC.S.YOMI.WATCH", "https://.", "https://user@x.nl", "https://x.nl?a=1", "https://x.nl#f", "", "https://"}
 	for _, u := range ok {
 		if err := ValidCustomURL(u, zone); err != nil {
 			t.Errorf("ValidCustomURL(%q) = %v, want nil", u, err)

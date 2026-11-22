@@ -39,7 +39,7 @@ func ValidCustomURL(raw, zone string) error {
 	if u.Scheme != "https" {
 		return errors.New("adres moet met https:// beginnen")
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	if host == "" {
 		return errors.New("adres mist een hostnaam")
 	}
