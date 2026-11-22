@@ -70,3 +70,10 @@ func TestLoadConfigUnknownDNS(t *testing.T) {
 		t.Fatal("verwachtte fout")
 	}
 }
+
+func TestLoadConfigTrimsTMDBKey(t *testing.T) {
+	c, err := loadConfig(env(map[string]string{"TMDB_KEY": "  sleutel\n"}))
+	if err != nil || c.TMDBKey != "sleutel" {
+		t.Fatalf("TMDBKey = %q, %v", c.TMDBKey, err)
+	}
+}

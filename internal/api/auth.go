@@ -119,6 +119,18 @@ func limitKey(addr netip.Addr) string {
 	return addr.String()
 }
 
+// failedKey is de sleutel voor het budget aan mislukte claims per IP: het
+// adres voor IPv4, de /48 voor IPv6 (wat één klant doorgaans kan krijgen).
+func failedKey(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return "ongeldig"
+	}
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 48).Masked().String()
+	}
+	return addr.String()
+}
+
 func (a *api) trusted(ip netip.Addr) bool {
 	for _, p := range a.proxies {
 		if p.Contains(ip) {

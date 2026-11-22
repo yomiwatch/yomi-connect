@@ -32,7 +32,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		DNS:              def("YOMI_DNS", "memory"),
 		CloudflareToken:  strings.TrimSpace(getenv("CLOUDFLARE_API_TOKEN")),
 		CloudflareZoneID: strings.TrimSpace(getenv("CLOUDFLARE_ZONE_ID")),
-		TMDBKey:          getenv("TMDB_KEY"),
+		TMDBKey:          strings.TrimSpace(getenv("TMDB_KEY")),
 	}
 	c.Origins = splitList(def("YOMI_CONNECT_ORIGINS", "*"))
 	for _, s := range splitList(def("YOMI_CONNECT_TRUSTED_PROXIES", "127.0.0.0/8,::1/128")) {

@@ -92,7 +92,9 @@ func (c *Client) ClearChallenge(ctx context.Context, value string) error {
 }
 
 // ClaimPairing koppelt een op de tv getoonde code aan deze server.
-// Hoofdletters en spaties maken niet uit.
+// Hoofdletters en spaties maken niet uit. Fouten (*Error) hebben status 404
+// (onbekende code), 409 (al gebruikt), 410 (verlopen), 412 (eerst een adres
+// instellen) of 429 (te veel pogingen).
 func (c *Client) ClaimPairing(ctx context.Context, code string) error {
 	return c.do(ctx, http.MethodPost, "/v1/pair/claim", protocol.ClaimRequest{Code: code}, true, nil)
 }

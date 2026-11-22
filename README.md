@@ -21,6 +21,44 @@ Yomi Connect: de koppeldienst van Yomi (Go). Koppelt tv en server met een code e
 
 Ondertekende verzoeken gebruiken Ed25519 (`Authorization: Yomi-Sig id=...,ts=...,sig=...`, klokverschil maximaal 300 s). Fouten komen als `{"fout": "..."}`.
 
+### Statuscodes
+
+`POST /v1/pair` (koppelcode aanvragen):
+
+| Status | Betekenis |
+|---|---|
+| 201 | Code, `pollToken` en vervaltijd |
+| 429 | Te veel aanvragen vanaf dit IP (30 per uur) |
+| 503 | Te veel openstaande koppelcodes (maximaal 10.000 tegelijk); later opnieuw proberen |
+
+`GET /v1/pair/{token}` (pollen door de tv):
+
+| Status | Betekenis |
+|---|---|
+| 202 | Nog niet geclaimd (`{}`) |
+| 200 | Geclaimd; `{"serverURL": ...}` met het adres van de server op het moment van claimen. Na de eerste geslaagde poll blijft dit ongeveer een minuut opvraagbaar, daarna 404 |
+| 410 | Code verlopen (10 minuten) zonder claim |
+| 404 | Onbekend token (of al opgehaald en voorbij die minuut) |
+| 429 | Te veel polls vanaf dit IP (120 per minuut) |
+
+`POST /v1/pair/claim` (claimen door de server):
+
+| Status | Betekenis |
+|---|---|
+| 204 | Gekoppeld |
+| 404 | Onbekende of ongeldige code |
+| 409 | Code is al gebruikt |
+| 410 | Code verlopen |
+| 412 | De server heeft nog geen adres; eerst `PUT /v1/servers/{id}/address` |
+| 429 | Te veel pogingen (zie limieten) |
+
+### Limieten
+
+- Registreren: 5 per uur per IP.
+- Claimen: 10 per minuut per server én per IP (IPv6 per /64). Mislukte claims (onbekende of ongeldige code): 20 per uur per server én 20 per uur per IP (IPv6 per /48); daarna 429 tot het uur om is. Over alle servers samen maximaal 3000 mislukte claims per uur; daarboven weigert de dienst alle claims (429) tot het venster om is.
+- Adres wijzigen (`PUT /v1/servers/{id}/address`): 20 per uur per server (429). Blijft het LAN-IP gelijk, dan wordt DNS niet aangeroepen (een nieuwe poort wordt wel opgeslagen).
+- ACME (`PUT`/`DELETE /v1/servers/{id}/acme-challenge`): 20 per uur per server. Maximaal 4 verschillende TXT-waarden tegelijk op `_acme-challenge.<id>.<zone>`; een vijfde geeft 409 (ruim eerst oude waarden op). Dezelfde waarde opnieuw zetten maakt geen tweede record aan.
+
 ## Configuratie
 
 Alles via omgevingsvariabelen.

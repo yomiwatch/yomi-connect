@@ -63,3 +63,23 @@ func TestExhaustedDoesNotCount(t *testing.T) {
 		t.Fatal("Exhausted na afloop venster")
 	}
 }
+
+func TestSweepAmortized(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	l := New(2, time.Hour, clk.now)
+	l.Allow("a")
+	clk.t = clk.t.Add(time.Hour)
+	l.lastSweep = clk.t // net geveegd
+	l.Allow("b")
+	if _, ok := l.windows["a"]; !ok {
+		t.Fatal("binnen een seconde geveegd")
+	}
+	clk.t = clk.t.Add(time.Second)
+	l.Allow("c")
+	if _, ok := l.windows["a"]; ok {
+		t.Fatal("na een seconde niet geveegd")
+	}
+	if len(l.windows) != 2 {
+		t.Fatalf("windows = %d, verwachtte b en c", len(l.windows))
+	}
+}

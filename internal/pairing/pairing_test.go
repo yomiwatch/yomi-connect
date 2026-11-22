@@ -25,7 +25,10 @@ func newM() (*Manager, *clock) {
 
 func TestStartPending(t *testing.T) {
 	m, c := newM()
-	code, tok, exp := m.Start()
+	code, tok, exp, err := m.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(code) != 6 || tok == "" || !exp.Equal(c.now().Add(10*time.Minute)) {
 		t.Fatalf("bad start: %q %q %v", code, tok, exp)
 	}
@@ -36,7 +39,7 @@ func TestStartPending(t *testing.T) {
 
 func TestClaimThenPoll(t *testing.T) {
 	m, _ := newM()
-	code, tok, _ := m.Start()
+	code, tok, _, _ := m.Start()
 	if err := m.Claim(code, "https://a.s.yomi.watch"); err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +56,7 @@ func TestClaimUnknownAndExpired(t *testing.T) {
 	if err := m.Claim("ZZZZZZ", "x"); err != ErrUnknown {
 		t.Fatalf("got %v", err)
 	}
-	code, tok, _ := m.Start()
+	code, tok, _, _ := m.Start()
 	c.add(10*time.Minute + time.Second)
 	if err := m.Claim(code, "x"); err != ErrExpired {
 		t.Fatalf("got %v", err)
@@ -76,7 +79,7 @@ func TestPollUnknown(t *testing.T) {
 
 func TestPollWindowAfterSuccess(t *testing.T) {
 	m, c := newM()
-	code, tok, _ := m.Start()
+	code, tok, _, _ := m.Start()
 	m.Claim(code, "https://a")
 	c.add(5 * time.Minute)
 	m.Poll(tok)
@@ -92,7 +95,7 @@ func TestPollWindowAfterSuccess(t *testing.T) {
 
 func TestClaimedPastExpiryStillPolls(t *testing.T) {
 	m, c := newM()
-	code, tok, _ := m.Start()
+	code, tok, _, _ := m.Start()
 	m.Claim(code, "https://a")
 	c.add(15 * time.Minute)
 	if u, err := m.Poll(tok); err != nil || u != "https://a" {
@@ -109,7 +112,7 @@ func TestConcurrentStartsUnique(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			codes[i], _, _ = m.Start()
+			codes[i], _, _, _ = m.Start()
 		}(i)
 	}
 	wg.Wait()
@@ -119,5 +122,66 @@ func TestConcurrentStartsUnique(t *testing.T) {
 			t.Fatalf("duplicate %s", c)
 		}
 		seen[c] = true
+	}
+}
+
+func TestDefaultMaxPending(t *testing.T) {
+	m, _ := newM()
+	if m.MaxPending != 10000 {
+		t.Fatalf("MaxPending = %d", m.MaxPending)
+	}
+}
+
+func TestStartFull(t *testing.T) {
+	m, c := newM()
+	m.MaxPending = 2
+	m.Start()
+	code, _, _, _ := m.Start()
+	if _, _, _, err := m.Start(); err != ErrFull {
+		t.Fatalf("derde start: %v, verwachtte ErrFull", err)
+	}
+	// Een geclaimde code staat niet meer open.
+	if err := m.Claim(code, "https://a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := m.Start(); err != nil {
+		t.Fatalf("na claim: %v", err)
+	}
+	if _, _, _, err := m.Start(); err != ErrFull {
+		t.Fatalf("weer vol: %v", err)
+	}
+	// Verlopen codes staan ook niet meer open.
+	c.add(10*time.Minute + time.Second)
+	if _, _, _, err := m.Start(); err != nil {
+		t.Fatalf("na verlopen: %v", err)
+	}
+}
+
+func TestCleanupAmortized(t *testing.T) {
+	m, c := newM()
+	_, tokA, _, _ := m.Start()
+	m.Start()
+	c.add(20*time.Minute + time.Second) // beide voorbij bewaartijd
+	m.mu.Lock()
+	m.lastCleanup = c.now() // net opgeruimd
+	m.mu.Unlock()
+	m.Poll("x")
+	m.mu.Lock()
+	n := len(m.byToken)
+	m.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("binnen een seconde opgeruimd: %d items", n)
+	}
+	// Ook zonder opruimen is een verlopen item onbekend.
+	if _, err := m.Poll(tokA); err != ErrUnknown {
+		t.Fatalf("poll verlopen item: %v", err)
+	}
+	c.add(time.Second)
+	m.Poll("x")
+	m.mu.Lock()
+	n = len(m.byToken)
+	m.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("na een seconde niet opgeruimd: %d items", n)
 	}
 }

@@ -20,9 +20,12 @@ type Limiter struct {
 	per   time.Duration
 	now   func() time.Time
 
-	mu      sync.Mutex
-	windows map[string]*window
+	mu        sync.Mutex
+	windows   map[string]*window
+	lastSweep time.Time
 }
+
+const sweepEvery = time.Second // vegen hoogstens zo vaak
 
 // New maakt een Limiter. now levert de huidige tijd (voor tests).
 func New(limit int, per time.Duration, now func() time.Time) *Limiter {
@@ -54,8 +57,14 @@ func (l *Limiter) Allow(key string) bool {
 	return true
 }
 
-// sweep verwijdert sleutels waarvan het venster is afgelopen. Moet met de lock worden aangeroepen.
+// sweep verwijdert sleutels waarvan het venster is afgelopen, hoogstens eens
+// per seconde. Moet met de lock worden aangeroepen. Allow en Exhausted
+// controleren het venster zelf, dus de uitkomst hangt niet van vegen af.
 func (l *Limiter) sweep(now time.Time) {
+	if d := now.Sub(l.lastSweep); !l.lastSweep.IsZero() && d >= 0 && d < sweepEvery {
+		return
+	}
+	l.lastSweep = now
 	for k, w := range l.windows {
 		if !now.Before(w.start.Add(l.per)) {
 			delete(l.windows, k)

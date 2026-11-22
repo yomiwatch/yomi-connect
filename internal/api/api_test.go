@@ -56,6 +56,11 @@ func newEnvWith(t *testing.T, d dns.Provider) *env { return newEnvCfg(t, d, nil)
 
 func newEnvCfg(t *testing.T, d dns.Provider, mod func(*api.Config)) *env {
 	t.Helper()
+	return newEnvFull(t, d, mod, nil)
+}
+
+func newEnvFull(t *testing.T, d dns.Provider, mod func(*api.Config), pmod func(*pairing.Manager)) *env {
+	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +76,11 @@ func newEnvCfg(t *testing.T, d dns.Provider, mod func(*api.Config)) *env {
 	if mod != nil {
 		mod(&cfg)
 	}
-	h := api.New(cfg, st, d, pairing.New(clk.Now))
+	pm := pairing.New(clk.Now)
+	if pmod != nil {
+		pmod(pm)
+	}
+	h := api.New(cfg, st, d, pm)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	e := &env{srv: srv, h: h, st: st, clock: clk}
@@ -364,7 +373,7 @@ func TestClaimWithoutAddress(t *testing.T) {
 	e := newEnv(t)
 	c := e.register(t)
 	ps := startPair(t, e)
-	wantStatus(t, c.ClaimPairing(ctx, ps.Code), 409)
+	wantStatus(t, c.ClaimPairing(ctx, ps.Code), 412)
 }
 
 func TestClaimTwice(t *testing.T) {
@@ -602,6 +611,12 @@ func TestUnsignedClientMethodsNeedID(t *testing.T) {
 // registratielimiet om) en geeft een client die de nepklok gebruikt.
 func (e *env) newServerClient(t *testing.T) *client.Client {
 	t.Helper()
+	c, _ := e.newServerKey(t)
+	return c
+}
+
+func (e *env) newServerKey(t *testing.T) (*client.Client, ed25519.PrivateKey) {
+	t.Helper()
 	priv := newKey(t)
 	id := ids.NewServerID()
 	if err := e.st.CreateServer(ctx, id, priv.Public().(ed25519.PublicKey)); err != nil {
@@ -609,19 +624,47 @@ func (e *env) newServerClient(t *testing.T) *client.Client {
 	}
 	c := client.New(e.srv.URL, priv, id)
 	c.Now = e.clock.Now
-	return c
+	return c, priv
+}
+
+// claimer is een server met adres die claimt vanaf een opgegeven klant-IP
+// (via X-Forwarded-For van de vertrouwde loopback-proxy).
+type claimer struct {
+	e    *env
+	id   string
+	priv ed25519.PrivateKey
+}
+
+func (e *env) newClaimer(t *testing.T) claimer {
+	t.Helper()
+	c, priv := e.newServerKey(t)
+	if err := e.st.SetAddress(ctx, c.ID, "192.168.2.6", 8443, ""); err != nil {
+		t.Fatal(err)
+	}
+	return claimer{e: e, id: c.ID, priv: priv}
+}
+
+func (c claimer) claim(code, ip string) int {
+	body := []byte(`{"code":"` + code + `"}`)
+	req := httptest.NewRequest("POST", "/v1/pair/claim", bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:5000"
+	req.Header.Set("X-Forwarded-For", ip)
+	req.Header.Set("Authorization", protocol.SignRequest(c.priv, c.id, "POST", "/v1/pair/claim", c.e.clock.Now(), body))
+	rec := httptest.NewRecorder()
+	c.e.h.ServeHTTP(rec, req)
+	return rec.Code
 }
 
 func TestClaimRateLimitPerIP(t *testing.T) {
 	e := newEnv(t)
 	for i := 0; i < 10; i++ {
 		c := e.newServerClient(t)
-		wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 409) // geen adres; telt wel mee
+		wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 412) // geen adres; telt wel mee
 	}
 	c := e.newServerClient(t)
 	wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 429)
 	e.clock.Add(61 * time.Second)
-	wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 409)
+	wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 412)
 }
 
 func TestIPv6SameSlash64SharesLimit(t *testing.T) {
@@ -692,4 +735,224 @@ func TestSuccessfulClaimsDoNotCountGlobally(t *testing.T) {
 	}
 	wantStatus(t, a.ClaimPairing(ctx, "AAAAAA"), 404)
 	wantStatus(t, a.ClaimPairing(ctx, "AAAAAA"), 429)
+}
+
+func TestFailedClaimBudgetPerCaller(t *testing.T) {
+	// Globale rem op 21: telden geweigerde pogingen mee, dan raakte die op.
+	e := newEnvCfg(t, dns.NewMemory(), func(c *api.Config) { c.MaxFailedClaims = 21 })
+	a := e.newClaimer(t)
+	for i := 0; i < 30; i++ {
+		if i > 0 && i%10 == 0 {
+			e.clock.Add(61 * time.Second) // buiten de limiet van 10/min
+		}
+		want := 404
+		if i >= 20 {
+			want = 429
+		}
+		if st := a.claim("AAAAAA", "203.0.113.1"); st != want {
+			t.Fatalf("poging %d: %d, verwachtte %d", i+1, st, want)
+		}
+	}
+	e.clock.Add(61 * time.Second)
+	// Zelfde server vanaf een ander IP: budget per server is op.
+	if st := a.claim("AAAAAA", "203.0.113.2"); st != 429 {
+		t.Fatalf("zelfde server, ander IP: %d", st)
+	}
+	// Andere server vanaf hetzelfde IP: budget per IP is op.
+	b := e.newClaimer(t)
+	if st := b.claim("AAAAAA", "203.0.113.1"); st != 429 {
+		t.Fatalf("andere server, zelfde IP: %d", st)
+	}
+	// Een geldige claim van elders lukt: de globale rem is niet uitgeput.
+	ps := startPair(t, e)
+	if st := e.newClaimer(t).claim(ps.Code, "198.51.100.5"); st != 204 {
+		t.Fatalf("geldige claim van elders: %d", st)
+	}
+	// Na een uur is er weer budget.
+	e.clock.Add(61 * time.Minute)
+	if st := a.claim("AAAAAA", "203.0.113.1"); st != 404 {
+		t.Fatalf("na een uur: %d", st)
+	}
+}
+
+func TestFailedClaimBudgetIPv6Slash48(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 20; i++ {
+		ip := "2001:db8:1:" + strconv.FormatInt(int64(i), 16) + "::1" // steeds een andere /64
+		if st := e.newClaimer(t).claim("AAAAAA", ip); st != 404 {
+			t.Fatalf("poging %d: %d", i+1, st)
+		}
+	}
+	if st := e.newClaimer(t).claim("AAAAAA", "2001:db8:1:ffff::abcd"); st != 429 {
+		t.Fatalf("zelfde /48: %d, verwachtte 429", st)
+	}
+	if st := e.newClaimer(t).claim("AAAAAA", "2001:db8:2::1"); st != 404 {
+		t.Fatalf("andere /48: %d, verwachtte 404", st)
+	}
+}
+
+func TestDefaultGlobalFailedCap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("3000 claims")
+	}
+	// 300 verschillende server/IP-paren met elk 10 foute codes (binnen alle
+	// limieten per paar): samen 3000 mislukte claims.
+	e := newEnv(t)
+	for i := 0; i < 300; i++ {
+		c := e.newClaimer(t)
+		ip := "203.0." + strconv.Itoa(i/200) + "." + strconv.Itoa(i%200+1)
+		for j := 0; j < 10; j++ {
+			if st := c.claim("AAAAAA", ip); st != 404 {
+				t.Fatalf("paar %d poging %d: %d", i, j+1, st)
+			}
+		}
+	}
+	ps := startPair(t, e)
+	if st := e.newClaimer(t).claim(ps.Code, "198.51.100.5"); st != 429 {
+		t.Fatalf("na 3000 mislukte claims: %d, verwachtte 429", st)
+	}
+}
+
+// countingDNS telt SetA-aanroepen.
+type countingDNS struct {
+	*dns.Memory
+	mu   sync.Mutex
+	setA int
+}
+
+func (c *countingDNS) SetA(ctx context.Context, name, ip string) error {
+	c.mu.Lock()
+	c.setA++
+	c.mu.Unlock()
+	return c.Memory.SetA(ctx, name, ip)
+}
+
+func TestSetAddressSameIPSkipsDNS(t *testing.T) {
+	d := &countingDNS{Memory: dns.NewMemory()}
+	e := newEnvWith(t, d)
+	c := e.register(t)
+	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetAddress(ctx, "192.168.2.6", 9443); err != nil {
+		t.Fatal(err)
+	}
+	if d.setA != 1 {
+		t.Fatalf("SetA %d keer, verwachtte 1", d.setA)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.Port != 9443 {
+		t.Fatalf("poort niet opgeslagen: %+v", srv)
+	}
+	if err := c.SetAddress(ctx, "192.168.2.7", 9443); err != nil {
+		t.Fatal(err)
+	}
+	if d.setA != 2 || d.A(c.ID+"."+zone) != "192.168.2.7" {
+		t.Fatalf("SetA %d keer, A = %q", d.setA, d.A(c.ID+"."+zone))
+	}
+}
+
+func TestSetAddressRateLimit(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	for i := 0; i < 20; i++ {
+		if err := c.SetAddress(ctx, "192.168.2."+strconv.Itoa(i+1), 8443); err != nil {
+			t.Fatalf("wijziging %d: %v", i+1, err)
+		}
+	}
+	wantStatus(t, c.SetAddress(ctx, "192.168.3.1", 8443), 429)
+	wantStatus(t, c.SetCustomURL(ctx, "https://media.mijndomein.nl"), 429)
+	if got := e.mem.A(c.ID + "." + zone); got != "192.168.2.20" {
+		t.Fatalf("A = %q", got)
+	}
+	// Een andere server heeft een eigen budget.
+	if err := e.register(t).SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.Add(61 * time.Minute)
+	if err := c.SetAddress(ctx, "192.168.3.1", 8443); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestACMEChallengeMaxValues(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	name := "_acme-challenge." + c.ID + "." + zone
+	for _, v := range []string{"w1", "w2", "w3", "w4"} {
+		if err := c.SetChallenge(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantStatus(t, c.SetChallenge(ctx, "w5"), 409)
+	// Dezelfde waarde nog eens is geen nieuwe waarde.
+	if err := c.SetChallenge(ctx, "w4"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.mem.TXT(name); len(got) != 4 {
+		t.Fatalf("TXT = %v", got)
+	}
+	if err := c.ClearChallenge(ctx, "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetChallenge(ctx, "w5"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPairStartFull(t *testing.T) {
+	e := newEnvFull(t, dns.NewMemory(), nil, func(m *pairing.Manager) { m.MaxPending = 1 })
+	startPair(t, e)
+	resp, err := http.Post(e.srv.URL+"/v1/pair", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var er protocol.ErrorResponse
+	json.NewDecoder(resp.Body).Decode(&er)
+	if resp.StatusCode != 503 || er.Fout == "" {
+		t.Fatalf("status %d, fout %q", resp.StatusCode, er.Fout)
+	}
+}
+
+func TestSetAddressRejectsNonPrivate(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	for _, ip := range []string{"127.0.0.1", "169.254.1.1", "::1", "192.168.1.300"} {
+		wantStatus(t, c.SetAddress(ctx, ip, 8443), 400)
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "" {
+		t.Fatalf("A-record gezet: %q", got)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.LANIP != "" {
+		t.Fatalf("opgeslagen: %+v", srv)
+	}
+}
+
+func TestPollKeepsAddressAtClaimTime(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	ps := startPair(t, e)
+	if err := c.ClaimPairing(ctx, ps.Code); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetAddress(ctx, "192.168.2.7", 9443); err != nil {
+		t.Fatal(err)
+	}
+	st, body := poll(t, e, ps.PollToken)
+	var pr protocol.PairPollResponse
+	json.Unmarshal(body, &pr)
+	if want := "https://" + c.ID + "." + zone + ":8443"; st != 200 || pr.ServerURL != want {
+		t.Fatalf("poll: %d %q, verwachtte %q", st, pr.ServerURL, want)
+	}
+	if err := c.SetCustomURL(ctx, "https://media.mijndomein.nl"); err != nil {
+		t.Fatal(err)
+	}
+	if _, body := poll(t, e, ps.PollToken); !strings.Contains(string(body), ":8443") {
+		t.Fatalf("tweede poll: %s", body)
+	}
 }

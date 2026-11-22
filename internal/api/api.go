@@ -31,7 +31,9 @@ type Config struct {
 	// Now levert de tijd (voor tests); nil betekent time.Now.
 	Now func() time.Time
 	// MaxFailedClaims is het aantal mislukte claims (onbekende of ongeldige
-	// code) per uur over alle servers samen; 0 betekent 600.
+	// code) per uur over alle servers samen; 0 betekent 3000. Daarnaast
+	// heeft elke server en elk IP (IPv6 per /48) een eigen budget van 20
+	// mislukte claims per uur, zodat één partij de globale rem niet opmaakt.
 	MaxFailedClaims int
 }
 
@@ -42,8 +44,9 @@ type api struct {
 	pair    *pairing.Manager
 	proxies []netip.Prefix
 
-	register, pairStart, poll, claim, claimIP, acme *ratelimit.Limiter
-	failedClaims                                    *ratelimit.Limiter // sleutel "global"
+	register, pairStart, poll, claim, claimIP, acme, address *ratelimit.Limiter
+	failedServer, failedIP                                   *ratelimit.Limiter
+	failedClaims                                             *ratelimit.Limiter // sleutel "global"
 }
 
 // New geeft de HTTP-handler voor de API.
@@ -62,10 +65,13 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) http.H
 	a.claimIP = ratelimit.New(10, time.Minute, cfg.Now)
 	maxFailed := cfg.MaxFailedClaims
 	if maxFailed <= 0 {
-		maxFailed = 600
+		maxFailed = 3000
 	}
 	a.failedClaims = ratelimit.New(maxFailed, time.Hour, cfg.Now)
+	a.failedServer = ratelimit.New(20, time.Hour, cfg.Now)
+	a.failedIP = ratelimit.New(20, time.Hour, cfg.Now)
 	a.acme = ratelimit.New(20, time.Hour, cfg.Now)
+	a.address = ratelimit.New(20, time.Hour, cfg.Now)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/servers", a.handleRegister)
@@ -174,6 +180,10 @@ func (a *api) handleRegister(w http.ResponseWriter, r *http.Request) {
 func (a *api) hostname(id string) string { return id + "." + a.cfg.Zone }
 
 func (a *api) handleAddress(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
+	if !a.address.Allow(srv.ID) {
+		tooMany(w)
+		return
+	}
 	var req protocol.AddressRequest
 	if !decode(w, body, &req) {
 		return
@@ -200,9 +210,13 @@ func (a *api) handleAddress(w http.ResponseWriter, r *http.Request, srv store.Se
 			writeError(w, http.StatusBadRequest, "poort moet tussen 1 en 65535 liggen")
 			return
 		}
-		if err := a.dns.SetA(r.Context(), a.hostname(srv.ID), req.LANIP); err != nil {
-			writeError(w, http.StatusBadGateway, "DNS-record kon niet gezet worden")
-			return
+		// Zelfde IP (alleen de poort wijzigt): DNS klopt al. De opgeslagen
+		// staat loopt nooit voor op DNS, dus dit is veilig.
+		if req.LANIP != srv.LANIP {
+			if err := a.dns.SetA(r.Context(), a.hostname(srv.ID), req.LANIP); err != nil {
+				writeError(w, http.StatusBadGateway, "DNS-record kon niet gezet worden")
+				return
+			}
 		}
 		if err := a.st.SetAddress(r.Context(), srv.ID, req.LANIP, req.Port, ""); err != nil {
 			writeError(w, http.StatusInternalServerError, "interne fout")
@@ -248,7 +262,12 @@ func (a *api) handleSetChallenge(w http.ResponseWriter, r *http.Request, srv sto
 	if !ok {
 		return
 	}
-	if err := a.dns.SetTXT(r.Context(), "_acme-challenge."+a.hostname(srv.ID), v); err != nil {
+	err := a.dns.SetTXT(r.Context(), "_acme-challenge."+a.hostname(srv.ID), v)
+	if errors.Is(err, dns.ErrTooManyTXT) {
+		writeError(w, http.StatusConflict, "te veel openstaande ACME-uitdagingen; ruim eerst oude op")
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusBadGateway, "DNS-record kon niet gezet worden")
 		return
 	}
@@ -272,7 +291,16 @@ func (a *api) handlePairStart(w http.ResponseWriter, r *http.Request) {
 		tooMany(w)
 		return
 	}
-	code, token, expires := a.pair.Start()
+	code, token, expires, err := a.pair.Start()
+	if errors.Is(err, pairing.ErrFull) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusServiceUnavailable, "te veel openstaande koppelcodes, probeer het later opnieuw")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "interne fout")
+		return
+	}
 	writeJSON(w, http.StatusCreated, protocol.PairStartResponse{Code: code, PollToken: token, ExpiresAt: expires})
 }
 
@@ -301,8 +329,9 @@ const globalKey = "global"
 func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
 	// Beide limieten tellen elk verzoek mee (geen kortsluiting), zodat
 	// wisselen van server of IP geen extra pogingen oplevert.
+	ip := a.clientIP(r)
 	okServer := a.claim.Allow(srv.ID)
-	okIP := a.claimIP.Allow(limitKey(a.clientIP(r)))
+	okIP := a.claimIP.Allow(limitKey(ip))
 	if !okServer || !okIP {
 		tooMany(w)
 		return
@@ -313,7 +342,14 @@ func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Serv
 	}
 	serverURL := srv.URL(a.cfg.Zone)
 	if serverURL == "" {
-		writeError(w, http.StatusConflict, "Stel eerst een adres in")
+		writeError(w, http.StatusPreconditionFailed, "Stel eerst een adres in")
+		return
+	}
+	// Eigen budget aan mislukte claims per server en per IP (IPv6 per /48):
+	// wie dat op heeft, raakt de koppeling en de globale rem niet meer.
+	ipKey := failedKey(ip)
+	if a.failedServer.Exhausted(srv.ID) || a.failedIP.Exhausted(ipKey) {
+		tooMany(w)
 		return
 	}
 	// Globale rem op raden: zijn er dit uur al te veel mislukte claims, dan
@@ -322,9 +358,14 @@ func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Serv
 		tooMany(w)
 		return
 	}
+	failed := func() {
+		a.failedServer.Allow(srv.ID)
+		a.failedIP.Allow(ipKey)
+		a.failedClaims.Allow(globalKey)
+	}
 	code, ok := protocol.NormalizeCode(req.Code)
 	if !ok {
-		a.failedClaims.Allow(globalKey)
+		failed()
 		writeError(w, http.StatusNotFound, "onbekende koppelcode")
 		return
 	}
@@ -333,7 +374,7 @@ func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Serv
 	case err == nil:
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, pairing.ErrUnknown):
-		a.failedClaims.Allow(globalKey)
+		failed()
 		writeError(w, http.StatusNotFound, "onbekende koppelcode")
 	case errors.Is(err, pairing.ErrExpired):
 		writeError(w, http.StatusGone, "koppelcode verlopen")
