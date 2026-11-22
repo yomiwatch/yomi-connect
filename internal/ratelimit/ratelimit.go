@@ -62,3 +62,16 @@ func (l *Limiter) sweep(now time.Time) {
 		}
 	}
 }
+
+// Exhausted meldt of de limiet voor key in het huidige venster bereikt is,
+// zonder een verzoek mee te tellen.
+func (l *Limiter) Exhausted(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	w, ok := l.windows[key]
+	if !ok || !l.now().Before(w.start.Add(l.per)) {
+		return false
+	}
+	return w.count >= l.limit
+}

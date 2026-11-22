@@ -41,3 +41,25 @@ func TestLimiterKeysIndependent(t *testing.T) {
 		t.Fatal("key b: want true")
 	}
 }
+
+func TestExhaustedDoesNotCount(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	l := New(2, time.Hour, clk.now)
+	for i := 0; i < 5; i++ {
+		if l.Exhausted("a") {
+			t.Fatal("Exhausted vóór gebruik")
+		}
+	}
+	l.Allow("a")
+	if l.Exhausted("a") {
+		t.Fatal("Exhausted na 1 van 2")
+	}
+	l.Allow("a")
+	if !l.Exhausted("a") {
+		t.Fatal("niet Exhausted na 2 van 2")
+	}
+	clk.t = clk.t.Add(time.Hour)
+	if l.Exhausted("a") {
+		t.Fatal("Exhausted na afloop venster")
+	}
+}

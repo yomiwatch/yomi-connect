@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/flowan/yomi-connect/client"
 	"github.com/flowan/yomi-connect/internal/api"
 	"github.com/flowan/yomi-connect/internal/dns"
+	"github.com/flowan/yomi-connect/internal/ids"
 	"github.com/flowan/yomi-connect/internal/pairing"
 	"github.com/flowan/yomi-connect/internal/store"
 	"github.com/flowan/yomi-connect/protocol"
@@ -50,7 +52,9 @@ type env struct {
 	clock *clock
 }
 
-func newEnvWith(t *testing.T, d dns.Provider) *env {
+func newEnvWith(t *testing.T, d dns.Provider) *env { return newEnvCfg(t, d, nil) }
+
+func newEnvCfg(t *testing.T, d dns.Provider, mod func(*api.Config)) *env {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -58,12 +62,16 @@ func newEnvWith(t *testing.T, d dns.Provider) *env {
 	}
 	t.Cleanup(func() { st.Close() })
 	clk := &clock{t: time.Now()}
-	h := api.New(api.Config{
+	cfg := api.Config{
 		Zone:           zone,
 		TMDBKey:        "tmdb-geheim",
 		AllowedOrigins: []string{"https://flowan.github.io"},
 		Now:            clk.Now,
-	}, st, d, pairing.New(clk.Now))
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	h := api.New(cfg, st, d, pairing.New(clk.Now))
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	e := &env{srv: srv, h: h, st: st, clock: clk}
@@ -250,6 +258,18 @@ func TestSignatureFromOtherServer(t *testing.T) {
 	r2.Body.Close()
 	if r2.StatusCode != 401 {
 		t.Fatalf("ander pad getekend: status %d", r2.StatusCode)
+	}
+	// Rommelhandtekening met bestaand id en pad van een ander: 401, niet 403,
+	// zodat het bestaan van een id niet te peilen is.
+	req, _ = http.NewRequest("PUT", e.srv.URL+"/v1/servers/"+b.ID+"/address", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Yomi-Sig id="+a.ID+",ts="+strconv.FormatInt(e.clock.Now().Unix(), 10)+",sig=AAAA")
+	r4, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r4.Body.Close()
+	if r4.StatusCode != 401 {
+		t.Fatalf("rommelhandtekening met ander pad: status %d, verwachtte 401", r4.StatusCode)
 	}
 	// Onbekend id, ontbrekende header.
 	if resp := signedRequest(t, e, privA, "onbekend22", "GET", "/v1/config", nil, e.clock.Now()); resp.StatusCode != 401 {
@@ -576,4 +596,100 @@ func TestUnsignedClientMethodsNeedID(t *testing.T) {
 	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err == nil {
 		t.Fatal("verwachtte fout zonder id")
 	}
+}
+
+// newServerClient maakt een server rechtstreeks in de store (buiten de
+// registratielimiet om) en geeft een client die de nepklok gebruikt.
+func (e *env) newServerClient(t *testing.T) *client.Client {
+	t.Helper()
+	priv := newKey(t)
+	id := ids.NewServerID()
+	if err := e.st.CreateServer(ctx, id, priv.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(e.srv.URL, priv, id)
+	c.Now = e.clock.Now
+	return c
+}
+
+func TestClaimRateLimitPerIP(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 10; i++ {
+		c := e.newServerClient(t)
+		wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 409) // geen adres; telt wel mee
+	}
+	c := e.newServerClient(t)
+	wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 429)
+	e.clock.Add(61 * time.Second)
+	wantStatus(t, c.ClaimPairing(ctx, "AAAAAA"), 409)
+}
+
+func TestIPv6SameSlash64SharesLimit(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 5; i++ {
+		xff := "2001:db8:1:2::" + strconv.Itoa(i+1)
+		if st := registerFrom(e.h, "127.0.0.1:5000", xff); st != 201 {
+			t.Fatalf("registratie %d: %d", i, st)
+		}
+	}
+	if st := registerFrom(e.h, "127.0.0.1:5000", "2001:db8:1:2:ffff:ffff:ffff:ffff"); st != 429 {
+		t.Fatalf("zelfde /64: %d, verwachtte 429", st)
+	}
+	if st := registerFrom(e.h, "127.0.0.1:5000", "2001:db8:1:3::1"); st != 201 {
+		t.Fatalf("andere /64: %d, verwachtte 201", st)
+	}
+	// Ook rechtstreeks (zonder proxy) geldt de /64.
+	for i := 0; i < 5; i++ {
+		if st := registerFrom(e.h, "[2001:db8:9:9::"+strconv.Itoa(i+1)+"]:4000", ""); st != 201 {
+			t.Fatalf("rechtstreeks %d: %d", i, st)
+		}
+	}
+	if st := registerFrom(e.h, "[2001:db8:9:9::abcd]:4000", ""); st != 429 {
+		t.Fatalf("rechtstreeks zelfde /64: %d", st)
+	}
+}
+
+func TestGlobalFailedClaimCap(t *testing.T) {
+	e := newEnvCfg(t, dns.NewMemory(), func(c *api.Config) { c.MaxFailedClaims = 3 })
+	a := e.newServerClient(t)
+	if err := a.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	b := e.newServerClient(t)
+	if err := b.SetAddress(ctx, "192.168.2.7", 8443); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, a.ClaimPairing(ctx, "AAAAAA"), 404)
+	wantStatus(t, a.ClaimPairing(ctx, "0OI1L!"), 404) // ongeldig telt ook
+	wantStatus(t, b.ClaimPairing(ctx, "AAAAAA"), 404) // over servers heen
+	wantStatus(t, b.ClaimPairing(ctx, "AAAAAA"), 429)
+
+	// Ook een geldige code wordt geweigerd zolang het venster loopt.
+	ps := startPair(t, e)
+	wantStatus(t, a.ClaimPairing(ctx, ps.Code), 429)
+	if st, _ := poll(t, e, ps.PollToken); st != 202 {
+		t.Fatalf("koppeling aangeraakt: poll %d", st)
+	}
+
+	e.clock.Add(61 * time.Minute)
+	ps = startPair(t, e)
+	if err := a.ClaimPairing(ctx, ps.Code); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSuccessfulClaimsDoNotCountGlobally(t *testing.T) {
+	e := newEnvCfg(t, dns.NewMemory(), func(c *api.Config) { c.MaxFailedClaims = 1 })
+	a := e.newServerClient(t)
+	if err := a.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		ps := startPair(t, e)
+		if err := a.ClaimPairing(ctx, ps.Code); err != nil {
+			t.Fatalf("claim %d: %v", i, err)
+		}
+	}
+	wantStatus(t, a.ClaimPairing(ctx, "AAAAAA"), 404)
+	wantStatus(t, a.ClaimPairing(ctx, "AAAAAA"), 429)
 }

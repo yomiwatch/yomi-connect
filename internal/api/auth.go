@@ -56,12 +56,14 @@ func (a *api) signed(pathID bool, next signedHandler) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "interne fout")
 			return
 		}
-		if pathID && r.PathValue("id") != srv.ID {
-			writeError(w, http.StatusForbidden, "geen toegang tot deze server")
-			return
-		}
+		// Eerst de handtekening, dan pas het pad: anders verraadt 403-vs-401
+		// of een id bestaat.
 		if err := protocol.VerifyRequest(srv.PublicKey, r.Method, r.URL.Path, ts, body, sig, a.cfg.Now()); err != nil {
 			writeError(w, http.StatusUnauthorized, "niet geautoriseerd")
+			return
+		}
+		if pathID && r.PathValue("id") != srv.ID {
+			writeError(w, http.StatusForbidden, "geen toegang tot deze server")
 			return
 		}
 		next(w, r, srv, body)
@@ -73,25 +75,26 @@ var defaultTrustedProxies = []netip.Prefix{
 	netip.MustParsePrefix("::1/128"),
 }
 
-// clientIP geeft het IP van de klant. X-Forwarded-For (de laatste waarde, die
-// de vertrouwde proxy zelf toevoegt) telt alleen als het verzoek van een
-// vertrouwde proxy komt.
-func (a *api) clientIP(r *http.Request) string {
+// clientIP geeft het IP van de klant (zonder zone, IPv4-in-IPv6 uitgepakt).
+// X-Forwarded-For (de laatste waarde, die de vertrouwde proxy zelf toevoegt)
+// telt alleen als het verzoek van een vertrouwde proxy komt. Een onleesbaar
+// RemoteAddr geeft een ongeldig adres.
+func (a *api) clientIP(r *http.Request) netip.Addr {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	remote, err := netip.ParseAddr(host)
 	if err != nil {
-		return host
+		return netip.Addr{}
 	}
-	remote = remote.Unmap()
+	remote = remote.Unmap().WithZone("")
 	if !a.trusted(remote) {
-		return remote.String()
+		return remote
 	}
 	vals := r.Header.Values("X-Forwarded-For")
 	if len(vals) == 0 {
-		return remote.String()
+		return remote
 	}
 	last := vals[len(vals)-1]
 	if i := strings.LastIndexByte(last, ','); i >= 0 {
@@ -99,9 +102,21 @@ func (a *api) clientIP(r *http.Request) string {
 	}
 	fwd, err := netip.ParseAddr(strings.TrimSpace(last))
 	if err != nil {
-		return remote.String()
+		return remote
 	}
-	return fwd.Unmap().String()
+	return fwd.Unmap().WithZone("")
+}
+
+// limitKey is de sleutel voor limieten per IP: het adres voor IPv4, de /64
+// voor IPv6 (een aansluiting krijgt doorgaans een heel /64).
+func limitKey(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return "ongeldig"
+	}
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
 }
 
 func (a *api) trusted(ip netip.Addr) bool {

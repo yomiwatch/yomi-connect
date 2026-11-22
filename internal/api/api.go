@@ -30,6 +30,9 @@ type Config struct {
 	TrustedProxies []netip.Prefix
 	// Now levert de tijd (voor tests); nil betekent time.Now.
 	Now func() time.Time
+	// MaxFailedClaims is het aantal mislukte claims (onbekende of ongeldige
+	// code) per uur over alle servers samen; 0 betekent 600.
+	MaxFailedClaims int
 }
 
 type api struct {
@@ -39,7 +42,8 @@ type api struct {
 	pair    *pairing.Manager
 	proxies []netip.Prefix
 
-	register, pairStart, poll, claim, acme *ratelimit.Limiter
+	register, pairStart, poll, claim, claimIP, acme *ratelimit.Limiter
+	failedClaims                                    *ratelimit.Limiter // sleutel "global"
 }
 
 // New geeft de HTTP-handler voor de API.
@@ -55,6 +59,12 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) http.H
 	a.pairStart = ratelimit.New(30, time.Hour, cfg.Now)
 	a.poll = ratelimit.New(120, time.Minute, cfg.Now)
 	a.claim = ratelimit.New(10, time.Minute, cfg.Now)
+	a.claimIP = ratelimit.New(10, time.Minute, cfg.Now)
+	maxFailed := cfg.MaxFailedClaims
+	if maxFailed <= 0 {
+		maxFailed = 600
+	}
+	a.failedClaims = ratelimit.New(maxFailed, time.Hour, cfg.Now)
 	a.acme = ratelimit.New(20, time.Hour, cfg.Now)
 
 	mux := http.NewServeMux()
@@ -128,7 +138,7 @@ func preflight(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if !a.register.Allow(a.clientIP(r)) {
+	if !a.register.Allow(limitKey(a.clientIP(r))) {
 		tooMany(w)
 		return
 	}
@@ -258,7 +268,7 @@ func (a *api) handleClearChallenge(w http.ResponseWriter, r *http.Request, srv s
 }
 
 func (a *api) handlePairStart(w http.ResponseWriter, r *http.Request) {
-	if !a.pairStart.Allow(a.clientIP(r)) {
+	if !a.pairStart.Allow(limitKey(a.clientIP(r))) {
 		tooMany(w)
 		return
 	}
@@ -267,7 +277,7 @@ func (a *api) handlePairStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) handlePoll(w http.ResponseWriter, r *http.Request) {
-	if !a.poll.Allow(a.clientIP(r)) {
+	if !a.poll.Allow(limitKey(a.clientIP(r))) {
 		tooMany(w)
 		return
 	}
@@ -286,8 +296,14 @@ func (a *api) handlePoll(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const globalKey = "global"
+
 func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
-	if !a.claim.Allow(srv.ID) {
+	// Beide limieten tellen elk verzoek mee (geen kortsluiting), zodat
+	// wisselen van server of IP geen extra pogingen oplevert.
+	okServer := a.claim.Allow(srv.ID)
+	okIP := a.claimIP.Allow(limitKey(a.clientIP(r)))
+	if !okServer || !okIP {
 		tooMany(w)
 		return
 	}
@@ -300,8 +316,15 @@ func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Serv
 		writeError(w, http.StatusConflict, "Stel eerst een adres in")
 		return
 	}
+	// Globale rem op raden: zijn er dit uur al te veel mislukte claims, dan
+	// wordt de koppeling niet eens geraadpleegd.
+	if a.failedClaims.Exhausted(globalKey) {
+		tooMany(w)
+		return
+	}
 	code, ok := protocol.NormalizeCode(req.Code)
 	if !ok {
+		a.failedClaims.Allow(globalKey)
 		writeError(w, http.StatusNotFound, "onbekende koppelcode")
 		return
 	}
@@ -310,6 +333,7 @@ func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Serv
 	case err == nil:
 		w.WriteHeader(http.StatusNoContent)
 	case errors.Is(err, pairing.ErrUnknown):
+		a.failedClaims.Allow(globalKey)
 		writeError(w, http.StatusNotFound, "onbekende koppelcode")
 	case errors.Is(err, pairing.ErrExpired):
 		writeError(w, http.StatusGone, "koppelcode verlopen")
