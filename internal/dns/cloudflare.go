@@ -120,16 +120,46 @@ func (c *Cloudflare) SetA(ctx context.Context, name, ip string) error {
 		return err
 	}
 	body := recordBody("A", name, ip)
-	if len(recs) > 0 {
-		_, err = c.do(ctx, http.MethodPut, c.recordsPath()+"/"+url.PathEscape(recs[0].ID), body)
-	} else {
+	if len(recs) == 0 {
 		_, err = c.do(ctx, http.MethodPost, c.recordsPath(), body)
+		return err
 	}
-	return err
+	if _, err := c.do(ctx, http.MethodPut, c.recordsPath()+"/"+url.PathEscape(recs[0].ID), body); err != nil {
+		return err
+	}
+	// Overgebleven A-records (bijv. van een eerdere halve poging) weg, zodat
+	// de naam naar precies één adres wijst.
+	for _, r := range recs[1:] {
+		if _, err := c.do(ctx, http.MethodDelete, c.recordsPath()+"/"+url.PathEscape(r.ID), nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// txtContent haalt eventuele aanhalingstekens weg die Cloudflare om
+// TXT-inhoud kan zetten.
+func txtContent(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return s[1 : len(s)-1]
+	}
+	return s
 }
 
 func (c *Cloudflare) SetTXT(ctx context.Context, name, value string) error {
-	_, err := c.do(ctx, http.MethodPost, c.recordsPath(), recordBody("TXT", name, value))
+	recs, err := c.find(ctx, "TXT", name, "")
+	if err != nil {
+		return err
+	}
+	for _, r := range recs {
+		if txtContent(r.Content) == value {
+			return nil
+		}
+	}
+	if len(recs) >= MaxTXT {
+		return ErrTooManyTXT
+	}
+	_, err = c.do(ctx, http.MethodPost, c.recordsPath(), recordBody("TXT", name, value))
 	return err
 }
 

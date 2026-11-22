@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"slices"
 	"sync"
 )
 
@@ -26,7 +27,14 @@ func (m *Memory) SetA(_ context.Context, name, ip string) error {
 func (m *Memory) SetTXT(_ context.Context, name, value string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.txt[name] = append(m.txt[name], value)
+	vals := m.txt[name]
+	if slices.Contains(vals, value) {
+		return nil
+	}
+	if len(vals) >= MaxTXT {
+		return ErrTooManyTXT
+	}
+	m.txt[name] = append(vals, value)
 	return nil
 }
 

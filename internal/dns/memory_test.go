@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 )
@@ -36,5 +37,40 @@ func TestMemoryDeleteTXTOnlyGiven(t *testing.T) {
 	}
 	if got := m.TXT("n"); !reflect.DeepEqual(got, []string{"two"}) {
 		t.Fatalf("TXT = %v", got)
+	}
+}
+
+func TestMemorySetTXTIdempotent(t *testing.T) {
+	m := NewMemory()
+	ctx := context.Background()
+	m.SetTXT(ctx, "n", "one")
+	if err := m.SetTXT(ctx, "n", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.TXT("n"); !reflect.DeepEqual(got, []string{"one"}) {
+		t.Fatalf("TXT = %v", got)
+	}
+}
+
+func TestMemorySetTXTMax(t *testing.T) {
+	m := NewMemory()
+	ctx := context.Background()
+	for _, v := range []string{"a", "b", "c", "d"} {
+		if err := m.SetTXT(ctx, "n", v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.SetTXT(ctx, "n", "e"); !errors.Is(err, ErrTooManyTXT) {
+		t.Fatalf("vijfde waarde: %v", err)
+	}
+	if err := m.SetTXT(ctx, "n", "d"); err != nil {
+		t.Fatalf("bestaande waarde opnieuw: %v", err)
+	}
+	if got := m.TXT("n"); len(got) != 4 {
+		t.Fatalf("TXT = %v", got)
+	}
+	m.DeleteTXT(ctx, "n", "a")
+	if err := m.SetTXT(ctx, "n", "e"); err != nil {
+		t.Fatalf("na opruimen: %v", err)
 	}
 }
