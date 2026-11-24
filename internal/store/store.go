@@ -77,6 +77,12 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// Ping checks that the database answers a query.
+func (s *Store) Ping(ctx context.Context) error {
+	var one int
+	return s.db.QueryRowContext(ctx, `SELECT 1`).Scan(&one)
+}
+
 func (s *Store) CreateServer(ctx context.Context, id string, pub ed25519.PublicKey) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO servers (id, public_key, created_at) VALUES (?, ?, ?)`,

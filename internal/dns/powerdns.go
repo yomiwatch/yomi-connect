@@ -1,0 +1,242 @@
+package dns
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// recordTTL is the TTL of the A and TXT records Yomi Connect manages.
+const recordTTL = 60
+
+// PowerDNS is a Provider backed by the HTTP API of PowerDNS Authoritative.
+// The zone must already exist; with SOA-EDIT-API set on the zone, every
+// change bumps the SOA serial so secondaries are notified.
+type PowerDNS struct {
+	baseURL, apiKey, serverID, zone string
+	client                          *http.Client
+	// mu serialises the read-modify-write of TXT rrsets, so concurrent
+	// challenges for the same name cannot lose each other's values.
+	mu sync.Mutex
+}
+
+// NewPowerDNS creates a PowerDNS provider. baseURL is the API's base, e.g.
+// http://127.0.0.1:8081; serverID is usually "localhost"; zone is the zone
+// name with or without the trailing dot.
+func NewPowerDNS(baseURL, apiKey, serverID, zone string) *PowerDNS {
+	return &PowerDNS{
+		baseURL:  strings.TrimRight(baseURL, "/"),
+		apiKey:   apiKey,
+		serverID: serverID,
+		zone:     fqdn(zone),
+		client:   &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+// fqdn returns name with exactly one trailing dot.
+func fqdn(name string) string { return strings.TrimRight(name, ".") + "." }
+
+type pdnsRec struct {
+	Content  string `json:"content"`
+	Disabled bool   `json:"disabled"`
+}
+
+type pdnsSet struct {
+	Name       string    `json:"name"`
+	Type       string    `json:"type"`
+	TTL        int       `json:"ttl,omitempty"`
+	ChangeType string    `json:"changetype,omitempty"`
+	Records    []pdnsRec `json:"records,omitempty"`
+}
+
+func (p *PowerDNS) zonePath() string {
+	return "/api/v1/servers/" + url.PathEscape(p.serverID) + "/zones/" + url.PathEscape(p.zone)
+}
+
+func (p *PowerDNS) do(ctx context.Context, method, path string, body any) ([]byte, error) {
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.baseURL+path, rdr)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-API-Key", p.apiKey)
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("powerdns: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, fmt.Errorf("powerdns: %w", err)
+	}
+	if resp.StatusCode >= 300 {
+		var e struct {
+			Error string `json:"error"`
+		}
+		msg := ""
+		if json.Unmarshal(raw, &e) == nil {
+			msg = e.Error
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(string(raw))
+			if len(msg) > 200 {
+				msg = msg[:200]
+			}
+		}
+		return nil, fmt.Errorf("powerdns: %s %s: status %d: %s", method, path, resp.StatusCode, msg)
+	}
+	return raw, nil
+}
+
+func (p *PowerDNS) patch(ctx context.Context, set pdnsSet) error {
+	_, err := p.do(ctx, http.MethodPatch, p.zonePath(), map[string]any{"rrsets": []pdnsSet{set}})
+	return err
+}
+
+func (p *PowerDNS) replace(ctx context.Context, name, typ string, contents []string) error {
+	set := pdnsSet{Name: name, Type: typ, TTL: recordTTL, ChangeType: "REPLACE"}
+	for _, c := range contents {
+		set.Records = append(set.Records, pdnsRec{Content: c})
+	}
+	return p.patch(ctx, set)
+}
+
+// records returns the contents of the rrset name/typ (nil when absent).
+func (p *PowerDNS) records(ctx context.Context, name, typ string) ([]string, error) {
+	q := url.Values{"rrset_name": {name}, "rrset_type": {typ}}
+	raw, err := p.do(ctx, http.MethodGet, p.zonePath()+"?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	var zone struct {
+		RRSets []pdnsSet `json:"rrsets"`
+	}
+	if err := json.Unmarshal(raw, &zone); err != nil {
+		return nil, fmt.Errorf("powerdns: invalid response: %w", err)
+	}
+	// Filter here as well: PowerDNS versions without rrset filtering return
+	// the whole zone.
+	var out []string
+	for _, s := range zone.RRSets {
+		if strings.EqualFold(s.Name, name) && s.Type == typ {
+			for _, r := range s.Records {
+				out = append(out, r.Content)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (p *PowerDNS) SetA(ctx context.Context, name, ip string) error {
+	return p.replace(ctx, fqdn(name), "A", []string{ip})
+}
+
+// quoteTXT renders value as one quoted TXT character-string.
+func quoteTXT(value string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c == '"' || c == '\\' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(value[i])
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// unquoteTXT turns PowerDNS TXT content (one or more quoted
+// character-strings, with backslash escapes) into the joined value.
+// Unquoted input is returned as it is.
+func unquoteTXT(content string) string {
+	if !strings.HasPrefix(content, `"`) {
+		return content
+	}
+	var b strings.Builder
+	in := false
+	for i := 0; i < len(content); i++ {
+		c := content[i]
+		switch {
+		case !in:
+			if c == '"' {
+				in = true
+			}
+		case c == '\\' && i+1 < len(content):
+			i++
+			if n := content[i]; n >= '0' && n <= '9' && i+2 < len(content) {
+				// \DDD decimal escape.
+				d := int(n-'0')*100 + int(content[i+1]-'0')*10 + int(content[i+2]-'0')
+				b.WriteByte(byte(d))
+				i += 2
+			} else {
+				b.WriteByte(n)
+			}
+		case c == '"':
+			in = false
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func (p *PowerDNS) SetTXT(ctx context.Context, name, value string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	name = fqdn(name)
+	recs, err := p.records(ctx, name, "TXT")
+	if err != nil {
+		return err
+	}
+	for _, r := range recs {
+		if unquoteTXT(r) == value {
+			return nil
+		}
+	}
+	if len(recs) >= MaxTXT {
+		return ErrTooManyTXT
+	}
+	return p.replace(ctx, name, "TXT", append(recs, quoteTXT(value)))
+}
+
+func (p *PowerDNS) DeleteTXT(ctx context.Context, name, value string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	name = fqdn(name)
+	recs, err := p.records(ctx, name, "TXT")
+	if err != nil {
+		return err
+	}
+	keep := make([]string, 0, len(recs))
+	for _, r := range recs {
+		if unquoteTXT(r) != value {
+			keep = append(keep, r)
+		}
+	}
+	switch {
+	case len(keep) == len(recs):
+		return nil
+	case len(keep) == 0:
+		return p.patch(ctx, pdnsSet{Name: name, Type: "TXT", ChangeType: "DELETE"})
+	default:
+		return p.replace(ctx, name, "TXT", keep)
+	}
+}

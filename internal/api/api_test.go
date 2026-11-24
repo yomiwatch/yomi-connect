@@ -1009,3 +1009,44 @@ func TestAddressRequestNeedsExactlyOneKind(t *testing.T) {
 		}
 	}
 }
+
+func getHealthz(t *testing.T, h http.Handler) (int, http.Header, string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code, rec.Header(), strings.TrimSpace(rec.Body.String())
+}
+
+func TestHealthz(t *testing.T) {
+	e := newEnvCfg(t, dns.NewMemory(), func(c *api.Config) {
+		c.Version = "v1.2.3"
+		c.AllowedOrigins = []string{"*"}
+	})
+	// Not rate-limited: far more requests than any per-IP limit.
+	for range 500 {
+		code, h, body := getHealthz(t, e.h)
+		if code != http.StatusOK || body != `{"status":"ok","version":"v1.2.3"}` {
+			t.Fatalf("got %d %s", code, body)
+		}
+		if h.Get("Access-Control-Allow-Origin") != "" || h.Get("Content-Type") != "application/json" {
+			t.Fatalf("headers %v", h)
+		}
+	}
+}
+
+func TestHealthzDefaultVersion(t *testing.T) {
+	e := newEnv(t)
+	if code, _, body := getHealthz(t, e.h); code != http.StatusOK || body != `{"status":"ok","version":"dev"}` {
+		t.Fatalf("got %d %s", code, body)
+	}
+}
+
+func TestHealthzDatabaseDown(t *testing.T) {
+	e := newEnv(t)
+	e.st.Close()
+	if code, _, body := getHealthz(t, e.h); code != http.StatusServiceUnavailable || body != `{"status":"unavailable"}` {
+		t.Fatalf("got %d %s", code, body)
+	}
+}
