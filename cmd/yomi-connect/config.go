@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/netip"
+	"net/url"
 	"strings"
 )
 
@@ -15,6 +16,9 @@ type config struct {
 	DNS              string
 	CloudflareToken  string
 	CloudflareZoneID string
+	PowerDNSURL      string
+	PowerDNSAPIKey   string
+	PowerDNSServerID string
 	TMDBKey          string
 }
 
@@ -32,6 +36,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 		DNS:              def("YOMI_DNS", "memory"),
 		CloudflareToken:  strings.TrimSpace(getenv("CLOUDFLARE_API_TOKEN")),
 		CloudflareZoneID: strings.TrimSpace(getenv("CLOUDFLARE_ZONE_ID")),
+		PowerDNSURL:      def("POWERDNS_URL", "http://127.0.0.1:8081"),
+		PowerDNSAPIKey:   strings.TrimSpace(getenv("POWERDNS_API_KEY")),
+		PowerDNSServerID: def("POWERDNS_SERVER_ID", "localhost"),
 		TMDBKey:          strings.TrimSpace(getenv("TMDB_KEY")),
 	}
 	c.Origins = splitList(def("YOMI_CONNECT_ORIGINS", "*"))
@@ -48,8 +55,15 @@ func loadConfig(getenv func(string) string) (config, error) {
 		if c.CloudflareToken == "" || c.CloudflareZoneID == "" {
 			return config{}, fmt.Errorf("YOMI_DNS=cloudflare requires CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID")
 		}
+	case "powerdns":
+		if c.PowerDNSAPIKey == "" {
+			return config{}, fmt.Errorf("YOMI_DNS=powerdns requires POWERDNS_API_KEY")
+		}
+		if u, err := url.Parse(c.PowerDNSURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return config{}, fmt.Errorf("POWERDNS_URL: invalid URL %q (expected e.g. http://127.0.0.1:8081)", c.PowerDNSURL)
+		}
 	default:
-		return config{}, fmt.Errorf("YOMI_DNS: unknown value %q (choose memory or cloudflare)", c.DNS)
+		return config{}, fmt.Errorf("YOMI_DNS: unknown value %q (choose memory, cloudflare or powerdns)", c.DNS)
 	}
 	return c, nil
 }

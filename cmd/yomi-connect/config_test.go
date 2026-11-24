@@ -77,3 +77,45 @@ func TestLoadConfigTrimsTMDBKey(t *testing.T) {
 		t.Fatalf("TMDBKey = %q, %v", c.TMDBKey, err)
 	}
 }
+
+func TestLoadConfigPowerDNS(t *testing.T) {
+	_, err := loadConfig(env(map[string]string{"YOMI_DNS": "powerdns"}))
+	if err == nil || !strings.Contains(err.Error(), "POWERDNS_API_KEY") {
+		t.Fatalf("missing key: err = %v", err)
+	}
+	c, err := loadConfig(env(map[string]string{"YOMI_DNS": "powerdns", "POWERDNS_API_KEY": " k\n"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.PowerDNSAPIKey != "k" || c.PowerDNSURL != "http://127.0.0.1:8081" || c.PowerDNSServerID != "localhost" {
+		t.Fatalf("defaults: %+v", c)
+	}
+	c, err = loadConfig(env(map[string]string{
+		"YOMI_DNS": "powerdns", "POWERDNS_API_KEY": "k",
+		"POWERDNS_URL": "https://pdns.example:8443/", "POWERDNS_SERVER_ID": "other",
+	}))
+	if err != nil || c.PowerDNSURL != "https://pdns.example:8443/" || c.PowerDNSServerID != "other" {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestLoadConfigPowerDNSInvalidURL(t *testing.T) {
+	for _, u := range []string{"127.0.0.1:8081", "ftp://x", "http://"} {
+		_, err := loadConfig(env(map[string]string{"YOMI_DNS": "powerdns", "POWERDNS_API_KEY": "k", "POWERDNS_URL": u}))
+		if err == nil || !strings.Contains(err.Error(), "POWERDNS_URL") {
+			t.Fatalf("%q: err = %v", u, err)
+		}
+	}
+}
+
+func TestLoadConfigUnknownDNSListsChoices(t *testing.T) {
+	_, err := loadConfig(env(map[string]string{"YOMI_DNS": "route53"}))
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, s := range []string{"memory", "cloudflare", "powerdns"} {
+		if !strings.Contains(err.Error(), s) {
+			t.Fatalf("error %q does not list %s", err, s)
+		}
+	}
+}

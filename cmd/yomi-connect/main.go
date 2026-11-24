@@ -4,6 +4,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -17,26 +20,49 @@ import (
 	"github.com/yomiwatch/yomi-connect/internal/store"
 )
 
+// version is set at build time with -ldflags "-X main.version=<v>".
+var version = "dev"
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(log)
-	if err := run(log); err != nil {
+	if err := run(os.Args[1:], os.Stdout, os.Getenv, log); err != nil {
 		log.Error("stopped with error", "error", err.Error())
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger) error {
-	cfg, err := loadConfig(os.Getenv)
+func newProvider(cfg config, log *slog.Logger) dns.Provider {
+	switch cfg.DNS {
+	case "cloudflare":
+		return dns.NewCloudflare(cfg.CloudflareToken, cfg.CloudflareZoneID, "")
+	case "powerdns":
+		p := dns.NewPowerDNS(cfg.PowerDNSURL, cfg.PowerDNSAPIKey, cfg.PowerDNSServerID, cfg.Zone)
+		p.Logger = log
+		return p
+	default:
+		return dns.NewMemory()
+	}
+}
+
+func run(args []string, stdout io.Writer, getenv func(string) string, log *slog.Logger) error {
+	fs := flag.NewFlagSet("yomi-connect", flag.ContinueOnError)
+	showVersion := fs.Bool("version", false, "print the version and exit")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if *showVersion {
+		_, err := fmt.Fprintln(stdout, version)
+		return err
+	}
+	cfg, err := loadConfig(getenv)
 	if err != nil {
 		return err
 	}
-	var provider dns.Provider
-	if cfg.DNS == "cloudflare" {
-		provider = dns.NewCloudflare(cfg.CloudflareToken, cfg.CloudflareZoneID, "")
-	} else {
-		provider = dns.NewMemory()
-	}
+	provider := newProvider(cfg, log)
 	st, err := store.Open(cfg.DB)
 	if err != nil {
 		return err
@@ -48,6 +74,8 @@ func run(log *slog.Logger) error {
 		TMDBKey:        cfg.TMDBKey,
 		AllowedOrigins: cfg.Origins,
 		TrustedProxies: cfg.TrustedProxies,
+		Version:        version,
+		Logger:         log,
 	}, st, provider, pairing.New(time.Now))
 
 	srv := &http.Server{
@@ -63,10 +91,13 @@ func run(log *slog.Logger) error {
 	defer stop()
 
 	// Do not log secrets: only whether a token/TMDB key is set.
-	log.Info("yomi-connect start",
+	log.Info("yomi-connect start", "version", version,
 		"addr", cfg.Addr, "db", cfg.DB, "zone", cfg.Zone, "dns", cfg.DNS,
 		"origins", cfg.Origins, "trustedProxies", cfg.TrustedProxies,
 		"tmdbKeySet", cfg.TMDBKey != "")
+	if cfg.DNS == "powerdns" {
+		log.Info("powerdns", "url", cfg.PowerDNSURL, "serverId", cfg.PowerDNSServerID)
+	}
 
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()

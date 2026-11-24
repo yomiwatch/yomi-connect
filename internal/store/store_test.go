@@ -114,3 +114,17 @@ func TestPersistsOnDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPing(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if err := st.Ping(context.Background()); err == nil {
+		t.Fatal("ping on a closed store succeeded")
+	}
+}

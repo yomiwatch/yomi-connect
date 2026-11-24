@@ -18,6 +18,7 @@ Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a
 | `GET /v1/pair/{token}` | TV (CORS) | Poll until the code is claimed; returns the server URL |
 | `POST /v1/pair/claim` | server (signed) | Claim a pairing code (once) |
 | `GET /v1/config` | server (signed) | Configuration, including the TMDB key |
+| `GET /healthz` | deploy check, watchdog | `200 {"status":"ok","version":"<v>"}` when the database answers, else `503 {"status":"unavailable"}`; no rate limit, no CORS, no auth |
 
 Signed requests use Ed25519 (`Authorization: Yomi-Sig id=...,ts=...,sig=...`, maximum clock skew 300 s).
 
@@ -106,12 +107,17 @@ Everything is configured via environment variables.
 | `YOMI_CONNECT_ZONE` | `s.yomi.watch` | DNS zone under which server addresses are created |
 | `YOMI_CONNECT_ORIGINS` | `*` | CORS origins for the TV endpoints, comma-separated |
 | `YOMI_CONNECT_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | CIDRs of proxies whose `X-Forwarded-For` is trusted |
-| `YOMI_DNS` | `memory` | `memory` (development only) or `cloudflare` |
+| `YOMI_DNS` | `memory` | `powerdns`, `cloudflare` or `memory` (development only) |
+| `POWERDNS_URL` | `http://127.0.0.1:8081` | Base URL of the PowerDNS HTTP API |
+| `POWERDNS_API_KEY` | | Required with `powerdns` (PowerDNS `api-key`) |
+| `POWERDNS_SERVER_ID` | `localhost` | PowerDNS server id in the API path |
 | `CLOUDFLARE_API_TOKEN` | | Required with `cloudflare` |
 | `CLOUDFLARE_ZONE_ID` | | Required with `cloudflare` |
 | `TMDB_KEY` | | TMDB key that servers fetch via `/v1/config` |
 
-If a token or zone ID is missing with `cloudflare`, the service exits with a clear message.
+If a required key, token or zone ID is missing for the chosen provider, the service exits with a clear message.
+
+The version is set at build time with `go build -ldflags "-X main.version=v1.2.3" ./cmd/yomi-connect` (default `dev`); it is logged at startup, reported by `/healthz` and printed by `yomi-connect -version`.
 
 ## Running locally
 
@@ -137,9 +143,33 @@ The compose network has a fixed subnet (`172.30.0.0/24`); it is listed in `YOMI_
 
 ## Setting up the DNS provider
 
-Cloudflare: create an API token with the permission Zone, DNS, Edit for the zone of `s.yomi.watch` and set `CLOUDFLARE_API_TOKEN`; the zone ID is on the zone's overview page (`CLOUDFLARE_ZONE_ID`). Set `YOMI_DNS=cloudflare`.
+### PowerDNS (recommended)
 
-Adding another provider: implement `dns.Provider` in a new file in `internal/dns` and add its name to `loadConfig` and `run` in `cmd/yomi-connect`.
+Yomi Connect is the authoritative source for `s.yomi.watch` through PowerDNS Authoritative and its HTTP API (on the VPS this is set up by the deployment scripts). Requirements:
+
+- The API is enabled and only reachable locally: `api=yes`, `api-key=<secret>`, `webserver-address=127.0.0.1`, `webserver-port=8081`.
+- The zone exists before Yomi Connect starts: `s.yomi.watch.`, kind `Master`, with SOA and NS records, and the zone metadata `SOA-EDIT-API` set to `DEFAULT` so every API change bumps the SOA serial and secondaries get a NOTIFY.
+- PowerDNS Authoritative 4.8 or newer (Yomi Connect uses the API's rrset filtering); the VPS setup installs 4.9 from the official PowerDNS repository.
+- Set `YOMI_DNS=powerdns` and `POWERDNS_API_KEY`; `POWERDNS_URL` and `POWERDNS_SERVER_ID` default to `http://127.0.0.1:8081` and `localhost`.
+
+Yomi Connect only changes rrsets of the zone set in `YOMI_CONNECT_ZONE`: one A record per server (`REPLACE`, TTL 60) and TXT records on `_acme-challenge.<id>.<zone>` (values added and removed one by one, TTL 60; the rrset is deleted when the last value goes). After every TXT change Yomi Connect asks PowerDNS to send a NOTIFY to the secondaries immediately, so they pick up ACME challenges within seconds; a failed NOTIFY is logged as a warning and does not fail the request (secondaries then catch up at the SOA refresh). DNS provider errors are logged with the operation, the server id and PowerDNS's status and message (never the API key). The API client does not follow redirects, so the API key is never sent elsewhere.
+
+The unit tests use an in-memory fake of the API. To also test against a real PowerDNS:
+
+```sh
+docker run -d --rm -p 8081:8081 -e PDNS_AUTH_API_KEY=test powerdns/pdns-auth-49
+YOMI_TEST_PDNS_URL=http://127.0.0.1:8081 YOMI_TEST_PDNS_KEY=test go test ./internal/dns -run Integration -v
+```
+
+The test creates and removes its own throwaway zone; without the variables it is skipped.
+
+### Cloudflare (alternative)
+
+Note that Cloudflare limits the number of records per zone (200 on the free plan), which a public deployment outgrows. Create an API token with the permission Zone, DNS, Edit for the zone of `s.yomi.watch` and set `CLOUDFLARE_API_TOKEN`; the zone ID is on the zone's overview page (`CLOUDFLARE_ZONE_ID`). Set `YOMI_DNS=cloudflare`.
+
+### Other providers
+
+Implement `dns.Provider` in a new file in `internal/dns` and add its name to `loadConfig` and `newProvider` in `cmd/yomi-connect`.
 
 ## Public Suffix List
 

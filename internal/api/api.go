@@ -2,10 +2,12 @@
 package api
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -35,6 +37,11 @@ type Config struct {
 	// every server and every IP (IPv6 per /48) has its own budget of 20
 	// failed claims per hour, so a single party cannot use up the global cap.
 	MaxFailedClaims int
+	// Version is reported by GET /healthz; empty means "dev".
+	Version string
+	// Logger receives operational errors (e.g. DNS provider failures); nil
+	// means slog.Default().
+	Logger *slog.Logger
 }
 
 type api struct {
@@ -53,6 +60,12 @@ type api struct {
 func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) http.Handler {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if cfg.Version == "" {
+		cfg.Version = "dev"
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
 	}
 	a := &api{cfg: cfg, st: st, dns: d, pair: p, proxies: cfg.TrustedProxies}
 	if a.proxies == nil {
@@ -74,6 +87,7 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) http.H
 	a.address = ratelimit.New(20, time.Hour, cfg.Now)
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", a.handleHealthz)
 	mux.HandleFunc("POST /v1/servers", a.handleRegister)
 	mux.HandleFunc("PUT /v1/servers/{id}/address", a.signed(true, a.handleAddress))
 	mux.HandleFunc("PUT /v1/servers/{id}/acme-challenge", a.signed(true, a.handleSetChallenge))
@@ -143,6 +157,23 @@ func preflight(w http.ResponseWriter, r *http.Request) {
 	h.Set("Access-Control-Allow-Headers", "content-type")
 	h.Set("Access-Control-Max-Age", "600")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleHealthz reports whether the database answers. It is meant for the
+// deploy check and the watchdog: no rate limit, no CORS, no auth.
+func (a *api) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := a.st.Ping(ctx); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, struct {
+			Status string `json:"status"`
+		}{"unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Status  string `json:"status"`
+		Version string `json:"version"`
+	}{"ok", a.cfg.Version})
 }
 
 func (a *api) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -216,6 +247,7 @@ func (a *api) handleAddress(w http.ResponseWriter, r *http.Request, srv store.Se
 		// state never runs ahead of DNS, so this is safe.
 		if req.LANIP != srv.LANIP {
 			if err := a.dns.SetA(r.Context(), a.hostname(srv.ID), req.LANIP); err != nil {
+				a.dnsFailed("set-a", srv.ID, err)
 				writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
 				return
 			}
@@ -228,6 +260,12 @@ func (a *api) handleAddress(w http.ResponseWriter, r *http.Request, srv store.Se
 	default:
 		writeError(w, http.StatusBadRequest, protocol.CodeInvalidAddressRequest, "provide either a LAN address with a port or a custom URL")
 	}
+}
+
+// dnsFailed logs a DNS provider error, so a wrong API key or a missing zone
+// shows up in the service log. Provider errors never contain credentials.
+func (a *api) dnsFailed(op, serverID string, err error) {
+	a.cfg.Logger.Error("dns provider failed", "op", op, "server", serverID, "error", err.Error())
 }
 
 // validChallenge accepts an ACME DNS-01 value: 1–255 base64url characters.
@@ -270,6 +308,7 @@ func (a *api) handleSetChallenge(w http.ResponseWriter, r *http.Request, srv sto
 		return
 	}
 	if err != nil {
+		a.dnsFailed("set-txt", srv.ID, err)
 		writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
 		return
 	}
@@ -282,6 +321,7 @@ func (a *api) handleClearChallenge(w http.ResponseWriter, r *http.Request, srv s
 		return
 	}
 	if err := a.dns.DeleteTXT(r.Context(), "_acme-challenge."+a.hostname(srv.ID), v); err != nil {
+		a.dnsFailed("delete-txt", srv.ID, err)
 		writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be deleted")
 		return
 	}
