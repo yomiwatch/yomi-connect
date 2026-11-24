@@ -1,0 +1,16 @@
+// Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
+// Installed as /etc/apt/apt.conf.d/52yomi-unattended-upgrades. Debian's
+// 50unattended-upgrades already covers the Debian security and point-release
+// archives; this adds the PowerDNS and Caddy repositories and enables the
+// daily run.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+
+Unattended-Upgrade::Origins-Pattern {
+	"origin=PowerDNS";
+	"origin=cloudsmith/caddy/stable";
+};
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "@AUTO_REBOOT@";
+Unattended-Upgrade::Automatic-Reboot-Time "@AUTO_REBOOT_TIME@";

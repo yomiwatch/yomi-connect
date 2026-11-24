@@ -1,0 +1,11 @@
+# Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
+[Unit]
+Description=Restart yomi-connect or PowerDNS when they stop answering
+Documentation=https://github.com/yomiwatch/yomi-connect
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/yomi-connect/ops.env
+ExecStart=/usr/local/sbin/yomi-connect-watchdog
+RuntimeDirectory=yomi-connect-watchdog
+RuntimeDirectoryPreserve=yes

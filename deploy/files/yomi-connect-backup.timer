@@ -1,0 +1,11 @@
+# Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
+[Unit]
+Description=Daily backup of the yomi-connect and PowerDNS databases
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
