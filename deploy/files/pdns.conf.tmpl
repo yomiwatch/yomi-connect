@@ -1,0 +1,39 @@
+# Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
+# Installed as /etc/powerdns/pdns.d/yomi.conf. Debian's pdns.conf includes this
+# directory; setup-vps.sh disables the package's bind.conf. Requires
+# PowerDNS Authoritative 4.9 or newer (from repo.powerdns.com).
+
+launch=gsqlite3
+gsqlite3-database=/var/lib/powerdns/pdns.sqlite3
+
+# Authoritative only, on the public address(es) and loopback.
+local-address=@PDNS_LOCAL_ADDRESS@
+local-port=53
+version-string=anonymous
+
+# HTTP API for yomi-connect, loopback only, key required.
+api=yes
+api-key=@POWERDNS_API_KEY@
+webserver=yes
+webserver-address=127.0.0.1
+webserver-port=8081
+webserver-allow-from=127.0.0.1,::1
+
+# Primary for the secondaries: NOTIFY on change, AXFR only to them (with
+# TSIG-ALLOW-AXFR set on the zone).
+@PRIMARY_SETTING@=yes
+disable-axfr=@DISABLE_AXFR@
+allow-axfr-ips=@ALLOW_AXFR_IPS@
+also-notify=@ALSO_NOTIFY@
+allow-notify-from=
+
+default-soa-content=@SOA_MNAME@ @SOA_RNAME@ 0 10800 3600 604800 60
+
+# Bound TCP resources. PowerDNS Authoritative has no response rate limiting;
+# put dnsdist in front of it if abuse ever becomes a problem.
+max-tcp-connections=100
+max-tcp-connections-per-client=10
+max-tcp-connection-duration=30
+max-tcp-transactions-per-conn=100
+
+loglevel=4

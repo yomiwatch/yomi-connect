@@ -1,0 +1,11 @@
+# Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
+[Unit]
+Description=Health watchdog for yomi-connect and PowerDNS, every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
