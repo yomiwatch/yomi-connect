@@ -4,7 +4,7 @@ Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a
 
 - Design (central document): [yomi-server/docs/superpowers/specs/2026-11-21-yomi-design.md](https://github.com/yomiwatch/yomi-server/blob/main/docs/superpowers/specs/2026-11-21-yomi-design.md)
 - Server: [yomi-server](https://github.com/yomiwatch/yomi-server)
-- TV app: [yomi-app](https://github.com/yomiwatch/yomi-app)
+- TV app: [yomi-tv](https://github.com/yomiwatch/yomi-tv)
 
 ## Routes
 
