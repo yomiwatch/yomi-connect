@@ -149,9 +149,10 @@ Yomi Connect is the authoritative source for `s.yomi.watch` through PowerDNS Aut
 
 - The API is enabled and only reachable locally: `api=yes`, `api-key=<secret>`, `webserver-address=127.0.0.1`, `webserver-port=8081`.
 - The zone exists before Yomi Connect starts: `s.yomi.watch.`, kind `Master`, with SOA and NS records, and the zone metadata `SOA-EDIT-API` set to `DEFAULT` so every API change bumps the SOA serial and secondaries get a NOTIFY.
+- PowerDNS Authoritative 4.8 or newer (Yomi Connect uses the API's rrset filtering); the VPS setup installs 4.9 from the official PowerDNS repository.
 - Set `YOMI_DNS=powerdns` and `POWERDNS_API_KEY`; `POWERDNS_URL` and `POWERDNS_SERVER_ID` default to `http://127.0.0.1:8081` and `localhost`.
 
-Yomi Connect only changes rrsets of the zone set in `YOMI_CONNECT_ZONE`: one A record per server (`REPLACE`, TTL 60) and TXT records on `_acme-challenge.<id>.<zone>` (values added and removed one by one, TTL 60; the rrset is deleted when the last value goes). Errors from PowerDNS are logged with their status and message.
+Yomi Connect only changes rrsets of the zone set in `YOMI_CONNECT_ZONE`: one A record per server (`REPLACE`, TTL 60) and TXT records on `_acme-challenge.<id>.<zone>` (values added and removed one by one, TTL 60; the rrset is deleted when the last value goes). After every TXT change Yomi Connect asks PowerDNS to send a NOTIFY to the secondaries immediately, so they pick up ACME challenges within seconds; a failed NOTIFY is logged as a warning and does not fail the request (secondaries then catch up at the SOA refresh). DNS provider errors are logged with the operation, the server id and PowerDNS's status and message (never the API key). The API client does not follow redirects, so the API key is never sent elsewhere.
 
 The unit tests use an in-memory fake of the API. To also test against a real PowerDNS:
 

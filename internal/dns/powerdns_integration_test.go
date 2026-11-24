@@ -1,9 +1,11 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"reflect"
@@ -52,6 +54,8 @@ func TestPowerDNSIntegration(t *testing.T) {
 		return n
 	}
 	p := NewPowerDNS(base, key, "localhost", strings.TrimSuffix(zone, "."))
+	var logs bytes.Buffer
+	p.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	a := "abc." + strings.TrimSuffix(zone, ".")
 	txt := "_acme-challenge." + a
 
@@ -93,6 +97,10 @@ func TestPowerDNSIntegration(t *testing.T) {
 	}
 	if got, _ := p.records(ctx, fqdn(txt), "TXT"); got != nil {
 		t.Fatalf("TXT after delete = %v", got)
+	}
+
+	if logs.Len() != 0 {
+		t.Fatalf("unexpected warnings (notify): %s", logs.String())
 	}
 
 	// Errors carry PowerDNS's message.

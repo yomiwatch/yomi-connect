@@ -32,12 +32,14 @@ func main() {
 	}
 }
 
-func newProvider(cfg config) dns.Provider {
+func newProvider(cfg config, log *slog.Logger) dns.Provider {
 	switch cfg.DNS {
 	case "cloudflare":
 		return dns.NewCloudflare(cfg.CloudflareToken, cfg.CloudflareZoneID, "")
 	case "powerdns":
-		return dns.NewPowerDNS(cfg.PowerDNSURL, cfg.PowerDNSAPIKey, cfg.PowerDNSServerID, cfg.Zone)
+		p := dns.NewPowerDNS(cfg.PowerDNSURL, cfg.PowerDNSAPIKey, cfg.PowerDNSServerID, cfg.Zone)
+		p.Logger = log
+		return p
 	default:
 		return dns.NewMemory()
 	}
@@ -60,7 +62,7 @@ func run(args []string, stdout io.Writer, getenv func(string) string, log *slog.
 	if err != nil {
 		return err
 	}
-	provider := newProvider(cfg)
+	provider := newProvider(cfg, log)
 	st, err := store.Open(cfg.DB)
 	if err != nil {
 		return err
@@ -73,6 +75,7 @@ func run(args []string, stdout io.Writer, getenv func(string) string, log *slog.
 		AllowedOrigins: cfg.Origins,
 		TrustedProxies: cfg.TrustedProxies,
 		Version:        version,
+		Logger:         log,
 	}, st, provider, pairing.New(time.Now))
 
 	srv := &http.Server{

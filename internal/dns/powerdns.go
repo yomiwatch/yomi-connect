@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,6 +22,10 @@ const recordTTL = 60
 // The zone must already exist; with SOA-EDIT-API set on the zone, every
 // change bumps the SOA serial so secondaries are notified.
 type PowerDNS struct {
+	// Logger receives warnings that do not fail the call (a failed
+	// NOTIFY); nil means slog.Default().
+	Logger *slog.Logger
+
 	baseURL, apiKey, serverID, zone string
 	client                          *http.Client
 	// mu serialises the read-modify-write of TXT rrsets, so concurrent
@@ -36,7 +42,13 @@ func NewPowerDNS(baseURL, apiKey, serverID, zone string) *PowerDNS {
 		apiKey:   apiKey,
 		serverID: serverID,
 		zone:     fqdn(zone),
-		client:   &http.Client{Timeout: 10 * time.Second},
+		client: &http.Client{
+			Timeout: 10 * time.Second,
+			// Never follow redirects: that would send X-API-Key elsewhere.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("redirects are not followed")
+			},
+		},
 	}
 }
 
@@ -145,6 +157,20 @@ func (p *PowerDNS) records(ctx context.Context, name, typ string) ([]string, err
 	return out, nil
 }
 
+// notify asks PowerDNS to send a NOTIFY to the zone's secondaries right
+// away, so ACME challenges reach them within seconds. A failure is logged,
+// not returned: the change itself succeeded, and secondaries still catch up
+// via the SOA refresh.
+func (p *PowerDNS) notify(ctx context.Context) {
+	if _, err := p.do(ctx, http.MethodPut, p.zonePath()+"/notify", nil); err != nil {
+		log := p.Logger
+		if log == nil {
+			log = slog.Default()
+		}
+		log.Warn("powerdns notify failed", "zone", p.zone, "error", err.Error())
+	}
+}
+
 func (p *PowerDNS) SetA(ctx context.Context, name, ip string) error {
 	return p.replace(ctx, fqdn(name), "A", []string{ip})
 }
@@ -214,7 +240,11 @@ func (p *PowerDNS) SetTXT(ctx context.Context, name, value string) error {
 	if len(recs) >= MaxTXT {
 		return ErrTooManyTXT
 	}
-	return p.replace(ctx, name, "TXT", append(recs, quoteTXT(value)))
+	if err := p.replace(ctx, name, "TXT", append(recs, quoteTXT(value))); err != nil {
+		return err
+	}
+	p.notify(ctx)
+	return nil
 }
 
 func (p *PowerDNS) DeleteTXT(ctx context.Context, name, value string) error {
@@ -231,12 +261,17 @@ func (p *PowerDNS) DeleteTXT(ctx context.Context, name, value string) error {
 			keep = append(keep, r)
 		}
 	}
-	switch {
-	case len(keep) == len(recs):
+	if len(keep) == len(recs) {
 		return nil
-	case len(keep) == 0:
-		return p.patch(ctx, pdnsSet{Name: name, Type: "TXT", ChangeType: "DELETE"})
-	default:
-		return p.replace(ctx, name, "TXT", keep)
 	}
+	if len(keep) == 0 {
+		err = p.patch(ctx, pdnsSet{Name: name, Type: "TXT", ChangeType: "DELETE"})
+	} else {
+		err = p.replace(ctx, name, "TXT", keep)
+	}
+	if err != nil {
+		return err
+	}
+	p.notify(ctx)
+	return nil
 }

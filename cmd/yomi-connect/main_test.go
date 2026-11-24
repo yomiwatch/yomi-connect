@@ -38,7 +38,7 @@ func TestNewProvider(t *testing.T) {
 		"powerdns":   {DNS: "powerdns", PowerDNSURL: "http://127.0.0.1:8081", PowerDNSAPIKey: "k", PowerDNSServerID: "localhost", Zone: "s.yomi.watch"},
 	}
 	for name, cfg := range cases {
-		p := newProvider(cfg)
+		p := newProvider(cfg, slog.Default())
 		var ok bool
 		switch name {
 		case "memory":

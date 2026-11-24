@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -1048,5 +1049,49 @@ func TestHealthzDatabaseDown(t *testing.T) {
 	e.st.Close()
 	if code, _, body := getHealthz(t, e.h); code != http.StatusServiceUnavailable || body != `{"status":"unavailable"}` {
 		t.Fatalf("got %d %s", code, body)
+	}
+}
+
+// syncBuffer is a goroutine-safe log sink (the handler runs on the test
+// server's goroutines).
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestDNSFailureIsLogged(t *testing.T) {
+	var logs syncBuffer
+	e := newEnvCfg(t, failingDNS{}, func(c *api.Config) {
+		c.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	})
+	c := e.register(t)
+	wantError(t, c.SetAddress(ctx, "192.168.2.6", 8443), 502, protocol.CodeDNSFailed)
+	wantError(t, c.SetChallenge(ctx, "abc"), 502, protocol.CodeDNSFailed)
+	wantError(t, c.ClearChallenge(ctx, "abc"), 502, protocol.CodeDNSFailed)
+	var ops []string
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		if rec["level"] != "ERROR" || rec["server"] != c.ID || rec["error"] != "broken" {
+			t.Fatalf("log record %v", rec)
+		}
+		ops = append(ops, rec["op"].(string))
+	}
+	if strings.Join(ops, ",") != "set-a,set-txt,delete-txt" {
+		t.Fatalf("ops = %v", ops)
 	}
 }

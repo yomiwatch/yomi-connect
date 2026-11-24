@@ -1,15 +1,18 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -40,6 +43,9 @@ type fakePDNS struct {
 	rrsets  map[string]pdnsRRSet
 	patches [][]pdnsRRSet
 	failGet bool
+	// notifies counts PUT .../notify; failNotify makes them fail.
+	notifies   int
+	failNotify bool
 }
 
 func newFakePDNS(t *testing.T) (*fakePDNS, *httptest.Server) {
@@ -84,7 +90,23 @@ func (f *fakePDNS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		pdnsError(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
-	if r.URL.Path != "/api/v1/servers/"+pdnsServer+"/zones/"+pdnsZone {
+	zonePath := "/api/v1/servers/" + pdnsServer + "/zones/" + pdnsZone
+	if r.URL.Path == zonePath+"/notify" {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if r.Method != http.MethodPut {
+			t.Errorf("notify method %s", r.Method)
+		}
+		f.notifies++
+		if f.failNotify {
+			pdnsError(w, http.StatusUnprocessableEntity, "Domain is not primary")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"result":"Notification queued"}`))
+		return
+	}
+	if r.URL.Path != zonePath {
 		t.Errorf("path = %q", r.URL.Path)
 		pdnsError(w, http.StatusNotFound, "Not Found")
 		return
@@ -162,6 +184,71 @@ func (f *fakePDNS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func newTestPowerDNS(srvURL string) *PowerDNS {
 	return NewPowerDNS(srvURL, pdnsKey, pdnsServer, "s.yomi.watch")
+}
+
+func TestPowerDNSNotifiesAfterTXTChange(t *testing.T) {
+	f, srv := newFakePDNS(t)
+	p := newTestPowerDNS(srv.URL)
+	ctx := context.Background()
+	steps := []struct {
+		do   func() error
+		want int
+	}{
+		{func() error { return p.SetTXT(ctx, txtName, "one") }, 1},
+		{func() error { return p.SetTXT(ctx, txtName, "one") }, 1}, // no change, no notify
+		{func() error { return p.SetTXT(ctx, txtName, "two") }, 2},
+		{func() error { return p.DeleteTXT(ctx, txtName, "one") }, 3},
+		{func() error { return p.DeleteTXT(ctx, txtName, "gone") }, 3},
+		{func() error { return p.DeleteTXT(ctx, txtName, "two") }, 4},
+	}
+	for i, s := range steps {
+		if err := s.do(); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		if f.notifies != s.want {
+			t.Fatalf("step %d: %d notifies, want %d", i, f.notifies, s.want)
+		}
+	}
+}
+
+func TestPowerDNSNotifyFailureIsLoggedNotFatal(t *testing.T) {
+	f, srv := newFakePDNS(t)
+	f.failNotify = true
+	var logs bytes.Buffer
+	p := newTestPowerDNS(srv.URL)
+	p.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	if err := p.SetTXT(context.Background(), txtName, "one"); err != nil {
+		t.Fatalf("notify failure must not fail SetTXT: %v", err)
+	}
+	if f.notifies != 1 || !strings.Contains(logs.String(), "Domain is not primary") || !strings.Contains(logs.String(), "level=WARN") {
+		t.Fatalf("notifies %d, logs %q", f.notifies, logs.String())
+	}
+	if strings.Contains(logs.String(), pdnsKey) {
+		t.Fatal("API key logged")
+	}
+}
+
+func TestPowerDNSRefusesRedirects(t *testing.T) {
+	var leaked atomic.Bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") != "" {
+			leaked.Store(true)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(other.Close)
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redir.Close)
+	p := newTestPowerDNS(redir.URL)
+	err := p.SetA(context.Background(), aName, "10.0.0.1")
+	if err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("err = %v", err)
+	}
+	if leaked.Load() {
+		t.Fatal("X-API-Key was sent to the redirect target")
+	}
 }
 
 const (
