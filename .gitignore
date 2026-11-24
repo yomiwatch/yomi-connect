@@ -1,3 +1,4 @@
 /yomi-connect
 *.db
 .superpowers/
+deploy/vps.env

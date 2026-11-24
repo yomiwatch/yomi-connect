@@ -77,6 +77,13 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// Ping checks that the database file can be read (SELECT 1 alone would not
+// touch the file).
+func (s *Store) Ping(ctx context.Context) error {
+	var n int
+	return s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master`).Scan(&n)
+}
+
 func (s *Store) CreateServer(ctx context.Context, id string, pub ed25519.PublicKey) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO servers (id, public_key, created_at) VALUES (?, ?, ?)`,

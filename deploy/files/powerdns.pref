@@ -1,0 +1,7 @@
+# Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
+# Installed as /etc/apt/preferences.d/yomi-powerdns. Take PowerDNS packages
+# from repo.powerdns.com (yomi-connect needs Authoritative 4.9 or newer, Debian
+# 12 ships 4.7), even when Debian has a newer version number.
+Package: pdns-*
+Pin: origin repo.powerdns.com
+Pin-Priority: 600

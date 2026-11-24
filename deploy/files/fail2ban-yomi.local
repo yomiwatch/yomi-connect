@@ -1,0 +1,11 @@
+# Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
+# Installed as /etc/fail2ban/jail.d/yomi.local (read after defaults-debian.conf).
+# Debian has no /var/log/auth.log by default, so read sshd's messages from the
+# journal. OpenSSH 9.8+ (Debian 13) logs from sshd-session, older from sshd.
+[sshd]
+enabled = true
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session
+maxretry = 5
+findtime = 10m
+bantime = 1h
