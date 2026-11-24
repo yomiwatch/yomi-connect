@@ -19,6 +19,13 @@
 	log {
 		format json
 	}
+	# The TV polls GET /v1/pair/{token}; the token is a bearer secret for the
+	# pairing result, so those requests are not logged.
+	@pair_poll {
+		method GET
+		path_regexp ^/v1/pair/[^/]+$
+	}
+	log_skip @pair_poll
 
 	reverse_proxy 127.0.0.1:8080
 }

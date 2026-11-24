@@ -24,5 +24,5 @@ if [[ $(uname -s) == Linux ]]; then
 	run_tests
 else
 	docker run --rm -v "$repo:/src:ro" -w /src debian:12 bash -c \
-		'apt-get update -qq >/dev/null && apt-get install -y -qq openssh-client sudo >/dev/null && bash deploy/test/run.sh'
+		'apt-get update -qq >/dev/null && apt-get install -y -qq openssh-client sudo procps >/dev/null && bash deploy/test/run.sh'
 fi

@@ -180,7 +180,13 @@ apply_defaults() {
 	: "${TSIG_KEY_NAME:=yomi-axfr}" "${TSIG_ALGORITHM:=hmac-sha256}" "${TSIG_SECRET:=}"
 	: "${PDNS_SERIES:=49}"
 	: "${BACKUP_DIR:=/var/backups/yomi-connect}" "${BACKUP_KEEP_DAYS:=14}"
-	: "${AUTO_REBOOT_TIME:=}"
+	: "${AXFR_ALLOW_UNSIGNED_IPS:=}"
+	# Automatic reboots take this name server down for a few minutes; that is
+	# only harmless when a secondary keeps answering. So the default is 04:30
+	# with a secondary and "never" without one; an explicit value always wins.
+	if [[ -z ${AUTO_REBOOT_TIME+set} ]]; then
+		if [[ -n $SECONDARY_NS ]]; then AUTO_REBOOT_TIME=04:30; else AUTO_REBOOT_TIME=; fi
+	fi
 	ZONE=${ZONE%.}
 	NS_HOST=${NS_HOST%.}
 	API_HOST=${API_HOST%.}
@@ -239,6 +245,9 @@ validate_config() {
 	for x in $SECONDARY_NOTIFY_IPS; do
 		is_ip "$x" || errors+=("SECONDARY_NOTIFY_IPS: '$x' is not an IP address")
 	done
+	for x in $AXFR_ALLOW_UNSIGNED_IPS; do
+		is_ip "$x" || is_cidr "$x" || errors+=("AXFR_ALLOW_UNSIGNED_IPS: '$x' is not an IP address or CIDR")
+	done
 	if [[ -n $SECONDARY_NS && -z $SECONDARY_AXFR_IPS ]]; then
 		errors+=("SECONDARY_NS is set but SECONDARY_AXFR_IPS is empty: the secondaries could not transfer the zone")
 	fi
@@ -265,6 +274,12 @@ validate_config() {
 	fi
 	if [[ -z $DEPLOY_SSH_KEY ]]; then
 		warn "DEPLOY_SSH_KEY is empty: no deploy user, so GitHub Actions cannot deploy yet"
+	fi
+	if [[ -n $AXFR_ALLOW_UNSIGNED_IPS ]]; then
+		warn "AXFR_ALLOW_UNSIGNED_IPS lets $AXFR_ALLOW_UNSIGNED_IPS transfer the zone without TSIG; use it only for a secondary that cannot do TSIG"
+	fi
+	if [[ -n $AUTO_REBOOT_TIME && -z $SECONDARY_NS ]]; then
+		warn "AUTO_REBOOT_TIME=$AUTO_REBOOT_TIME without a secondary: every reboot takes DNS for all servers offline for a few minutes"
 	fi
 }
 
@@ -295,11 +310,13 @@ derive_values() {
 	SOA_RNAME=$(soa_rname "$HOSTMASTER_EMAIL")
 	PDNS_LOCAL_ADDRESS="127.0.0.1, $VPS_IPV4"
 	[[ -z $VPS_IPV6 ]] || PDNS_LOCAL_ADDRESS+=", ::1, $VPS_IPV6"
+	# Transfers need the TSIG key (TSIG-ALLOW-AXFR on the zone), whatever the
+	# source address; allow-axfr-ips only lists the explicit unsigned opt-ins.
 	# shellcheck disable=SC2086 # word splitting of the lists is intended
-	ALLOW_AXFR_IPS=$(join_comma $SECONDARY_AXFR_IPS)
+	ALLOW_AXFR_IPS=$(join_comma $AXFR_ALLOW_UNSIGNED_IPS)
 	# shellcheck disable=SC2086
 	ALSO_NOTIFY=$(join_comma $SECONDARY_NOTIFY_IPS)
-	if [[ -n $SECONDARY_AXFR_IPS ]]; then DISABLE_AXFR=no; else DISABLE_AXFR=yes; fi
+	if [[ -n $SECONDARY_AXFR_IPS || -n $AXFR_ALLOW_UNSIGNED_IPS ]]; then DISABLE_AXFR=no; else DISABLE_AXFR=yes; fi
 	: "${PRIMARY_SETTING:=primary}"
 	if [[ -n $ACME_EMAIL ]]; then
 		CADDY_EMAIL_LINE="email $ACME_EMAIL"
@@ -401,7 +418,7 @@ load_secrets() {
 # Steps
 
 preflight() {
-	[[ $(id -u) == 0 ]] || die "run as root (e.g. ssh -t root@host bash setup-vps.sh)"
+	[[ $(id -u) == 0 ]] || die "run as root: the first time 'ssh -t root@<ip> bash yomi-connect-deploy/setup-vps.sh', after SSH hardening as the admin: 'ssh -t <admin>@<ip> sudo bash yomi-connect-deploy/setup-vps.sh'"
 	[[ -r /etc/os-release ]] || die "/etc/os-release missing: this is not Debian"
 	local id version codename
 	# shellcheck source=/dev/null
@@ -437,14 +454,25 @@ apt_install() {
 		-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
 
+# check_key_listing <fingerprint> < `gpg --show-keys --with-colons` output
+# Succeeds only if the listing holds exactly one primary key, with that
+# fingerprint (apt trusts every key in a Signed-By file, subkeys included).
+check_key_listing() {
+	awk -F: -v want="$1" '
+		$1 == "pub" { pubs++; expect_fpr = 1; next }
+		$1 == "fpr" && expect_fpr { primary = $10; expect_fpr = 0; next }
+		$1 != "fpr" { expect_fpr = 0 }
+		END { exit !(pubs == 1 && primary == want) }'
+}
+
 # fetch_key <url> <fingerprint> <dest.asc>
 fetch_key() {
 	local url=$1 fpr=$2 dest=$3 tmp
 	tmp=$(mktemp)
 	curl -fsSL --retry 3 "$url" -o "$tmp" || die "could not download $url"
-	if ! gpg --show-keys --with-colons "$tmp" 2>/dev/null | grep -q "^fpr:::::::::$fpr:"; then
+	if ! gpg --show-keys --with-colons "$tmp" 2>/dev/null | check_key_listing "$fpr"; then
 		rm -f "$tmp"
-		die "the key from $url does not have the expected fingerprint $fpr; the repository may have rotated its key: check its documentation and update setup-vps.sh"
+		die "the key file from $url is not exactly the expected key $fpr; the repository may have rotated its key: check its documentation and update setup-vps.sh"
 	fi
 	write_file "$dest" 0644 root:root <"$tmp"
 	rm -f "$tmp"
@@ -563,12 +591,35 @@ setup_fail2ban() {
 	if ((changed)); then svc restart fail2ban; else svc start fail2ban; fi
 }
 
+# Server port of the SSH session this script runs in, or nothing. sudo's
+# env_reset drops SSH_CONNECTION (re-runs go through `sudo` as the admin),
+# so look for it in the environment of the ancestor processes too.
+session_ssh_port() {
+	local conn=${SSH_CONNECTION:-} pid=$$ i
+	for ((i = 0; i < 20; i++)); do
+		[[ -z $conn ]] || break
+		pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || break
+		if [[ ! $pid =~ ^[0-9]+$ ]] || ((pid <= 1)); then break; fi
+		conn=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^SSH_CONNECTION=//p' | head -n 1) || conn=""
+	done
+	awk '{print $4}' <<<"$conn"
+}
+
+# The command to check the admin login before sshd is hardened.
+admin_check_command() {
+	if [[ $ADMIN_SUDO == password ]]; then
+		printf "ssh -t %s@%s 'sudo -v && echo OK'\n" "$ADMIN_USER" "$VPS_IPV4"
+	else
+		printf 'ssh %s@%s sudo -n true && echo OK\n' "$ADMIN_USER" "$VPS_IPV4"
+	fi
+}
+
 # Ports sshd listens on, plus the port of the current SSH session, so the
 # firewall can never cut off the connection this script runs in.
 detect_ssh_ports() {
 	local ports session_port
 	ports=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}') || true
-	session_port=$(awk '{print $4}' <<<"${SSH_CONNECTION:-}")
+	session_port=$(session_ssh_port)
 	# shellcheck disable=SC2086 # split into one port per line
 	ports=$(printf '%s\n' $ports $session_port | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ') || true
 	SSH_PORTS=${ports:-22}
@@ -629,7 +680,7 @@ harden_ssh() {
     Next: password and root login over SSH are switched off. Before that,
     open a NEW terminal and check that this works (keep this one open):
 
-        ssh $ADMIN_USER@$VPS_IPV4 sudo -n true && echo OK
+        $(admin_check_command)
 
 EOF
 			local answer
@@ -639,7 +690,7 @@ EOF
 				return 0
 			fi
 		else
-			warn "sshd NOT hardened: no terminal to confirm the admin login. Re-run with ssh -t, or with --yes once 'ssh $ADMIN_USER@$VPS_IPV4 sudo -n true' works"
+			warn "sshd NOT hardened: no terminal to confirm the admin login. Re-run with ssh -t, or with --yes once '$(admin_check_command)' works"
 			return 0
 		fi
 	fi
@@ -674,6 +725,18 @@ EOF
 }
 
 pdnsutil_as_pdns() { runuser -u pdns -- pdnsutil "$@"; }
+
+# Same as `pdnsutil import-tsig-key`, but the secret goes through stdin
+# instead of the command line (visible in ps). The values are validated
+# (no quotes); PowerDNS stores names lowercase without the trailing dot.
+import_tsig_key() {
+	runuser -u pdns -- sqlite3 "$PDNS_DB" <<EOF
+BEGIN;
+DELETE FROM tsigkeys WHERE name = '$TSIG_KEY_NAME';
+INSERT INTO tsigkeys (name, algorithm, secret) VALUES ('$TSIG_KEY_NAME', '$TSIG_ALGORITHM', '$TSIG_SECRET');
+COMMIT;
+EOF
+}
 
 zone_fingerprint() { pdnsutil_as_pdns list-zone "$ZONE" 2>/dev/null | grep -v -w SOA | sort; }
 
@@ -718,7 +781,7 @@ setup_powerdns() {
 		pdnsutil_as_pdns delete-rrset "$ZONE" _psl TXT >/dev/null 2>&1 || true
 	fi
 	if [[ -n $SECONDARY_AXFR_IPS ]]; then
-		pdnsutil_as_pdns import-tsig-key "$TSIG_KEY_NAME" "$TSIG_ALGORITHM" "$TSIG_SECRET" >/dev/null
+		import_tsig_key
 		pdnsutil_as_pdns set-meta "$ZONE" TSIG-ALLOW-AXFR "$TSIG_KEY_NAME" >/dev/null
 	else
 		pdnsutil_as_pdns set-meta "$ZONE" TSIG-ALLOW-AXFR >/dev/null
@@ -740,7 +803,8 @@ setup_powerdns() {
 		done
 		[[ -n $(dig +short +time=2 +tries=1 @127.0.0.1 "$ZONE" SOA 2>/dev/null) ]] ||
 			die "PowerDNS does not answer for $ZONE on 127.0.0.1 (journalctl -u pdns)"
-		curl -fsS -o /dev/null -H "X-API-Key: $POWERDNS_API_KEY" "http://127.0.0.1:8081/api/v1/servers/localhost/zones/$ZONE." ||
+		# -H @file keeps the key out of the process list.
+		curl -fsS -o /dev/null -H @<(printf 'X-API-Key: %s\n' "$POWERDNS_API_KEY") "http://127.0.0.1:8081/api/v1/servers/localhost/zones/$ZONE." ||
 			die "PowerDNS API does not answer on 127.0.0.1:8081 (journalctl -u pdns)"
 		info "PowerDNS answers DNS and API queries"
 	fi
@@ -862,6 +926,7 @@ EOF
     primary (master) IP: $VPS_IPV4${VPS_IPV6:+ and $VPS_IPV6}
     TSIG key name:       $TSIG_KEY_NAME
     TSIG algorithm:      $TSIG_ALGORITHM
+    (zone transfers without this key are refused)
 EOF
 		if ((GENERATED_TSIG)); then
 			printf '    TSIG secret:         %s\n' "$TSIG_SECRET"
@@ -911,6 +976,8 @@ EOF
 EOF
 	if ((SSH_HARDENED)); then
 		printf '\nSSH: root and password logins are off; log in as %s with your key.\n' "$ADMIN_USER"
+		printf 'Re-run later as the admin: scp -r deploy %s@%s:yomi-connect-deploy && ssh -t %s@%s sudo bash yomi-connect-deploy/setup-vps.sh\n' \
+			"$ADMIN_USER" "$VPS_IPV4" "$ADMIN_USER" "$VPS_IPV4"
 	else
 		printf '\nSSH: NOT hardened yet (see the warning above); re-run this script.\n'
 	fi

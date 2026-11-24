@@ -54,13 +54,21 @@ for entry in "${DATABASES[@]}"; do
 		rc=1
 		continue
 	fi
-	check=$(sqlite3 "$out" 'PRAGMA integrity_check;' 2>&1 || true)
+	# Checked and compressed as the owner too: root never opens files in the
+	# owner-writable directory (which could be swapped for symlinks). The
+	# compressed copy is written by root into the root-only staging directory.
+	check=$(runuser -u "$owner" -- sqlite3 "$out" 'PRAGMA integrity_check;' 2>&1 || true)
 	if [[ $check != ok ]]; then
 		echo "$name: integrity check of the backup failed: $check" >&2
 		rc=1
 		continue
 	fi
-	gzip -9 -c "$out" >"$staging/$name.sqlite3.gz"
+	if ! runuser -u "$owner" -- gzip -9 -c "$out" >"$staging/$name.sqlite3.gz"; then
+		echo "$name: compressing the backup failed" >&2
+		rm -f "$staging/$name.sqlite3.gz"
+		rc=1
+		continue
+	fi
 	echo "$name: backed up $(stat -c %s "$staging/$name.sqlite3.gz") bytes (compressed)"
 done
 

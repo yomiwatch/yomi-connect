@@ -174,17 +174,26 @@ scp -r deploy root@203.0.113.10:yomi-connect-deploy
 ssh -t root@203.0.113.10 bash yomi-connect-deploy/setup-vps.sh
 ```
 
+After the first run root can no longer log in over SSH. Re-run as the admin (after changing `vps.env`, or to finish a skipped step):
+
+```sh
+scp -r deploy admin@203.0.113.10:yomi-connect-deploy
+ssh -t admin@203.0.113.10 sudo bash yomi-connect-deploy/setup-vps.sh
+```
+
+sshd allows 4 authentication attempts (`MaxAuthTries 4`). If your SSH agent holds many keys, log in with `-o IdentitiesOnly=yes -i ~/.ssh/<your key>` (or `IdentitiesOnly yes` in `~/.ssh/config`) so the right key is offered first.
+
 `setup-vps.sh --check` only validates `vps.env`. The script refuses to run on anything but Debian 12/13 or as non-root, and it is safe to re-run after changing `vps.env` (it only rewrites files whose content changed). What it does:
 
 - Creates the admin user with your key and sudo (`ADMIN_SUDO=nopasswd`, or `password` to be asked for one).
-- Unattended upgrades (Debian security and point releases, PowerDNS and Caddy repositories; optional automatic reboot at `AUTO_REBOOT_TIME`), fail2ban for SSH (journal backend), ufw allowing only SSH, 53, 80 and 443 (SSH is allowed before the firewall is enabled, including the port of the current session).
-- SSH hardening (`/etc/ssh/sshd_config.d/10-yomi-hardening.conf`: keys only, no root login): only after checking that your key is installed and the admin can sudo, and after you confirm in a second terminal that `ssh <admin>@<ip> sudo -n true` works. The new config is checked with `sshd -t` (and rolled back if it fails) before sshd is reloaded; the current session stays open. Answering anything but `yes` skips this step; re-run later.
-- PowerDNS: SQLite database `/var/lib/powerdns/pdns.sqlite3`, config `/etc/powerdns/pdns.d/yomi.conf`, API key generated once, zone `s.yomi.watch` (kind primary, `SOA-EDIT-API=DEFAULT`, NS records for this VPS and the secondaries, `_psl` TXT if `PSL_TXT` is set). AXFR is allowed only to `SECONDARY_AXFR_IPS` and with the TSIG key; NOTIFY goes to the NS names and `SECONDARY_NOTIFY_IPS`. PowerDNS has no response rate limiting; put dnsdist in front if abuse ever becomes a problem.
-- Caddy with `/etc/caddy/Caddyfile` (compression, security headers, JSON access log in the journal: `journalctl -u caddy`).
+- Unattended upgrades (Debian security and point releases, PowerDNS and Caddy repositories; automatic reboot at `AUTO_REBOOT_TIME` when an update needs one: by default 04:30 if a secondary is configured and never without one, because a reboot takes this name server offline for a few minutes), fail2ban for SSH (journal backend), ufw allowing only SSH, 53, 80 and 443 (SSH is allowed before the firewall is enabled, including the port of the current session).
+- SSH hardening (`/etc/ssh/sshd_config.d/10-yomi-hardening.conf`: keys only, no root login): only after checking that your key is installed and the admin can sudo, and after you confirm in a second terminal that `ssh <admin>@<ip> sudo -n true && echo OK` works (with `ADMIN_SUDO=password`: `ssh -t <admin>@<ip> 'sudo -v && echo OK'`). The new config is checked with `sshd -t` (and rolled back if it fails) before sshd is reloaded; the current session stays open. Answering anything but `yes` skips this step; re-run later.
+- PowerDNS: SQLite database `/var/lib/powerdns/pdns.sqlite3`, config `/etc/powerdns/pdns.d/yomi.conf`, API key generated once, zone `s.yomi.watch` (kind primary, `SOA-EDIT-API=DEFAULT`, NS records for this VPS and the secondaries, `_psl` TXT if `PSL_TXT` is set). Zone transfers (AXFR) always require the TSIG key, from any address (`allow-axfr-ips` stays empty); only addresses listed in `AXFR_ALLOW_UNSIGNED_IPS`, meant for a secondary provider without TSIG support, may transfer without it. NOTIFY goes to the NS names and `SECONDARY_NOTIFY_IPS` (default: the plain addresses in `SECONDARY_AXFR_IPS`). PowerDNS has no response rate limiting; put dnsdist in front if abuse ever becomes a problem.
+- Caddy with `/etc/caddy/Caddyfile` (compression, security headers, JSON access log in the journal: `journalctl -u caddy`; the TV's `GET /v1/pair/{token}` polls are not logged, since the token gives access to the pairing result).
 - The `yomi-connect` system user, `/etc/yomi-connect/env` (root only, read by systemd), the systemd unit, and the backup and watchdog timers.
 - A `deploy` user whose key may only run `sudo /usr/local/sbin/yomi-connect-activate` (forced command + `restrict` in `authorized_keys`; sudoers allows exactly that command without arguments).
 
-Generated secrets (PowerDNS API key, TSIG secret if `TSIG_SECRET` is empty) are kept in `/etc/yomi-connect/secrets` and reused; a generated TSIG secret is printed once. At the end the script prints the DNS records, the secondary and GitHub settings below, and a verification checklist.
+Generated secrets (PowerDNS API key, TSIG secret if `TSIG_SECRET` is empty) are kept in `/etc/yomi-connect/secrets` and reused, and passed to tools via files or stdin rather than command-line arguments; a generated TSIG secret is printed once. At the end the script prints the DNS records, the secondary and GitHub settings below, and a verification checklist.
 
 ### 2. DNS at the registrar
 
@@ -207,14 +216,14 @@ Any service that does AXFR + NOTIFY with TSIG works (Hurricane Electric, BuddyNS
 
 In the repository settings:
 
-- Environment `production` (add required reviewers if deploys should wait for approval) with the secrets
+- Environment `production` with the secrets below. Protect it: add required reviewers, or at least a deployment tag rule that only allows tags matching `v*` (Settings, Environments, production, Deployment branches and tags), so that a workflow on another branch cannot use the deploy key.
   - `VPS_SSH_KEY`: the private deploy key (`cat ~/.ssh/yomi-connect-deploy`),
   - `VPS_KNOWN_HOSTS`: the host key lines printed by `setup-vps.sh` (pins the VPS's SSH host key).
-- Variables: `VPS_HOST` (the VPS IPv4 address), `VPS_ARCH` (`amd64` or `arm64`, default `amd64`), `VPS_SSH_PORT` (only if not 22).
+- Variables: `VPS_HOST` (the VPS IPv4 address; it must be the IP, not a host name, because `VPS_KNOWN_HOSTS` pins the host key for that address), `VPS_ARCH` (`amd64` or `arm64`, default `amd64`), `VPS_SSH_PORT` (only if not 22).
 
 ### 5. Releases and deploys
 
-Publishing a GitHub release (tag `v1.2.3`; the format `v?MAJOR.MINOR.PATCH[-suffix]` is enforced) runs `.github/workflows/release.yml`: tests, a static `linux/<VPS_ARCH>` build with the version embedded (`-ldflags "-X main.version=<tag>"`), the binary and its `.sha256` attached to the release, and then (not for prereleases) the deploy job in the `production` environment. It streams `"<version> <sha256>"` plus the binary over SSH to the deploy user. `yomi-connect-activate` then:
+Publishing a GitHub release (tag `v1.2.3`; the format `v?MAJOR.MINOR.PATCH[-suffix]` is enforced) runs `.github/workflows/release.yml`: tests, a static `linux/<VPS_ARCH>` build with the version embedded (`-ldflags "-X main.version=<tag>"`), the binary and its `.sha256` attached to the release, and then the deploy job in the `production` environment. Prereleases are built but not deployed; promoting a prerelease to a release builds and deploys it. It streams `"<version> <sha256>"` plus the binary over SSH to the deploy user. `yomi-connect-activate` then:
 
 1. checks the header, the checksum and that `yomi-connect -version` reports the same version;
 2. installs it as `/opt/yomi-connect/releases/<version>/yomi-connect` and switches the `current` symlink;
@@ -246,8 +255,8 @@ Then pair a TV from yomi-server with the "Automatic" address option.
 
 - Logs: `journalctl -u yomi-connect`, `-u pdns`, `-u caddy`, `-u yomi-connect-watchdog`, `-t yomi-connect-activate`.
 - Watchdog (every minute): `curl 127.0.0.1:8080/healthz` and `dig @127.0.0.1 s.yomi.watch SOA`; after 3 consecutive failures it restarts that service. Services stopped on purpose (`systemctl stop`) are left alone, and yomi-connect is not checked during a deploy.
-- Backups (daily around 03:30): `sqlite3 .backup` of `/var/lib/yomi-connect/yomi-connect.db` and `/var/lib/powerdns/pdns.sqlite3`, checked with `PRAGMA integrity_check`, gzipped into `/var/backups/yomi-connect/<YYYY-MM-DD>/`, 14 days kept (`BACKUP_DIR`, `BACKUP_KEEP_DAYS`). They are on the same disk: copy them elsewhere regularly, e.g. `rsync -a --rsync-path='sudo rsync' admin@203.0.113.10:/var/backups/yomi-connect/ ./yomi-backups/` (the backups are root-only). Restore: stop the service, `gunzip -c` the file over the database, `chown` it to `yomi-connect` or `pdns`, start the service.
-- Changing settings: edit `vps.env` and re-run `setup-vps.sh` (TMDB key, secondaries, PSL record, backups).
+- Backups (daily around 03:30): `sqlite3 .backup` of `/var/lib/yomi-connect/yomi-connect.db` and `/var/lib/powerdns/pdns.sqlite3`, checked with `PRAGMA integrity_check`, gzipped into `/var/backups/yomi-connect/<YYYY-MM-DD>/`, 14 days kept (`BACKUP_DIR`, `BACKUP_KEEP_DAYS`). They are on the same disk: copy them elsewhere regularly, e.g. `rsync -a --rsync-path='sudo rsync' admin@203.0.113.10:/var/backups/yomi-connect/ ./yomi-backups/` (the backups are root-only). The PowerDNS backup contains the TSIG secret (and both contain all server records), so keep off-site copies private. Restore: stop the service (`yomi-connect` or `pdns`), remove stale `-wal` and `-shm` files next to the database, `gunzip -c` the backup over the database, `chown` it to `yomi-connect` or `pdns`, start the service.
+- Changing settings: edit `vps.env` and re-run `setup-vps.sh` as the admin (see step 1) (TMDB key, secondaries, PSL record, backups).
 
 ## Setting up the DNS provider
 

@@ -41,18 +41,28 @@ HEALTH_URL="http://127.0.0.1:8080/healthz"
 HEALTH_TIMEOUT="${YOMI_ACTIVATE_HEALTH_TIMEOUT:-30}"
 KEEP_RELEASES=5
 MAX_BYTES=$((200 * 1024 * 1024))
+MAX_HEADER=200
 VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
 SHA_RE='^[0-9a-f]{64}$'
 
+# The SSH client (CI) may disappear at any moment. Ignore SIGPIPE/SIGHUP and
+# never let a failed write to stdout/stderr stop the script: once a release
+# is switched, the restart, health check and rollback must always complete.
+# The journal (logger) keeps the record.
+trap '' PIPE HUP
+
+say() { printf '%s\n' "$*" 2>/dev/null || true; }
+say_err() { printf '%s\n' "$*" >&2 2>/dev/null || true; }
+
 log() {
-	printf '%s\n' "$*"
+	say "$*"
 	logger -t yomi-connect-activate -- "$*" 2>/dev/null || true
 }
 
 fail() {
 	local code=$1
 	shift
-	printf 'error: %s\n' "$*" >&2
+	say_err "error: $*"
 	logger -t yomi-connect-activate -p user.err -- "error: $*" 2>/dev/null || true
 	exit "$code"
 }
@@ -108,7 +118,7 @@ restart_and_check() {
 }
 
 show_service_log() {
-	journalctl -u "$SERVICE" -n 30 --no-pager -o cat 2>/dev/null | sed 's/^/  | /' >&2 || true
+	journalctl -u "$SERVICE" -n 30 --no-pager -o cat 2>/dev/null | sed 's/^/  | /' >&2 2>/dev/null || true
 }
 
 # Activates $1. On failure rolls back to $2 (if set and different).
@@ -122,7 +132,7 @@ activate() {
 		log "$version is healthy"
 		return 0
 	fi
-	printf 'error: %s did not become healthy within %ss; service log:\n' "$version" "$HEALTH_TIMEOUT" >&2
+	log "error: $version did not become healthy within ${HEALTH_TIMEOUT}s; service log:"
 	show_service_log
 	if [[ -n $previous && $previous != "$version" && -x $RELEASES/$previous/yomi-connect ]]; then
 		log "rolling back to $previous"
@@ -186,7 +196,9 @@ cmd_switch() {
 cmd_deploy() {
 	local header version sha extra previous incoming size actual reported fresh=0
 	[[ -t 0 ]] && usage
-	IFS= read -r -t 60 header || fail 2 "no header line received (expected '<version> <sha256>')"
+	# -n: never read more than MAX_HEADER bytes looking for the newline.
+	IFS= read -r -t 60 -n "$MAX_HEADER" header || fail 2 "no header line received (expected '<version> <sha256>')"
+	((${#header} < MAX_HEADER)) || fail 2 "header line too long (expected '<version> <sha256>')"
 	header=${header%$'\r'}
 	read -r version sha extra <<<"$header" || true
 	[[ -n ${version:-} && -n ${sha:-} && -z ${extra:-} ]] || fail 2 "malformed header (expected '<version> <sha256>')"

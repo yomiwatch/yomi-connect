@@ -38,7 +38,7 @@ check() {
 }
 
 apt-get update -qq >/dev/null
-apt-get install -y -qq iproute2 openssh-server >/dev/null
+apt-get install -y -qq iproute2 openssh-server procps >/dev/null
 ip addr add "$IP/32" dev lo
 mkdir -p /run/sshd
 
@@ -47,9 +47,12 @@ ADMIN_USER=alice
 ADMIN_SSH_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJr655MOQI4qusNuXmpu2jZc0s1BmTRJLaqDh0MzCDvQ test-admin"
 DEPLOY_SSH_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDGu5v+kCwogc0AHobHqyNYOB0D0DBT5tZvRzID0TG6C test-deploy"
 VPS_IPV4=203.0.113.10
-# Names and addresses that do not exist, so no NOTIFY leaves the container.
+# Names that do not exist, so no NOTIFY leaves the container. 127.0.0.1 is
+# listed as the secondary's address: with TSIG configured it still must not
+# be able to transfer the zone without the key.
 SECONDARY_NS="ns2.example.invalid ns3.example.invalid"
-SECONDARY_AXFR_IPS="192.0.2.53"
+SECONDARY_AXFR_IPS="127.0.0.1"
+SECONDARY_NOTIFY_IPS="127.0.0.1"
 PSL_TXT=https://github.com/publicsuffix/list/pull/1234
 EOF
 
@@ -86,7 +89,8 @@ after=$(serial)
 check "API change increased the SOA serial ($before -> $after)" test "$after" -gt "$before"
 check "API rejects a wrong key" bash -c "! curl -fsS -o /dev/null -H 'X-API-Key: wrong' http://127.0.0.1:8081/api/v1/servers/localhost/zones"
 check "API rrset filtering (needs 4.8+)" bash -c "curl -fsS -H 'X-API-Key: $api_key' 'http://127.0.0.1:8081/api/v1/servers/localhost/zones/$ZONE.?rrset_name=abc123.$ZONE.&rrset_type=A' | grep -q 192.168.1.20"
-check "AXFR without TSIG refused" bash -c "! dig +noall +answer @127.0.0.1 $ZONE AXFR | grep -q SOA"
+check "allow-axfr-ips is empty while TSIG is configured" grep -qx 'allow-axfr-ips=' /etc/powerdns/pdns.d/yomi.conf
+check "AXFR without TSIG refused (127.0.0.1 is listed as secondary)" bash -c "! dig +noall +answer @127.0.0.1 $ZONE AXFR | grep -q SOA"
 check "AXFR with the TSIG key works" bash -c "dig +noall +answer @127.0.0.1 $ZONE AXFR -y hmac-sha256:yomi-axfr:$tsig | grep -q SOA"
 check "sshd: root login off" bash -c "sshd -T | grep -qx 'permitrootlogin no'"
 check "sshd: passwords off" bash -c "sshd -T | grep -qx 'passwordauthentication no'"
@@ -113,6 +117,23 @@ check "second run rewrites no files" bash -c "! grep 'wrote ' /root/run2.log"
 check "second run keeps the API key and TSIG secret" bash -c "grep -q '$api_key' /etc/yomi-connect/env && grep -q '$tsig' /etc/yomi-connect/secrets"
 check "second run does not print the TSIG secret" bash -c "! grep -qF '$tsig' /root/run2.log"
 check "zone unchanged by the second run" bash -c "[[ \$(dig +short @127.0.0.1 $ZONE NS | wc -l) == 3 ]]"
+
+echo "---- opt-in: unsigned AXFR for 127.0.0.1"
+echo 'AXFR_ALLOW_UNSIGNED_IPS="127.0.0.1"' >>/root/vps.env
+YOMI_SETUP_NO_SYSTEMD=1 bash /src/deploy/setup-vps.sh --config /root/vps.env --yes >/root/run3.log 2>&1 || {
+	cat /root/run3.log
+	echo "FAIL opt-in run"
+	exit 1
+}
+pkill -x pdns_server || true
+sleep 1
+pdns_server --daemon=no --guardian=no --disable-syslog --write-pid=no --setuid=pdns --setgid=pdns >>/root/pdns.log 2>&1 &
+for _ in $(seq 1 20); do
+	dig +short +time=1 +tries=1 @127.0.0.1 "$ZONE" SOA | grep -q . && break
+	sleep 0.5
+done
+check "opt-in run warns about unsigned transfers" grep -q 'without TSIG' /root/run3.log
+check "unsigned AXFR works for the opted-in address" bash -c "dig +noall +answer @127.0.0.1 $ZONE AXFR | grep -q SOA"
 
 if ((failures)); then
 	echo "---- pdns log"

@@ -19,8 +19,9 @@ webserver-address=127.0.0.1
 webserver-port=8081
 webserver-allow-from=127.0.0.1,::1
 
-# Primary for the secondaries: NOTIFY on change, AXFR only to them (with
-# TSIG-ALLOW-AXFR set on the zone).
+# Primary for the secondaries: NOTIFY on change. AXFR needs the TSIG key
+# (TSIG-ALLOW-AXFR on the zone) from any address; allow-axfr-ips is empty
+# unless AXFR_ALLOW_UNSIGNED_IPS opts addresses in to unsigned transfers.
 @PRIMARY_SETTING@=yes
 disable-axfr=@DISABLE_AXFR@
 allow-axfr-ips=@ALLOW_AXFR_IPS@

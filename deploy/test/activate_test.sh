@@ -145,6 +145,29 @@ assert_eq v1.1.0 "$(cat "$ROOT/running")" "running version"
 assert_eq 2 "$(grep -c 'restart yomi-connect.service' "$ROOT/calls")" "restarts"
 assert_file_missing "$ROOT/opt/yomi-connect/releases/v1.2.0"
 
+test_case "rollback completes when the SSH client disappears mid-activation"
+new_root
+deploy v1.0.0
+: >"$ROOT/calls"
+bin="$WORK/broken-hup"
+make_binary "$bin" v1.1.0 BROKEN
+# The reader (head) exits after the first byte, so every later write by
+# activate.sh hits a closed pipe, like a deploy whose SSH connection dropped.
+RC=0
+{ printf 'v1.1.0 %s\n' "$(sha256sum "$bin" | cut -d' ' -f1)"; cat "$bin"; } |
+	{ PATH="$FAKEBIN:$PATH" YOMI_ACTIVATE_ROOT="$ROOT" YOMI_ACTIVATE_HEALTH_TIMEOUT=2 \
+		bash "$ACTIVATE" 2>&1 || true; } | head -c 1 >/dev/null
+assert_eq v1.0.0 "$(current)" "current after the dropped connection"
+assert_eq v1.0.0 "$(cat "$ROOT/running")" "running version"
+assert_eq 2 "$(grep -c 'restart yomi-connect.service' "$ROOT/calls")" "restarts (new + rollback)"
+assert_file_missing "$ROOT/opt/yomi-connect/releases/v1.1.0"
+
+test_case "an overlong header line is rejected"
+new_root
+run_activate "v1.0.0 $(printf 'a%.0s' {1..300})" "$WORK/empty"
+assert_eq 2 "$RC" "exit code"
+assert_contains "$OUT" "header line too long"
+
 test_case "failed first deploy reports that there is nothing to roll back to"
 new_root
 deploy v1.0.0 v1.0.0 BROKEN

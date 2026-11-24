@@ -2,7 +2,11 @@ name: Release
 
 # Builds the linux binary for a published release, attaches it (plus a
 # .sha256) to the release and deploys it to the VPS. Prereleases are built
-# but not deployed.
+# but not deployed; promoting a prerelease to a release ("released") builds
+# and deploys it. Each event fires once per release state:
+#   published release      -> released
+#   published prerelease   -> prereleased (build only)
+#   prerelease promoted    -> released
 #
 # Settings (see README, "Deployment"):
 #   environment "production" with secrets VPS_SSH_KEY and VPS_KNOWN_HOSTS
@@ -10,7 +14,7 @@ name: Release
 
 on:
   release:
-    types: [published]
+    types: [prereleased, released]
 
 permissions:
   contents: read
@@ -28,10 +32,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.sha }} # the commit the release tag points to
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
       - name: Check the version format
         run: |
           if ! printf '%s' "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
@@ -51,10 +56,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.sha }} # the commit the release tag points to
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
       - name: Build
         id: build
         env:
@@ -81,7 +87,7 @@ jobs:
 
   deploy:
     needs: build
-    if: ${{ !github.event.release.prerelease }}
+    if: ${{ github.event.action == 'released' }}
     runs-on: ubuntu-latest
     environment: production
     steps:

@@ -99,6 +99,8 @@ for _ in 1 2 3; do systemctl start yomi-connect-watchdog.service; done
 sleep 3
 check "watchdog restarted a hung yomi-connect" bash -c "[[ \$(systemctl show -p MainPID --value yomi-connect) != $pid ]] && curl -fsS 127.0.0.1:8080/healthz >/dev/null"
 check "second setup run changes nothing" bash -c '! bash /src/deploy/setup-vps.sh --config /root/vps.env --yes 2>&1 | grep "wrote "'
+check "re-run as the admin via sudo over SSH" bash -c "${SSH[*]} -n -i /root/admin alice@127.0.0.1 sudo bash /src/deploy/setup-vps.sh --config /root/vps.env --yes >/root/rerun.log 2>&1"
+check "re-run as admin kept SSH open in ufw" bash -c "ufw status | grep -q '^22/tcp .*ALLOW'"
 systemd-analyze security yomi-connect.service 2>/dev/null | tail -n 1
 if ((failures)); then
 	journalctl -u yomi-connect -n 20 --no-pager -o cat

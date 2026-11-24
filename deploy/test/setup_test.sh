@@ -58,10 +58,11 @@ rendered() {
 }
 
 test_case "the example config has every setting the script reads"
-example=$(grep -oE '^[A-Z_0-9]+=' "$DEPLOY_DIR/vps.env.example" | tr -d '=' | sort | tr '\n' ' ')
+# Settings may be commented out in the example ("# NAME=value") when their default depends on others.
+example=$(grep -oE '^(# )?[A-Z_0-9]+=' "$DEPLOY_DIR/vps.env.example" | tr -d '=# ' | sort | tr '\n' ' ')
 for v in ADMIN_USER ADMIN_SSH_KEY ADMIN_SUDO DEPLOY_SSH_KEY VPS_IPV4 VPS_IPV6 API_HOST ZONE NS_HOST \
 	HOSTMASTER_EMAIL ACME_EMAIL SECONDARY_NS SECONDARY_AXFR_IPS SECONDARY_NOTIFY_IPS TSIG_KEY_NAME \
-	TSIG_ALGORITHM TSIG_SECRET PSL_TXT TMDB_KEY PDNS_SERIES BACKUP_DIR BACKUP_KEEP_DAYS AUTO_REBOOT_TIME; do
+	TSIG_ALGORITHM TSIG_SECRET AXFR_ALLOW_UNSIGNED_IPS PSL_TXT TMDB_KEY PDNS_SERIES BACKUP_DIR BACKUP_KEEP_DAYS AUTO_REBOOT_TIME; do
 	assert_contains "$example" "$v " "vps.env.example variables"
 done
 
@@ -133,6 +134,7 @@ invalid "PDNS_SERIES=47" "PDNS_SERIES"
 invalid "BACKUP_DIR=relative/path" "BACKUP_DIR"
 invalid "BACKUP_KEEP_DAYS=0" "BACKUP_KEEP_DAYS"
 invalid "AUTO_REBOOT_TIME=25:00" "AUTO_REBOOT_TIME"
+invalid 'AXFR_ALLOW_UNSIGNED_IPS="nope"' "AXFR_ALLOW_UNSIGNED_IPS"
 
 test_case "all problems are reported at once"
 check_config "ADMIN_USER=root" "VPS_IPV4=nope" "AUTO_REBOOT_TIME=x"
@@ -163,10 +165,20 @@ assert_contains "$conf" "webserver-port=8081"
 assert_contains "$conf" "webserver-allow-from=127.0.0.1,::1"
 assert_contains "$conf" $'\nprimary=yes'
 assert_contains "$conf" "disable-axfr=no"
-assert_contains "$conf" "allow-axfr-ips=216.218.133.2,2001:470:600::2,198.51.100.0/24"
+# TSIG is configured, so no address may transfer without it.
+assert_contains "$conf" "allow-axfr-ips="$'\n'
+assert_not_contains "$conf" "allow-axfr-ips=216"
 assert_contains "$conf" "also-notify=216.218.133.2,2001:470:600::2"
 assert_contains "$conf" "default-soa-content=ns1.yomi.watch. hostmaster.yomi.watch. 0 10800 3600 604800 60"
 assert_not_contains "$conf" "@"
+
+test_case "unsigned AXFR only for explicitly listed addresses"
+conf=$(rendered render_pdns_conf 'AXFR_ALLOW_UNSIGNED_IPS="198.51.100.7 2001:db8::7"')
+assert_contains "$conf" "allow-axfr-ips=198.51.100.7,2001:db8::7"$'\n'
+assert_contains "$conf" "disable-axfr=no"
+check_config 'AXFR_ALLOW_UNSIGNED_IPS="198.51.100.7"'
+assert_eq 0 "$RC" "exit code"
+assert_contains "$OUT" "without TSIG"
 
 test_case "PowerDNS config without secondaries and IPv6, older 'master' key"
 conf=$(rendered render_pdns_conf 'SECONDARY_NS=""' 'SECONDARY_AXFR_IPS=""' 'VPS_IPV6=' 'PRIMARY_SETTING=master')
@@ -183,6 +195,7 @@ assert_contains "$caddy" "reverse_proxy 127.0.0.1:8080"
 assert_contains "$caddy" "encode zstd gzip"
 assert_contains "$caddy" "Strict-Transport-Security"
 assert_contains "$caddy" "# no ACME_EMAIL configured"
+assert_contains "$caddy" "log_skip @pair_poll"
 caddy=$(rendered render_caddyfile "ACME_EMAIL=ops@yomi.watch" "API_HOST=api.example.org")
 assert_contains "$caddy" "email ops@yomi.watch"
 assert_contains "$caddy" "api.example.org {"
@@ -203,6 +216,25 @@ assert_contains "$uu" 'Automatic-Reboot-Time "04:30"'
 assert_contains "$uu" '"origin=PowerDNS";'
 uu=$(rendered render_unattended "AUTO_REBOOT_TIME=")
 assert_contains "$uu" 'Automatic-Reboot "false"'
+
+# reboot_time [extra vps.env lines...]: AUTO_REBOOT_TIME after validation.
+reboot_time() {
+	write_env "$@"
+	(
+		# shellcheck disable=SC1091
+		source "$WORK/vps.env"
+		validate_config >/dev/null 2>&1
+		echo "$AUTO_REBOOT_TIME"
+	)
+}
+
+test_case "automatic reboots default to 04:30 only with a secondary"
+assert_eq 04:30 "$(reboot_time)" "with secondaries, unset"
+assert_eq "" "$(reboot_time 'SECONDARY_NS=""' 'SECONDARY_AXFR_IPS=""')" "without secondaries, unset"
+assert_eq "" "$(reboot_time 'AUTO_REBOOT_TIME=')" "explicitly empty"
+check_config 'SECONDARY_NS=""' 'SECONDARY_AXFR_IPS=""' 'AUTO_REBOOT_TIME=05:00'
+assert_eq 0 "$RC" "exit code"
+assert_contains "$OUT" "every reboot takes DNS for all servers offline"
 
 test_case "deploy user: forced command and sudoers"
 ak=$(rendered render_deploy_authorized_keys)
@@ -239,6 +271,32 @@ RC=0
 out=$( (ONE=1 render_template "$WORK/t.tmpl" ONE) 2>&1) || RC=$?
 assert_eq 1 "$RC" "exit code"
 assert_contains "$out" "@TWO@"
+
+test_case "apt keys must contain exactly the expected key"
+one=$'pub:-:4096:1:155B6D79CA56EA34:1459530465:::-:::scESC::::::23::0:\nfpr:::::::::65760C51EDEA2017CEA2CA15155B6D79CA56EA34:\nuid:-::::1459530465::5DC4::Caddy Web Server <contact@caddyserver.com>::::::::::0:\nsub:-:4096:1:5884A18B779C85D1:1459530465::::::e::::::23:\nfpr:::::::::15136FB52CCAE0C37FD951B45884A18B779C85D1:'
+check_key_listing 65760C51EDEA2017CEA2CA15155B6D79CA56EA34 <<<"$one" || fail_test "the right key is rejected"
+if check_key_listing 9FAAA5577E8FCF62093D036C1B0C6205FD380FBB <<<"$one"; then fail_test "a wrong key is accepted"; fi
+if check_key_listing 15136FB52CCAE0C37FD951B45884A18B779C85D1 <<<"$one"; then fail_test "a subkey fingerprint is accepted"; fi
+two="$one"$'\npub:-:2048:1:AAAA:1::::::sc:\nfpr:::::::::1111111111111111111111111111111111111111:'
+if check_key_listing 65760C51EDEA2017CEA2CA15155B6D79CA56EA34 <<<"$two"; then fail_test "a file with an extra key is accepted"; fi
+if check_key_listing 65760C51EDEA2017CEA2CA15155B6D79CA56EA34 <<<""; then fail_test "an empty listing is accepted"; fi
+
+test_case "admin login check command depends on the sudo mode"
+out=$(ADMIN_USER=alice VPS_IPV4=203.0.113.10 ADMIN_SUDO=nopasswd admin_check_command)
+assert_eq "ssh alice@203.0.113.10 sudo -n true && echo OK" "$out" "nopasswd"
+out=$(ADMIN_USER=alice VPS_IPV4=203.0.113.10 ADMIN_SUDO=password admin_check_command)
+assert_eq "ssh -t alice@203.0.113.10 'sudo -v && echo OK'" "$out" "password"
+
+test_case "the current SSH session port is found, also under sudo"
+assert_eq 2222 "$(SSH_CONNECTION="198.51.100.1 50000 203.0.113.10 2222" session_ssh_port)" "from SSH_CONNECTION"
+# sudo drops SSH_CONNECTION; it is then read from an ancestor process (sudo
+# itself stays the parent; "; true" keeps the outer bash from exec-ing).
+# shellcheck disable=SC2016
+out=$(SSH_CONNECTION="198.51.100.1 50000 203.0.113.10 2200" \
+	bash -c 'env -u SSH_CONNECTION bash -c "source \"\$1\"; session_ssh_port" _ "$1"; true' _ "$DEPLOY_DIR/setup-vps.sh")
+assert_eq 2200 "$out" "from a parent process"
+# shellcheck disable=SC2016 # $1 is expanded by the inner bash
+assert_eq "" "$(env -u SSH_CONNECTION bash -c 'source "$1"; session_ssh_port' _ "$DEPLOY_DIR/setup-vps.sh")" "no SSH session"
 
 test_case "write_file only rewrites changed content"
 me="$(id -un):$(id -gn)"
