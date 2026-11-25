@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -25,7 +26,7 @@ func key(b byte) ed25519.PublicKey { return bytes.Repeat([]byte{b}, ed25519.Publ
 func TestCreateAndGet(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
-	if err := s.CreateServer(ctx, "abcdefghij", key(7)); err != nil {
+	if err := s.CreateServer(ctx, "abcdefghij", key(7), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.GetServer(ctx, "abcdefghij")
@@ -46,10 +47,10 @@ func TestCreateAndGet(t *testing.T) {
 func TestDuplicate(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
-	if err := s.CreateServer(ctx, "a", key(1)); err != nil {
+	if err := s.CreateServer(ctx, "a", key(1), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CreateServer(ctx, "a", key(2)); !errors.Is(err, ErrExists) {
+	if err := s.CreateServer(ctx, "a", key(2), time.Now()); !errors.Is(err, ErrExists) {
 		t.Fatalf("want ErrExists, got %v", err)
 	}
 }
@@ -68,7 +69,7 @@ func TestNotFound(t *testing.T) {
 func TestSetAddressAndURL(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
-	if err := s.CreateServer(ctx, "abc", key(3)); err != nil {
+	if err := s.CreateServer(ctx, "abc", key(3), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	srv, _ := s.GetServer(ctx, "abc")
@@ -101,7 +102,7 @@ func TestPersistsOnDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CreateServer(ctx, "abc", key(9)); err != nil {
+	if err := s.CreateServer(ctx, "abc", key(9), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -126,5 +127,100 @@ func TestPing(t *testing.T) {
 	st.Close()
 	if err := st.Ping(context.Background()); err == nil {
 		t.Fatal("ping on a closed store succeeded")
+	}
+}
+
+func TestCreateServerRefusesTakenKey(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if err := s.CreateServer(ctx, "a", key(1), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateServer(ctx, "b", key(1), time.Now()); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("want ErrKeyTaken, got %v", err)
+	}
+	if _, err := s.GetServer(ctx, "b"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("b was stored: %v", err)
+	}
+}
+
+func TestCreatedAtStored(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	at := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	if err := s.CreateServer(ctx, "a", key(1), at.In(time.FixedZone("x", 3600))); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := s.GetServer(ctx, "a")
+	if !srv.CreatedAt.Equal(at) {
+		t.Fatalf("CreatedAt = %v", srv.CreatedAt)
+	}
+}
+
+func TestStaleServers(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-8 * 24 * time.Hour)
+	for i, id := range []string{"old1", "old2", "oldaddr", "oldurl", "new"} {
+		at := old
+		if id == "new" {
+			at = now.Add(-time.Hour)
+		}
+		if err := s.CreateServer(ctx, id, key(byte(i+1)), at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.SetAddress(ctx, "oldaddr", "192.168.1.5", 8443, "")
+	s.SetAddress(ctx, "oldurl", "", 0, "https://media.example.com")
+	before := now.Add(-7 * 24 * time.Hour)
+	ids, err := s.ListStale(ctx, before, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[0] != "old1" && ids[0] != "old2" {
+		t.Fatalf("stale = %v", ids)
+	}
+	if ids, _ := s.ListStale(ctx, before, 1); len(ids) != 1 {
+		t.Fatalf("limit ignored: %v", ids)
+	}
+	for id, want := range map[string]bool{"old1": true, "oldaddr": false, "new": false, "nope": false} {
+		if ok, err := s.DeleteStale(ctx, id, before); err != nil || ok != want {
+			t.Errorf("DeleteStale(%s) = %v, %v; want %v", id, ok, err, want)
+		}
+	}
+	if _, err := s.GetServer(ctx, "old1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("old1 still there: %v", err)
+	}
+	for _, id := range []string{"old2", "oldaddr", "oldurl", "new"} {
+		if _, err := s.GetServer(ctx, id); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+	}
+}
+
+// An existing database (created before the public_key index) keeps
+// working, including rows that already share a key.
+func TestOpenMigratesExistingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{schema,
+		`INSERT INTO servers (id, public_key, created_at) VALUES ('a', x'0101', '2026-01-01T00:00:00Z'), ('b', x'0101', '2026-01-01T00:00:00Z')`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	srv, err := s.GetServer(context.Background(), "b")
+	if err != nil || srv.CreatedAt.Year() != 2026 {
+		t.Fatalf("got %+v, %v", srv, err)
 	}
 }

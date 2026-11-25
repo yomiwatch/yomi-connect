@@ -25,7 +25,7 @@ func newM() (*Manager, *clock) {
 
 func TestStartPending(t *testing.T) {
 	m, c := newM()
-	code, tok, exp, err := m.Start()
+	code, tok, exp, err := m.Start("p")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestStartPending(t *testing.T) {
 
 func TestClaimThenPoll(t *testing.T) {
 	m, _ := newM()
-	code, tok, _, _ := m.Start()
+	code, tok, _, _ := m.Start("p")
 	if err := m.Claim(code, "https://a.s.yomi.watch"); err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestClaimUnknownAndExpired(t *testing.T) {
 	if err := m.Claim("ZZZZZZ", "x"); err != ErrUnknown {
 		t.Fatalf("got %v", err)
 	}
-	code, tok, _, _ := m.Start()
+	code, tok, _, _ := m.Start("p")
 	c.add(10*time.Minute + time.Second)
 	if err := m.Claim(code, "x"); err != ErrExpired {
 		t.Fatalf("got %v", err)
@@ -79,7 +79,7 @@ func TestPollUnknown(t *testing.T) {
 
 func TestPollWindowAfterSuccess(t *testing.T) {
 	m, c := newM()
-	code, tok, _, _ := m.Start()
+	code, tok, _, _ := m.Start("p")
 	m.Claim(code, "https://a")
 	c.add(5 * time.Minute)
 	m.Poll(tok)
@@ -95,7 +95,7 @@ func TestPollWindowAfterSuccess(t *testing.T) {
 
 func TestClaimedPastExpiryStillPolls(t *testing.T) {
 	m, c := newM()
-	code, tok, _, _ := m.Start()
+	code, tok, _, _ := m.Start("p")
 	m.Claim(code, "https://a")
 	c.add(15 * time.Minute)
 	if u, err := m.Poll(tok); err != nil || u != "https://a" {
@@ -105,6 +105,7 @@ func TestClaimedPastExpiryStillPolls(t *testing.T) {
 
 func TestConcurrentStartsUnique(t *testing.T) {
 	m, _ := newM()
+	m.MaxPerPrefix = 1000
 	const n = 500
 	codes := make([]string, n)
 	var wg sync.WaitGroup
@@ -112,7 +113,7 @@ func TestConcurrentStartsUnique(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			codes[i], _, _, _ = m.Start()
+			codes[i], _, _, _ = m.Start("p")
 		}(i)
 	}
 	wg.Wait()
@@ -127,61 +128,130 @@ func TestConcurrentStartsUnique(t *testing.T) {
 
 func TestDefaultMaxPending(t *testing.T) {
 	m, _ := newM()
-	if m.MaxPending != 10000 {
-		t.Fatalf("MaxPending = %d", m.MaxPending)
+	if m.MaxPending != 10000 || m.MaxPerPrefix != 20 {
+		t.Fatalf("MaxPending = %d, MaxPerPrefix = %d", m.MaxPending, m.MaxPerPrefix)
 	}
 }
 
 func TestStartFull(t *testing.T) {
 	m, c := newM()
 	m.MaxPending = 2
-	m.Start()
-	code, _, _, _ := m.Start()
-	if _, _, _, err := m.Start(); err != ErrFull {
+	m.Start("p")
+	code, _, _, _ := m.Start("p")
+	if _, _, _, err := m.Start("p"); err != ErrFull {
 		t.Fatalf("third start: %v, expected ErrFull", err)
 	}
 	// A claimed code is no longer pending.
 	if err := m.Claim(code, "https://a"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := m.Start(); err != nil {
+	if _, _, _, err := m.Start("p"); err != nil {
 		t.Fatalf("after claim: %v", err)
 	}
-	if _, _, _, err := m.Start(); err != ErrFull {
+	if _, _, _, err := m.Start("p"); err != ErrFull {
 		t.Fatalf("full again: %v", err)
 	}
 	// Expired codes are no longer pending either.
 	c.add(10*time.Minute + time.Second)
-	if _, _, _, err := m.Start(); err != nil {
+	if _, _, _, err := m.Start("p"); err != nil {
 		t.Fatalf("after expiry: %v", err)
 	}
 }
 
-func TestCleanupAmortized(t *testing.T) {
+func TestCleanupDropsOldItems(t *testing.T) {
 	m, c := newM()
-	_, tokA, _, _ := m.Start()
-	m.Start()
-	c.add(20*time.Minute + time.Second) // both past retention
-	m.mu.Lock()
-	m.lastCleanup = c.now() // just cleaned up
-	m.mu.Unlock()
-	m.Poll("x")
-	m.mu.Lock()
-	n := len(m.byToken)
-	m.mu.Unlock()
-	if n != 2 {
-		t.Fatalf("cleaned up within a second: %d items", n)
-	}
-	// Even without cleanup an expired item is unknown.
+	_, tokA, _, _ := m.Start("p")
+	c.add(time.Minute)
+	_, tokB, _, _ := m.Start("p")
+	c.add(19*time.Minute + time.Second) // A past retention, B not yet
 	if _, err := m.Poll(tokA); err != ErrUnknown {
-		t.Fatalf("poll expired item: %v", err)
+		t.Fatalf("poll A: %v", err)
 	}
-	c.add(time.Second)
+	if _, err := m.Poll(tokB); err != ErrExpired {
+		t.Fatalf("poll B: %v", err)
+	}
+	m.mu.Lock()
+	n, q := len(m.byToken), len(m.queue)
+	m.mu.Unlock()
+	if n != 1 || q != 1 {
+		t.Fatalf("items %d, queue %d; expected 1 and 1", n, q)
+	}
+	c.add(time.Minute)
 	m.Poll("x")
 	m.mu.Lock()
-	n = len(m.byToken)
+	n, q = len(m.byToken), len(m.queue)
 	m.mu.Unlock()
-	if n != 0 {
-		t.Fatalf("not cleaned up after a second: %d items", n)
+	if n != 0 || q != 0 {
+		t.Fatalf("items %d, queue %d after retention", n, q)
+	}
+}
+
+func TestStartPrefixFull(t *testing.T) {
+	m, c := newM()
+	m.MaxPerPrefix = 2
+	m.Start("a")
+	code, _, _, _ := m.Start("a")
+	if _, _, _, err := m.Start("a"); err != ErrPrefixFull {
+		t.Fatalf("third start for a: %v, expected ErrPrefixFull", err)
+	}
+	// Another prefix has its own budget.
+	if _, _, _, err := m.Start("b"); err != nil {
+		t.Fatalf("start for b: %v", err)
+	}
+	// Claiming frees a slot for the prefix.
+	if err := m.Claim(code, "https://a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := m.Start("a"); err != nil {
+		t.Fatalf("after claim: %v", err)
+	}
+	if _, _, _, err := m.Start("a"); err != ErrPrefixFull {
+		t.Fatalf("full again: %v", err)
+	}
+	// Expiry frees all slots.
+	c.add(10*time.Minute + time.Second)
+	if _, _, _, err := m.Start("a"); err != nil {
+		t.Fatalf("after expiry: %v", err)
+	}
+}
+
+// pendingCount recounts pending codes the slow way, to check the running
+// counts.
+func (m *Manager) pendingCount(now time.Time) (int, map[string]int) {
+	n, per := 0, map[string]int{}
+	for _, it := range m.byToken {
+		if !it.claimed && !now.After(it.expires) {
+			n++
+			per[it.prefix]++
+		}
+	}
+	return n, per
+}
+
+func TestRunningCountsMatch(t *testing.T) {
+	m, c := newM()
+	var codes []string
+	for i := 0; i < 40; i++ {
+		code, _, _, err := m.Start(string(rune('a' + i%3)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		codes = append(codes, code)
+		if i%5 == 0 {
+			m.Claim(codes[i/2], "https://x")
+		}
+		c.add(30 * time.Second)
+		m.mu.Lock()
+		m.advance(c.now())
+		n, per := m.pendingCount(c.now())
+		if n != m.pendingN || len(per) != len(m.perPrefix) {
+			t.Fatalf("step %d: pending %d vs %d, prefixes %v vs %v", i, n, m.pendingN, per, m.perPrefix)
+		}
+		for k, v := range per {
+			if m.perPrefix[k] != v {
+				t.Fatalf("step %d: prefix %s: %d vs %d", i, k, v, m.perPrefix[k])
+			}
+		}
+		m.mu.Unlock()
 	}
 }

@@ -12,6 +12,12 @@ trap 'rm -rf "$WORK"' EXIT
 
 ADMIN_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJr655MOQI4qusNuXmpu2jZc0s1BmTRJLaqDh0MzCDvQ test-admin"
 DEPLOY_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDGu5v+kCwogc0AHobHqyNYOB0D0DBT5tZvRzID0TG6C test-deploy"
+# Fresh keys for the other roles (ssh-keygen validates every key).
+newkey() { ssh-keygen -q -t ed25519 -N '' -C "$1" -f "$WORK/$1" && cut -d' ' -f1-3 "$WORK/$1.pub"; }
+MANUAL_KEY=$(newkey test-manual)
+SIGN_OWNER=$(newkey release-owner)
+SIGN_CI=$(newkey release-ci)
+AGE_KEY=age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
 
 # Writes a valid vps.env plus any extra lines given as arguments.
 write_env() {
@@ -19,6 +25,11 @@ write_env() {
 ADMIN_USER=alice
 ADMIN_SSH_KEY="$ADMIN_KEY"
 DEPLOY_SSH_KEY="$DEPLOY_KEY"
+DEPLOY_PUBKEYS="$MANUAL_KEY"
+RELEASE_SIGNING_PUBKEYS="$SIGN_OWNER
+  $SIGN_CI
+"
+BACKUP_AGE_RECIPIENTS=$AGE_KEY
 VPS_IPV4=203.0.113.10
 VPS_IPV6=2001:db8::10
 SECONDARY_NS="ns2.he.net ns3.he.net"
@@ -52,6 +63,10 @@ rendered() {
 		source "$WORK/vps.env"
 		validate_config >/dev/null 2>&1
 		POWERDNS_API_KEY=test-api-key
+		# shellcheck disable=SC2016 # literal hashes
+		POWERDNS_API_KEY_HASH='$scrypt$ln=10,p=1,r=8$c2FsdA==$aGFzaA=='
+		# shellcheck disable=SC2016
+		PDNS_WEBSERVER_PASSWORD_HASH='$scrypt$ln=10,p=1,r=8$d2Vi$cHc='
 		derive_values
 		"$fn"
 	)
@@ -62,7 +77,8 @@ test_case "the example config has every setting the script reads"
 example=$(grep -oE '^(# )?[A-Z_0-9]+=' "$DEPLOY_DIR/vps.env.example" | tr -d '=# ' | sort | tr '\n' ' ')
 for v in ADMIN_USER ADMIN_SSH_KEY ADMIN_SUDO DEPLOY_SSH_KEY VPS_IPV4 VPS_IPV6 API_HOST ZONE NS_HOST \
 	HOSTMASTER_EMAIL ACME_EMAIL SECONDARY_NS SECONDARY_AXFR_IPS SECONDARY_NOTIFY_IPS TSIG_KEY_NAME \
-	TSIG_ALGORITHM TSIG_SECRET AXFR_ALLOW_UNSIGNED_IPS PSL_TXT TMDB_KEY PDNS_SERIES BACKUP_DIR BACKUP_KEEP_DAYS AUTO_REBOOT_TIME; do
+	TSIG_ALGORITHM TSIG_SECRET AXFR_ALLOW_UNSIGNED_IPS PSL_TXT TMDB_KEY PDNS_SERIES BACKUP_DIR BACKUP_KEEP_DAYS AUTO_REBOOT_TIME \
+	DEPLOY_PUBKEYS RELEASE_SIGNING_PUBKEYS BACKUP_AGE_RECIPIENTS DNS_RATELIMIT_QPS; do
 	assert_contains "$example" "$v " "vps.env.example variables"
 done
 
@@ -71,18 +87,39 @@ check_config
 assert_eq 0 "$RC" "exit code"
 assert_not_contains "$OUT" "ERROR"
 
-test_case "a minimal config (no secondaries, no deploy key) passes with warnings"
+test_case "a minimal config (no secondaries, no deploy key, no backup encryption) passes with warnings"
 cat >"$WORK/min.env" <<EOF
 ADMIN_USER=alice
 ADMIN_SSH_KEY="$ADMIN_KEY"
+RELEASE_SIGNING_PUBKEYS="$SIGN_OWNER"
 VPS_IPV4=203.0.113.10
 EOF
+chmod 600 "$WORK/min.env"
 RC=0
 OUT=$(bash "$DEPLOY_DIR/setup-vps.sh" --check --config "$WORK/min.env" 2>&1) || RC=$?
 assert_eq 0 "$RC" "exit code"
 assert_contains "$OUT" "single name server"
 assert_contains "$OUT" "no deploy user"
+assert_contains "$OUT" "backups are stored UNENCRYPTED"
 assert_contains "$OUT" "configuration OK"
+assert_not_contains "$OUT" "readable or writable by group"
+
+test_case "a config without release signing keys is refused"
+cat >"$WORK/nosign.env" <<EOF
+ADMIN_USER=alice
+ADMIN_SSH_KEY="$ADMIN_KEY"
+VPS_IPV4=203.0.113.10
+EOF
+RC=0
+OUT=$(bash "$DEPLOY_DIR/setup-vps.sh" --check --config "$WORK/nosign.env" 2>&1) || RC=$?
+assert_eq 1 "$RC" "exit code"
+assert_contains "$OUT" "RELEASE_SIGNING_PUBKEYS is required"
+
+test_case "a group/world-readable vps.env is made private"
+chmod 644 "$WORK/min.env"
+OUT=$(bash "$DEPLOY_DIR/setup-vps.sh" --check --config "$WORK/min.env" 2>&1) || true
+assert_contains "$OUT" "readable or writable by group/others (mode 644)"
+assert_eq 600 "$(stat -c %a "$WORK/min.env")" "mode after the check"
 
 test_case "--check fails on an invalid config"
 write_env "VPS_IPV4=10.0.0.1"
@@ -113,6 +150,16 @@ invalid 'ADMIN_SSH_KEY=""' "ADMIN_SSH_KEY"
 invalid "ADMIN_SUDO=maybe" "ADMIN_SUDO"
 invalid "DEPLOY_SSH_KEY=\"$ADMIN_KEY\"" "separate key"
 invalid "DEPLOY_SSH_KEY='command=\"x\" $DEPLOY_KEY'" "DEPLOY_SSH_KEY"
+invalid "DEPLOY_PUBKEYS=\"$ADMIN_KEY\"" "separate keys"
+invalid "DEPLOY_PUBKEYS=\"$DEPLOY_KEY\"" "listed twice"
+invalid "DEPLOY_PUBKEYS=\"$MANUAL_KEY"$'\n'"ssh-ed25519 nope\"" "DEPLOY_SSH_KEY/DEPLOY_PUBKEYS: 'ssh-ed25519 nope"
+invalid "RELEASE_SIGNING_PUBKEYS=\"$DEPLOY_KEY\"" "signing keys must be separate"
+invalid "RELEASE_SIGNING_PUBKEYS=\"$ADMIN_KEY\"" "must not contain ADMIN_SSH_KEY"
+invalid "RELEASE_SIGNING_PUBKEYS=\"$SIGN_OWNER"$'\n'"$SIGN_OWNER\"" "listed twice"
+invalid "RELEASE_SIGNING_PUBKEYS='restrict $SIGN_CI'" "RELEASE_SIGNING_PUBKEYS: 'restrict"
+invalid "BACKUP_AGE_RECIPIENTS=age1nope" "BACKUP_AGE_RECIPIENTS"
+invalid "BACKUP_AGE_RECIPIENTS='$AGE_KEY ssh-ed25519'" "BACKUP_AGE_RECIPIENTS: 'ssh-ed25519'"
+invalid "DNS_RATELIMIT_QPS=fast" "DNS_RATELIMIT_QPS"
 invalid "VPS_IPV4=" "VPS_IPV4 must be"
 invalid "VPS_IPV4=203.0.113.300" "VPS_IPV4 must be"
 invalid "VPS_IPV4=192.168.1.5" "private"
@@ -159,7 +206,13 @@ assert_contains "$conf" "launch=gsqlite3"
 assert_contains "$conf" "gsqlite3-database=/var/lib/powerdns/pdns.sqlite3"
 assert_contains "$conf" "local-address=127.0.0.1, 203.0.113.10, ::1, 2001:db8::10"
 assert_contains "$conf" "api=yes"
-assert_contains "$conf" "api-key=test-api-key"
+# shellcheck disable=SC2016 # literal hashes
+assert_contains "$conf" 'api-key=$scrypt$ln=10,p=1,r=8$c2FsdA==$aGFzaA=='$'\n'
+# shellcheck disable=SC2016
+assert_contains "$conf" 'webserver-password=$scrypt$ln=10,p=1,r=8$d2Vi$cHc='$'\n'
+assert_not_contains "$conf" "test-api-key" "PowerDNS config (plaintext API key)"
+assert_contains "$conf" "max-tcp-connections=512"
+assert_contains "$conf" "max-tcp-connections-per-client=4"
 assert_contains "$conf" "webserver-address=127.0.0.1"
 assert_contains "$conf" "webserver-port=8081"
 assert_contains "$conf" "webserver-allow-from=127.0.0.1,::1"
@@ -170,7 +223,7 @@ assert_contains "$conf" "allow-axfr-ips="$'\n'
 assert_not_contains "$conf" "allow-axfr-ips=216"
 assert_contains "$conf" "also-notify=216.218.133.2,2001:470:600::2"
 assert_contains "$conf" "default-soa-content=ns1.yomi.watch. hostmaster.yomi.watch. 0 10800 3600 604800 60"
-assert_not_contains "$conf" "@"
+assert_not_contains "$(grep -v scrypt <<<"$conf")" "@"
 
 test_case "unsigned AXFR only for explicitly listed addresses"
 conf=$(rendered render_pdns_conf 'AXFR_ALLOW_UNSIGNED_IPS="198.51.100.7 2001:db8::7"')
@@ -195,7 +248,13 @@ assert_contains "$caddy" "reverse_proxy 127.0.0.1:8080"
 assert_contains "$caddy" "encode zstd gzip"
 assert_contains "$caddy" "Strict-Transport-Security"
 assert_contains "$caddy" "# no ACME_EMAIL configured"
-assert_contains "$caddy" "log_skip @pair_poll"
+assert_contains "$caddy" "admin unix//run/caddy/admin.sock"
+assert_contains "$caddy" "log_skip @pair_token"
+assert_contains "$caddy" "path /v1/pair/*"
+assert_not_contains "$caddy" "method GET" "Caddyfile (pair tokens skipped for every method)"
+assert_contains "$caddy" "respond /healthz 404"
+dropin=$(render_caddy_dropin)
+assert_contains "$dropin" "RuntimeDirectory=caddy"
 caddy=$(rendered render_caddyfile "ACME_EMAIL=ops@yomi.watch" "API_HOST=api.example.org")
 assert_contains "$caddy" "email ops@yomi.watch"
 assert_contains "$caddy" "api.example.org {"
@@ -208,6 +267,112 @@ for line in YOMI_CONNECT_ADDR=127.0.0.1:8080 YOMI_CONNECT_DB=/var/lib/yomi-conne
 	POWERDNS_API_KEY=test-api-key POWERDNS_SERVER_ID=localhost TMDB_KEY=abc123; do
 	grep -qxF "$line" <<<"$env" || fail_test "env file lacks the line $line"
 done
+
+test_case "yomi-connect unit: listen port only, loopback only with PowerDNS"
+unit=$(rendered render_service)
+assert_contains "$unit" "SocketBindAllow=tcp:8080"$'\n'"SocketBindDeny=any"
+assert_contains "$unit" "IPAddressDeny=any"$'\n'"IPAddressAllow=localhost"
+for d in PrivateUsers=yes PrivateIPC=yes "SystemCallFilter=@system-service" "SystemCallFilter=~@privileged @resources" SystemCallErrorNumber=EPERM; do
+	assert_contains "$unit" "$d"$'\n' "yomi-connect.service"
+done
+unit=$(rendered render_service DNS_PROVIDER=cloudflare)
+assert_not_contains "$unit" "IPAddressDeny" "yomi-connect.service with a remote DNS API"
+[[ ! $unit =~ @[A-Z_]+@ ]] || fail_test "yomi-connect.service has an unreplaced placeholder ${BASH_REMATCH[0]}"
+
+test_case "backup unit can write only BACKUP_DIR and the database directories"
+unit=$(rendered render_backup_service "BACKUP_DIR=/srv/yomi-backups")
+assert_contains "$unit" "ReadWritePaths=/srv/yomi-backups -/var/lib/yomi-connect -/var/lib/powerdns"
+assert_contains "$unit" "ProtectSystem=strict"
+assert_contains "$unit" "CAP_SETUID CAP_SETGID" "backup capabilities (runuser)"
+wd=$(cat "$DEPLOY_DIR/files/yomi-connect-watchdog.service")
+assert_contains "$wd" "IPAddressAllow=localhost"
+assert_contains "$wd" "ProtectSystem=strict"
+assert_contains "$(rendered render_ops_env)" "BACKUP_AGE_RECIPIENTS_FILE=/etc/yomi-connect/backup-recipients"
+assert_eq "# Managed by yomi-connect setup-vps.sh (BACKUP_AGE_RECIPIENTS)"$'\n'"$AGE_KEY" "$(rendered render_backup_recipients)" "backup recipients"
+
+test_case "release signers file: every key, with the namespace and its comment as principal"
+signers=$(rendered render_release_signers)
+assert_contains "$signers" "release-owner namespaces=\"yomi-connect-release\" $(cut -d' ' -f1,2 <<<"$SIGN_OWNER")"$'\n'
+assert_contains "$signers" "release-ci namespaces=\"yomi-connect-release\" $(cut -d' ' -f1,2 <<<"$SIGN_CI")"
+assert_eq 2 "$(grep -c '^release-' <<<"$signers")" "signer lines"
+# The file must work with ssh-keygen -Y verify.
+printf 'payload\n' >"$WORK/payload"
+ssh-keygen -q -Y sign -f "$WORK/release-ci" -n yomi-connect-release "$WORK/payload" >/dev/null 2>&1
+printf '%s\n' "$signers" >"$WORK/signers"
+ssh-keygen -Y verify -f "$WORK/signers" -I release-ci -n yomi-connect-release -s "$WORK/payload.sig" <"$WORK/payload" >/dev/null 2>&1 ||
+	fail_test "ssh-keygen -Y verify rejects a signature with the rendered signers file"
+out=$(rendered render_release_signers "RELEASE_SIGNING_PUBKEYS=\"$(cut -d' ' -f1,2 <<<"$SIGN_CI")\"")
+assert_contains "$out" "signer-1 namespaces=" "principal of a key without a comment"
+
+test_case "sshd: only the admin and deploy may log in"
+assert_contains "$(rendered render_sshd)" $'\nAllowUsers alice deploy\n'
+assert_contains "$(rendered render_sshd 'DEPLOY_SSH_KEY=' 'DEPLOY_PUBKEYS=')" $'\nAllowUsers alice\n'
+
+test_case "journald keeps logs for 30 days"
+assert_contains "$(render_journald_dropin)" "MaxRetentionSec=30day"
+
+# A trimmed Debian /etc/ufw/before.rules.
+cat >"$WORK/before.rules" <<'EOF'
+*filter
+:ufw-before-input - [0:0]
+:ufw-before-output - [0:0]
+:ufw-before-forward - [0:0]
+:ufw-not-local - [0:0]
+# End required lines
+
+# allow all on loopback
+-A ufw-before-input -i lo -j ACCEPT
+COMMIT
+EOF
+
+test_case "DNS rate limit: inserted once after the required lines, secondaries exempt"
+ratelimit4() { render_dns_ratelimit 4; }
+ratelimit6() { render_dns_ratelimit 6; }
+rendered ratelimit4 >"$WORK/block4"
+rendered ratelimit6 >"$WORK/block6"
+b4=$(cat "$WORK/block4")
+assert_contains "$b4" "-A ufw-before-input ! -i lo -p udp --dport 53 -j yomi-dns-limit"
+assert_contains "$b4" "-A ufw-before-input ! -i lo -p tcp --dport 53 --syn -j yomi-dns-limit"
+assert_contains "$b4" "-A yomi-dns-limit -s 216.218.133.2 -j RETURN"
+assert_contains "$b4" "-A yomi-dns-limit -s 198.51.100.0/24 -j RETURN"
+assert_not_contains "$b4" "2001:470" "IPv4 block"
+assert_contains "$b4" "--hashlimit-above 50/second --hashlimit-burst 100 --hashlimit-name yomi-dns-udp -j DROP"
+assert_contains "$b4" "--hashlimit-above 10/second --hashlimit-burst 20 --hashlimit-name yomi-dns-tcp -j DROP"
+b6=$(cat "$WORK/block6")
+assert_contains "$b6" "-A yomi-dns-limit -s 2001:470:600::2 -j RETURN"
+assert_contains "$b6" "--hashlimit-srcmask 64"
+assert_contains "$b6" "-A ufw6-before-input ! -i lo -p udp --dport 53 -j yomi-dns-limit"
+assert_not_contains "$b6" "216.218" "IPv6 block"
+once=$(with_block "$WORK/before.rules" "$WORK/block4")
+printf '%s\n' "$once" >"$WORK/before.once"
+twice=$(with_block "$WORK/before.once" "$WORK/block4")
+assert_eq "$once" "$twice" "re-applying the block"
+assert_eq 1 "$(grep -c '^# BEGIN yomi-connect' <<<"$twice")" "blocks"
+assert_eq "# End required lines" "$(grep -B1 -m1 '^# BEGIN yomi-connect' <<<"$once" | head -n 1)" "line before the block"
+: >"$WORK/empty-block"
+assert_eq "$(cat "$WORK/before.rules")" "$(with_block "$WORK/before.once" "$WORK/empty-block")" "removing the block"
+printf '*filter\nCOMMIT\n' >"$WORK/nomarker.rules"
+if with_block "$WORK/nomarker.rules" "$WORK/block4" >/dev/null; then fail_test "a file without the marker is accepted"; fi
+# Syntax check with the real tools where they can run (root with NET_ADMIN,
+# as in deploy/test/run.sh's container).
+if command -v iptables-restore >/dev/null 2>&1 && iptables -n -L >/dev/null 2>&1; then
+	iptables-restore --test <<<"$once" || fail_test "iptables-restore rejects the IPv4 rules"
+	sed 's/ufw-before/ufw6-before/; s/ufw-not-local/ufw6-not-local/' "$WORK/before.rules" >"$WORK/before6.rules"
+	ip6tables-restore --test <<<"$(with_block "$WORK/before6.rules" "$WORK/block6")" || fail_test "ip6tables-restore rejects the IPv6 rules"
+else
+	echo "  (iptables not usable here; rules not syntax-checked)"
+fi
+
+test_case "the origins of the PowerDNS and Caddy repositories are read from apt-cache policy"
+policy=' 500 https://repo.powerdns.com/debian bookworm-auth-49/main arm64 Packages
+     release o=PowerDNS,n=bookworm-auth-49,l=PowerDNS,c=main,b=arm64
+     origin repo.powerdns.com
+ 500 https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version/main arm64 Packages
+     release o=cloudsmith/caddy/stable,a=any-version,n=any-version,l=caddy-stable,c=main,b=arm64
+     origin dl.cloudsmith.io'
+assert_eq PowerDNS "$(apt_origin_of repo.powerdns.com/debian <<<"$policy")" "PowerDNS origin"
+assert_eq cloudsmith/caddy/stable "$(apt_origin_of dl.cloudsmith.io/public/caddy/stable <<<"$policy")" "Caddy origin"
+assert_eq "" "$(apt_origin_of example.org <<<"$policy")" "unknown repository"
 
 test_case "unattended-upgrades config"
 uu=$(rendered render_unattended "AUTO_REBOOT_TIME=04:30")
@@ -238,7 +403,11 @@ assert_contains "$OUT" "every reboot takes DNS for all servers offline"
 
 test_case "deploy user: forced command and sudoers"
 ak=$(rendered render_deploy_authorized_keys)
-assert_contains "$ak" "restrict,command=\"sudo -n /usr/local/sbin/yomi-connect-activate\" $DEPLOY_KEY"
+assert_contains "$ak" "restrict,command=\"sudo -n /usr/local/sbin/yomi-connect-activate\" $DEPLOY_KEY"$'\n'
+assert_contains "$ak" "restrict,command=\"sudo -n /usr/local/sbin/yomi-connect-activate\" $MANUAL_KEY"
+assert_eq 2 "$(grep -c '^restrict,command=' <<<"$ak")" "deploy keys"
+ak=$(rendered render_deploy_authorized_keys 'DEPLOY_SSH_KEY=' "DEPLOY_PUBKEYS=\"$DEPLOY_KEY"$'\n\n'"$MANUAL_KEY\"")
+assert_eq 2 "$(grep -c '^restrict,command=' <<<"$ak")" "deploy keys from DEPLOY_PUBKEYS only"
 sudoers=$(rendered render_deploy_sudoers)
 assert_contains "$sudoers" 'deploy ALL=(root) NOPASSWD: /usr/local/sbin/yomi-connect-activate ""'
 admin_sudoers=$(rendered render_admin_sudoers)
@@ -310,13 +479,18 @@ assert_eq 1 "$WROTE" "changed content"
 assert_eq two "$(cat "$WORK/out/file")" "content"
 
 test_case "static files are present for every unit and template the script installs"
-for f in yomi-connect.service yomi-connect-backup.service yomi-connect-backup.timer \
-	yomi-connect-watchdog.service yomi-connect-watchdog.timer sshd-hardening.conf \
+for f in yomi-connect.service.tmpl yomi-connect-backup.service.tmpl yomi-connect-backup.timer \
+	yomi-connect-watchdog.service yomi-connect-watchdog.timer sshd-hardening.conf.tmpl \
 	fail2ban-yomi.local powerdns.pref pdns.conf.tmpl Caddyfile.tmpl unattended-upgrades.conf.tmpl; do
 	assert_file_exists "$DEPLOY_DIR/files/$f"
 done
 if command -v systemd-analyze >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
 	systemd-analyze verify "$DEPLOY_DIR"/files/*.service "$DEPLOY_DIR"/files/*.timer 2>&1 | grep -v 'not executable\|No such file' || true
+	# The templated units, rendered.
+	for fn in render_service render_backup_service; do
+		rendered "$fn" >"$WORK/${fn#render_}.service"
+		systemd-analyze verify "$WORK/${fn#render_}.service" 2>&1 | grep -v 'not executable\|No such file' || true
+	done
 fi
 
 finish

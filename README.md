@@ -18,9 +18,15 @@ Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a
 | `GET /v1/pair/{token}` | TV (CORS) | Poll until the code is claimed; returns the server URL |
 | `POST /v1/pair/claim` | server (signed) | Claim a pairing code (once) |
 | `GET /v1/config` | server (signed) | Configuration, including the TMDB key |
-| `GET /healthz` | deploy check, watchdog | `200 {"status":"ok","version":"<v>"}` when the database answers, else `503 {"status":"unavailable"}`; no rate limit, no CORS, no auth |
+| `GET /healthz` | deploy check, watchdog | `200 {"status":"ok","version":"<v>"}` when the database answers, else `503 {"status":"unavailable"}`; no rate limit, no CORS, no auth. On the VPS it is only reachable locally (Caddy answers 404) |
 
-Signed requests use Ed25519 (`Authorization: Yomi-Sig id=...,ts=...,sig=...`, maximum clock skew 300 s).
+Signed requests use Ed25519: `Authorization: Yomi-Sig id=<id>,ts=<unix seconds>,nonce=<nonce>,sig=<signature>`, maximum clock skew 300 s. The nonce is 16–64 base64url characters, random and unique per request (`protocol.SignRequest` makes a fresh one); the signature is base64url (unpadded) over
+
+```
+Yomi-Sig-v2\n<id>\n<method>\n<path>\n<ts>\n<nonce>\n<hex sha256(body)>
+```
+
+The id binds the signature to one server; the service remembers accepted signatures per server for the skew window and rejects a replayed request with 401 `invalid_signature`. Each parameter may appear only once. This format replaced the earlier `id,ts,sig` one without a transition period: older clients get 401.
 
 ## Errors
 
@@ -35,17 +41,19 @@ Errors are returned as JSON:
 | Code | Status | Constant | Meaning |
 |---|---|---|---|
 | `not_found` | 404 | `CodeNotFound` | Unknown route |
-| `rate_limited` | 429 | `CodeRateLimited` | Too many requests (see limits); `Retry-After` is set |
+| `method_not_allowed` | 405 | `CodeMethodNotAllowed` | The route does not support this method (e.g. `HEAD` on a poll); `Allow` is set |
+| `rate_limited` | 429 | `CodeRateLimited` | Too many requests (see limits), including too many pending pairing codes from one IPv4 address or IPv6 /48; `Retry-After` is set |
 | `invalid_json` | 400 | `CodeInvalidJSON` | Request body is not valid JSON |
 | `request_too_large` | 413 | `CodeRequestTooLarge` | Request body larger than 64 KB |
 | `unreadable_request` | 400 | `CodeUnreadableRequest` | Request body could not be read |
 | `internal_error` | 500 | `CodeInternal` | Internal error |
 | `id_allocation_failed` | 500 | `CodeIDAllocationFailed` | No free server id could be assigned |
-| `invalid_signature` | 401 | `CodeInvalidSignature` | Missing, malformed or invalid signature, unknown server id, or clock skew too large |
+| `invalid_signature` | 401 | `CodeInvalidSignature` | Missing, malformed or invalid signature, missing or malformed nonce, malformed or unknown server id (also a server removed as stale), a replayed request, or clock skew too large |
 | `forbidden` | 403 | `CodeForbidden` | Validly signed, but for a different server's `{id}` |
-| `invalid_public_key` | 400 | `CodeInvalidPublicKey` | Public key is not a base64url (unpadded) Ed25519 key |
+| `invalid_public_key` | 400 | `CodeInvalidPublicKey` | Public key is not a base64url (unpadded) Ed25519 key, or is a small-order (weak) key |
+| `public_key_taken` | 409 | `CodePublicKeyTaken` | A server with this public key is already registered; generate a new key pair |
 | `invalid_address_request` | 400 | `CodeInvalidAddressRequest` | Give either `lanIP` + `port` or `customURL`, not both or neither |
-| `invalid_custom_url` | 400 | `CodeInvalidCustomURL` | Custom URL is not `https://`, has userinfo/path/query/fragment, or is inside the Yomi zone |
+| `invalid_custom_url` | 400 | `CodeInvalidCustomURL` | Custom URL is not `https://`, has userinfo/path/query/fragment, has a non-ASCII or otherwise invalid host name, a port outside 1–65535 (or an empty port), is `localhost`/`*.localhost`, a loopback or unspecified IP, a host whose last label is numeric (browsers read it as IPv4), or is inside the Yomi zone. Accepted URLs are stored normalized (`https://host[:port]`, lower case, no trailing dot) |
 | `invalid_lan_ip` | 400 | `CodeInvalidLANIP` | LAN IP is not a private IPv4 address (10/8, 172.16/12, 192.168/16) |
 | `invalid_port` | 400 | `CodeInvalidPort` | Port is not between 1 and 65535 |
 | `dns_failed` | 502 | `CodeDNSFailed` | The DNS provider could not set or delete the record |
@@ -65,7 +73,7 @@ Errors are returned as JSON:
 | Status | Meaning |
 |---|---|
 | 201 | Code, `pollToken` and expiry time |
-| 429 | Too many requests from this IP (30 per hour) |
+| 429 | Too many requests: 30 per hour per IP (IPv6 per /64), 300 per hour per IPv6 /48, or already 20 pending codes for this IPv4 address or IPv6 /48 |
 | 503 | Too many open pairing codes (at most 10,000 at a time); try again later |
 
 `GET /v1/pair/{token}` (polled by the TV):
@@ -77,6 +85,7 @@ Errors are returned as JSON:
 | 410 | Code expired (10 minutes) without a claim |
 | 404 | Unknown token (or already fetched and past that minute) |
 | 429 | Too many polls from this IP (120 per minute) |
+| 405 | `HEAD` is refused (only `GET` and the CORS `OPTIONS`); it does not start the one-minute window |
 
 `POST /v1/pair/claim` (claimed by the server):
 
@@ -91,10 +100,16 @@ Errors are returned as JSON:
 
 ### Limits
 
-- Registration: 5 per hour per IP.
-- Claiming: 10 per minute per server and per IP (IPv6 per /64). Failed claims (unknown or malformed code): 20 per hour per server and 20 per hour per IP (IPv6 per /48); after that 429 until the hour is up. Across all servers combined at most 3000 failed claims per hour; above that the service refuses all claims (429) until the window ends.
-- Changing the address (`PUT /v1/servers/{id}/address`): 20 per hour per server (429). If the LAN IP stays the same, DNS is not called (a new port is still stored).
-- ACME (`PUT`/`DELETE /v1/servers/{id}/acme-challenge`): 20 per hour per server. At most 4 distinct TXT values at a time on `_acme-challenge.<id>.<zone>`; a fifth returns 409 (clear old values first). Setting the same value again does not create a second record.
+Per-IP limits count IPv4 addresses one by one and IPv6 per /64, unless they say /48.
+
+- Signed requests (all routes with `Yomi-Sig`): 600 per minute per IP, checked before the body is read or the database is queried. Ids that do not have the server id format are refused (401) without a database lookup.
+- Registration: 5 per hour per IP, 20 per hour per IPv6 /48 and 500 per hour in total (only valid requests count against the total). A public key can be registered only once (409 `public_key_taken`). Registrations that never set an address are removed after 7 days, together with their DNS records (checked hourly); the server then gets 401 and can register again.
+- Requesting a pairing code: 30 per hour per IP and 300 per hour per IPv6 /48; at most 20 pending codes per IPv4 address or IPv6 /48 (429) and 10,000 pending codes in total (503).
+- Claiming: 10 per minute per server and per IP. Failed claims (unknown or malformed code): 20 per hour per server and 20 per hour per IP (IPv6 per /48); after that 429 until the hour is up. On top of that there are two global pools of 3000 failed claims per hour: one shared by servers registered less than 24 hours ago, one shared by older servers. When a pool is used up, the servers of that class get 429 for every claim (also with a valid code) until the window ends; the other class is not affected.
+- Configuration (`GET /v1/config`): 30 per hour per server and 60 per hour per IP.
+- Changing the address (`PUT /v1/servers/{id}/address`): 20 per hour per server (429). If the LAN IP stays the same, DNS is not called (a new port is still stored). Switching to a custom URL deletes the server's A record. Updates for one server are serialized, so DNS and the database cannot diverge.
+- ACME (`PUT`/`DELETE /v1/servers/{id}/acme-challenge`): 20 per hour per server; setting a challenge is also limited to 60 per hour per IP (IPv6 per /48) and 500 per hour in total, to protect the Let's Encrypt rate limit that all servers share until the zone is on the Public Suffix List. At most 4 distinct TXT values at a time on `_acme-challenge.<id>.<zone>`; a fifth returns 409 (clear old values first). Setting the same value again does not create a second record.
+- Every rate limiter tracks at most 100,000 keys; when it is full, new keys are refused until old windows expire (keys already tracked keep working).
 
 ## Configuration
 
@@ -144,7 +159,7 @@ Everything lives in `deploy/`:
 | File | Purpose |
 |---|---|
 | `setup-vps.sh` + `vps.env.example` | One-time (and re-runnable) server setup |
-| `activate.sh` | Installed as `/usr/local/sbin/yomi-connect-activate`: verifies, installs and activates a release; rolls back if `/healthz` fails |
+| `activate.sh` | Installed as `/usr/local/sbin/yomi-connect-activate`: verifies the checksum and release signature, installs and activates a release; rolls back if `/healthz` fails |
 | `backup.sh`, `watchdog.sh` | Daily database backup; restart a service that stops answering |
 | `deploy.sh` | Manual deploy from a Mac (emergencies) |
 | `files/` | systemd units and timers, Caddyfile and PowerDNS templates, sshd/fail2ban/unattended-upgrades config |
@@ -154,18 +169,28 @@ The `Dockerfile` in the repository root is for local use only.
 
 ### 1. Set up the VPS
 
-On your Mac, create the deploy key that GitHub Actions will use (it can only activate releases):
+On your Mac, create the keys. Deploy keys can only activate releases; signing keys decide which binaries the VPS accepts, so a stolen deploy key alone cannot install code:
 
 ```sh
+# Deploy keys (SSH login of the deploy user): one for GitHub Actions, one with a passphrase for manual deploys
 ssh-keygen -t ed25519 -N '' -C yomi-connect-deploy -f ~/.ssh/yomi-connect-deploy
+ssh-keygen -t ed25519 -C yomi-connect-manual-deploy -f ~/.ssh/yomi-connect-manual-deploy
+# Release signing keys: your own (with a passphrase, kept only on your machine; or -t ed25519-sk) and one for CI
+ssh-keygen -t ed25519 -C release-owner -f ~/.ssh/yomi-connect-release
+ssh-keygen -t ed25519 -N '' -C release-ci -f ~/.ssh/yomi-connect-release-ci
+# Optional, recommended: a key pair for encrypted backups (the private key never goes to the VPS)
+age-keygen -o ~/yomi-backup.agekey
 ```
 
-Fill in the configuration (`deploy/vps.env` is ignored by git):
+Fill in the configuration (`deploy/*.env` is ignored by git, except the example; keep it `chmod 600`, setup fixes a group/world-readable file):
 
 ```sh
 cp deploy/vps.env.example deploy/vps.env
-$EDITOR deploy/vps.env    # admin user + key, VPS_IPV4 (and VPS_IPV6), DEPLOY_SSH_KEY (~/.ssh/yomi-connect-deploy.pub), secondaries
+chmod 600 deploy/vps.env
+$EDITOR deploy/vps.env
 ```
+
+Set at least the admin user and key, `VPS_IPV4` (and `VPS_IPV6`), `DEPLOY_PUBKEYS` (both deploy `.pub` files, one per line; the older single `DEPLOY_SSH_KEY` still works and is added to them), `RELEASE_SIGNING_PUBKEYS` (both release `.pub` files, one per line; required), `BACKUP_AGE_RECIPIENTS` (the `age1...` public key) and the secondaries. `DNS_RATELIMIT_QPS` (default 50) sets the per-source query limit on port 53.
 
 Copy `deploy/` to the fresh VPS and run the setup as root, with `-t` so it can ask questions:
 
@@ -185,15 +210,18 @@ sshd allows 4 authentication attempts (`MaxAuthTries 4`). If your SSH agent hold
 
 `setup-vps.sh --check` only validates `vps.env`. The script refuses to run on anything but Debian 12/13 or as non-root, and it is safe to re-run after changing `vps.env` (it only rewrites files whose content changed). What it does:
 
-- Creates the admin user with your key and sudo (`ADMIN_SUDO=nopasswd`, or `password` to be asked for one).
-- Unattended upgrades (Debian security and point releases, PowerDNS and Caddy repositories; automatic reboot at `AUTO_REBOOT_TIME` when an update needs one: by default 04:30 if a secondary is configured and never without one, because a reboot takes this name server offline for a few minutes), fail2ban for SSH (journal backend), ufw allowing only SSH, 53, 80 and 443 (SSH is allowed before the firewall is enabled, including the port of the current session).
-- SSH hardening (`/etc/ssh/sshd_config.d/10-yomi-hardening.conf`: keys only, no root login): only after checking that your key is installed and the admin can sudo, and after you confirm in a second terminal that `ssh <admin>@<ip> sudo -n true && echo OK` works (with `ADMIN_SUDO=password`: `ssh -t <admin>@<ip> 'sudo -v && echo OK'`). The new config is checked with `sshd -t` (and rolled back if it fails) before sshd is reloaded; the current session stays open. Answering anything but `yes` skips this step; re-run later.
-- PowerDNS: SQLite database `/var/lib/powerdns/pdns.sqlite3`, config `/etc/powerdns/pdns.d/yomi.conf`, API key generated once, zone `s.yomi.watch` (kind primary, `SOA-EDIT-API=DEFAULT`, NS records for this VPS and the secondaries, `_psl` TXT if `PSL_TXT` is set). Zone transfers (AXFR) always require the TSIG key, from any address (`allow-axfr-ips` stays empty); only addresses listed in `AXFR_ALLOW_UNSIGNED_IPS`, meant for a secondary provider without TSIG support, may transfer without it. NOTIFY goes to the NS names and `SECONDARY_NOTIFY_IPS` (default: the plain addresses in `SECONDARY_AXFR_IPS`). PowerDNS has no response rate limiting; put dnsdist in front if abuse ever becomes a problem.
-- Caddy with `/etc/caddy/Caddyfile` (compression, security headers, JSON access log in the journal: `journalctl -u caddy`; the TV's `GET /v1/pair/{token}` polls are not logged, since the token gives access to the pairing result).
-- The `yomi-connect` system user, `/etc/yomi-connect/env` (root only, read by systemd), the systemd unit, and the backup and watchdog timers.
-- A `deploy` user whose key may only run `sudo /usr/local/sbin/yomi-connect-activate` (forced command + `restrict` in `authorized_keys`; sudoers allows exactly that command without arguments).
+- Creates the admin user with your key and sudo (`ADMIN_SUDO=nopasswd`, or `password` to be asked for one). With `nopasswd` the admin SSH key alone gives root; `password` is the safer choice.
+- Unattended upgrades (Debian security and point releases, PowerDNS and Caddy repositories; automatic reboot at `AUTO_REBOOT_TIME` when an update needs one: by default 04:30 if a secondary is configured and never without one, because a reboot takes this name server offline for a few minutes), fail2ban for SSH (journal backend), ufw allowing only SSH, 53, 80 and 443 (SSH is allowed before the firewall is enabled, including the port of the current session). Setup warns when the PowerDNS or Caddy repository's `Origin` does not match the unattended-upgrades config (those packages would then never update automatically).
+- A per-source rate limit on port 53 (a managed block in `/etc/ufw/before.rules` and `before6.rules`, hashlimit): `DNS_RATELIMIT_QPS` UDP queries per second per address (IPv6 per /64), burst twice that, and new TCP connections at a fifth of it (at least 2 per second). Loopback and the secondary, NOTIFY and unsigned-AXFR addresses are exempt. If ufw rejects the rules, the files are restored and setup stops.
+- journald keeps logs for at most 30 days (`/etc/systemd/journald.conf.d/50-yomi-retention.conf`).
+- SSH hardening (`/etc/ssh/sshd_config.d/10-yomi-hardening.conf`: keys only, no root login, `AllowUsers` the admin and the deploy user): only after checking that your key is installed and the admin can sudo, and after you confirm in a second terminal that `ssh <admin>@<ip> sudo -n true && echo OK` works (with `ADMIN_SUDO=password`: `ssh -t <admin>@<ip> 'sudo -v && echo OK'`). The new config is checked with `sshd -t` (and rolled back if it fails) before sshd is reloaded; the current session stays open. Answering anything but `yes` skips this step; re-run later.
+- PowerDNS: SQLite database `/var/lib/powerdns/pdns.sqlite3`, config `/etc/powerdns/pdns.d/yomi.conf`, API key generated once, zone `s.yomi.watch` (kind primary, `SOA-EDIT-API=DEFAULT`, NS records for this VPS and the secondaries, `_psl` TXT if `PSL_TXT` is set). PowerDNS only gets scrypt hashes of the API key and of a generated `webserver-password`; the plain API key lives only in `/etc/yomi-connect/env`. Zone transfers (AXFR) always require the TSIG key, from any address (`allow-axfr-ips` stays empty); only addresses listed in `AXFR_ALLOW_UNSIGNED_IPS`, meant for a secondary provider without TSIG support, may transfer without it. NOTIFY goes to the NS names and `SECONDARY_NOTIFY_IPS` (default: the plain addresses in `SECONDARY_AXFR_IPS`). TCP is limited to 512 connections, 4 per client and 20 s per connection (PowerDNS cannot exempt the secondaries from this; 4 still leaves room for AXFR). Beyond the firewall limit above PowerDNS has no response rate limiting; put dnsdist in front if abuse ever becomes a problem.
+- Caddy with `/etc/caddy/Caddyfile` (compression, security headers, JSON access log in the journal: `journalctl -u caddy`; requests to `/v1/pair/{token}` are not logged, whatever the method, since the token gives access to the pairing result; `/healthz` answers 404 from outside). Caddy's admin API listens on the unix socket `/run/caddy/admin.sock` (directory 0750, via the drop-in `/etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf`) instead of `localhost:2019`.
+- The `yomi-connect` system user, `/etc/yomi-connect/env` (root only, read by systemd), the systemd unit (sandboxed; it may only bind its listen port and, with PowerDNS, only talk to localhost), and the backup and watchdog timers (their units are sandboxed too).
+- `/etc/yomi-connect/release-signers` (root, 0644): the `RELEASE_SIGNING_PUBKEYS` in `allowed_signers` format, namespace `yomi-connect-release`; each key's comment names the signer in the logs.
+- A `deploy` user whose keys (one `restrict,command=` line per key in `DEPLOY_PUBKEYS`) may only run `sudo /usr/local/sbin/yomi-connect-activate` (sudoers allows exactly that command without arguments). Deploy keys can only activate signed releases.
 
-Generated secrets (PowerDNS API key, TSIG secret if `TSIG_SECRET` is empty) are kept in `/etc/yomi-connect/secrets` and reused, and passed to tools via files or stdin rather than command-line arguments; a generated TSIG secret is printed once. At the end the script prints the DNS records, the secondary and GitHub settings below, and a verification checklist.
+Generated secrets (TSIG secret if `TSIG_SECRET` is empty, PowerDNS's web server password and the hashes PowerDNS gets) are kept in `/etc/yomi-connect/secrets` and reused (an older install's plain API key is moved from there to `/etc/yomi-connect/env`), and passed to tools via files or stdin rather than command-line arguments; a generated TSIG secret is printed once. At the end the script prints the DNS records, the secondary and GitHub settings below, and a verification checklist.
 
 ### 2. DNS at the registrar
 
@@ -216,26 +244,36 @@ Any service that does AXFR + NOTIFY with TSIG works (Hurricane Electric, BuddyNS
 
 In the repository settings:
 
-- Environment `production` with the secrets below. Protect it: add required reviewers, or at least a deployment tag rule that only allows tags matching `v*` (Settings, Environments, production, Deployment branches and tags), so that a workflow on another branch cannot use the deploy key.
-  - `VPS_SSH_KEY`: the private deploy key (`cat ~/.ssh/yomi-connect-deploy`),
+- Environment `production` with the secrets below:
+  - `VPS_SSH_KEY`: the private CI deploy key (`cat ~/.ssh/yomi-connect-deploy`),
   - `VPS_KNOWN_HOSTS`: the host key lines printed by `setup-vps.sh` (pins the VPS's SSH host key).
+- Environment `release-signing` with the secret `RELEASE_SIGNING_KEY`: the private CI signing key (`cat ~/.ssh/yomi-connect-release-ci`). It is separate from `production`, so the deploy key and the signing key are never in the same job.
+- Protect both environments: Deployment branches and tags, "Selected branches and tags", only tags matching `v*`, plus required reviewers (and "Prevent self-review" once there are other collaborators). Without a tag rule a workflow on any branch can declare the environment and read its secrets.
+- A tag ruleset (Settings, Rules, Rulesets) for `v*` so that only maintainers can create, move or delete release tags: GitHub runs the workflow file from the tagged commit, so whoever can tag can change what gets built and deployed.
+- Let Dependabot open pull requests (`.github/dependabot.yml` updates actions, Docker base images and Go modules weekly).
 - Variables: `VPS_HOST` (the VPS IPv4 address; it must be the IP, not a host name, because `VPS_KNOWN_HOSTS` pins the host key for that address), `VPS_ARCH` (`amd64` or `arm64`, default `amd64`), `VPS_SSH_PORT` (only if not 22).
 
 ### 5. Releases and deploys
 
-Publishing a GitHub release (tag `v1.2.3`; the format `v?MAJOR.MINOR.PATCH[-suffix]` is enforced) runs `.github/workflows/release.yml`: tests, a static `linux/<VPS_ARCH>` build with the version embedded (`-ldflags "-X main.version=<tag>"`), the binary and its `.sha256` attached to the release, and then the deploy job in the `production` environment. Prereleases are built but not deployed; promoting a prerelease to a release builds and deploys it. It streams `"<version> <sha256>"` plus the binary over SSH to the deploy user. `yomi-connect-activate` then:
+Publishing a GitHub release (tag `v1.2.3`; the format `v?MAJOR.MINOR.PATCH[-suffix]` is enforced) runs `.github/workflows/release.yml`: tests, a static `linux/<VPS_ARCH>` build with the version embedded (`-ldflags "-X main.version=<tag>"`), the binary, its `.sha256` and a build provenance attestation (check with `gh attestation verify <file> --repo yomiwatch/yomi-connect`), then a `sign` job in the `release-signing` environment that signs the binary (`ssh-keygen -Y sign`, namespace `yomi-connect-release`) and attaches `<asset>.sig`, and then the deploy job in the `production` environment. Release assets are never overwritten; prereleases are built and signed but not deployed, and promoting a prerelease to a release reuses its binary and signature and deploys them. The deploy job streams `"<version> <sha256> <signature>"` (the signature is the base64 of the armored `.sig`) plus the binary over SSH to the deploy user. `yomi-connect-activate` then:
 
-1. checks the header, the checksum and that `yomi-connect -version` reports the same version;
+1. checks the header and the checksum, then the signature against `/etc/yomi-connect/release-signers` (it refuses to deploy when that file is missing, empty or writable by others), and only then makes the binary executable and checks, in a sandboxed transient systemd unit, that `yomi-connect -version` reports the same version;
 2. installs it as `/opt/yomi-connect/releases/<version>/yomi-connect` and switches the `current` symlink;
 3. restarts the service and waits up to 30 s for `GET /healthz` to return 200 with the new version;
 4. on failure switches back to the previous release, restarts it and exits non-zero (the workflow fails, with the service log in its output);
 5. keeps the last 5 releases.
 
-Manual deploy from a checkout (runs vet and tests, builds and uses the same activate command):
+Manual deploy from a checkout (runs vet and tests, builds, signs with your own release key and uses the same activate command). Save the `VPS_KNOWN_HOSTS` lines printed by setup in `~/.ssh/yomi-connect-known_hosts` first; the host key is never accepted on first use:
 
 ```sh
-deploy/deploy.sh --host 203.0.113.10 [--version v1.2.3] [--arch arm64] [--identity ~/.ssh/yomi-connect-deploy]
+deploy/deploy.sh --host 203.0.113.10 [--version v1.2.3] [--arch arm64] \
+    [--signing-key ~/.ssh/yomi-connect-release] [--identity ~/.ssh/yomi-connect-manual-deploy] \
+    [--known-hosts ~/.ssh/yomi-connect-known_hosts] [--force-dirty] [--skip-tests]
 ```
+
+The defaults can also be set with `YOMI_SIGNING_KEY`, `YOMI_DEPLOY_IDENTITY` and `YOMI_KNOWN_HOSTS`; with a `.pub` file as `--signing-key` the key is taken from ssh-agent. The working tree must be clean unless `--force-dirty` (the version then ends in `.dirty`); `--skip-tests` prints a warning.
+
+Known limitation: the signature covers the binary, not the version string, so whoever holds a deploy key can still reinstall an older signed release (a downgrade, never unsigned code).
 
 On the VPS, `sudo yomi-connect-activate --list` lists the installed releases and `sudo yomi-connect-activate --switch v1.2.2` rolls back to one of them.
 
@@ -245,7 +283,7 @@ On the VPS, `sudo yomi-connect-activate --list` lists the installed releases and
 dig +norecurse @203.0.113.10 s.yomi.watch SOA    # "aa" flag, serial
 dig +norecurse @ns2.he.net s.yomi.watch SOA      # each secondary: same serial
 dig +trace s.yomi.watch NS                       # delegation from yomi.watch
-curl -fsS https://connect.yomi.watch/healthz     # {"status":"ok","version":"v1.2.3"}
+ssh admin@203.0.113.10 curl -fsS 127.0.0.1:8080/healthz   # {"status":"ok","version":"v1.2.3"} (public /healthz is 404)
 ssh admin@203.0.113.10 'sudo systemctl status yomi-connect pdns caddy; sudo ufw status; sudo fail2ban-client status sshd; systemctl list-timers "yomi-connect-*"'
 ```
 
@@ -255,8 +293,23 @@ Then pair a TV from yomi-server with the "Automatic" address option.
 
 - Logs: `journalctl -u yomi-connect`, `-u pdns`, `-u caddy`, `-u yomi-connect-watchdog`, `-t yomi-connect-activate`.
 - Watchdog (every minute): `curl 127.0.0.1:8080/healthz` and `dig @127.0.0.1 s.yomi.watch SOA`; after 3 consecutive failures it restarts that service. Services stopped on purpose (`systemctl stop`) are left alone, and yomi-connect is not checked during a deploy.
-- Backups (daily around 03:30): `sqlite3 .backup` of `/var/lib/yomi-connect/yomi-connect.db` and `/var/lib/powerdns/pdns.sqlite3`, checked with `PRAGMA integrity_check`, gzipped into `/var/backups/yomi-connect/<YYYY-MM-DD>/`, 14 days kept (`BACKUP_DIR`, `BACKUP_KEEP_DAYS`). They are on the same disk: copy them elsewhere regularly, e.g. `rsync -a --rsync-path='sudo rsync' admin@203.0.113.10:/var/backups/yomi-connect/ ./yomi-backups/` (the backups are root-only). The PowerDNS backup contains the TSIG secret (and both contain all server records), so keep off-site copies private. Restore: stop the service (`yomi-connect` or `pdns`), remove stale `-wal` and `-shm` files next to the database, `gunzip -c` the backup over the database, `chown` it to `yomi-connect` or `pdns`, start the service.
+- Backups (daily around 03:30): `sqlite3 .backup` of `/var/lib/yomi-connect/yomi-connect.db` and `/var/lib/powerdns/pdns.sqlite3`, checked with `PRAGMA integrity_check`, gzipped into `/var/backups/yomi-connect/<YYYY-MM-DD>/`, 14 days kept (`BACKUP_DIR`, `BACKUP_KEEP_DAYS`). With `BACKUP_AGE_RECIPIENTS` set they are encrypted with age (`<name>.sqlite3.gz.age`, recipients in `/etc/yomi-connect/backup-recipients`) and no plaintext copy is kept; without it setup warns loudly. The PowerDNS backup contains the TSIG secret (and both contain all server records).
+- Off-site copies: the backups are on the same disk, so pull them from a machine you control. Simplest: `rsync -a --rsync-path='sudo rsync' admin@203.0.113.10:/var/backups/yomi-connect/ ./yomi-backups/` (the backups are root-only). Better: a dedicated `backup-pull` user with read access to the `.age` files and `restrict,command="rrsync -ro /var/backups/yomi-connect"` in its `authorized_keys`, pulled by cron or launchd with `rsync -a backup-pull@203.0.113.10: ./yomi-backups/`; the VPS then holds no credentials for the off-site store and the age private key never touches it. Keep more than 14 days off-site, so that a compromise noticed late still leaves clean backups.
+- Restore: stop the service (`yomi-connect` or `pdns`), remove stale `-wal` and `-shm` files next to the database, write the backup over the database (`age -d -i ~/yomi-backup.agekey <file>.age | gunzip -c > <db>` on your machine and copy it over, or `gunzip -c` for an unencrypted one), `chown` it to `yomi-connect` or `pdns`, start the service.
+- Deploys and the watchdog share the lock `/run/yomi-connect-activate.lock`.
+- Revoking a key: remove it from `RELEASE_SIGNING_PUBKEYS` or `DEPLOY_PUBKEYS` and re-run setup.
 - Changing settings: edit `vps.env` and re-run `setup-vps.sh` as the admin (see step 1) (TMDB key, secondaries, PSL record, backups).
+
+### Upgrading to the hardened release
+
+An existing VPS and yomi-server need these one-time steps, in this order:
+
+1. Create the new keys (step 1): the manual deploy key, the two release signing keys and (recommended) the age backup key.
+2. Update `vps.env`: `DEPLOY_PUBKEYS`, `RELEASE_SIGNING_PUBKEYS` (required), `BACKUP_AGE_RECIPIENTS`, optionally `DNS_RATELIMIT_QPS`; `chmod 600` it.
+3. GitHub (step 4): create the `release-signing` environment with `RELEASE_SIGNING_KEY`, restrict it and `production` to `v*` tags with required reviewers, and add the tag ruleset for `v*`.
+4. Merge the new `release.yml` and re-run `setup-vps.sh` on the VPS together: after the re-run `yomi-connect-activate` refuses unsigned releases, so the old workflow can no longer deploy, and before it the old activate script does not understand the signature. The re-run asks again to confirm the admin login because the sshd config changed (`AllowUsers`); afterwards only the admin and deploy users can log in. Save the known_hosts lines for `deploy.sh`.
+5. Release yomi-server with the updated `client` package at the same time as this service: the signature format (`nonce`, id in the signed message) is a hard cut-over, so old servers get 401 from the new service and new servers get 401 from the old one.
+6. Before launch: submit `s.yomi.watch` to the Public Suffix List (set `PSL_TXT` and re-run setup for the `_psl` record).
 
 ## Setting up the DNS provider
 
@@ -269,7 +322,7 @@ Yomi Connect is the authoritative source for `s.yomi.watch` through PowerDNS Aut
 - PowerDNS Authoritative 4.8 or newer (Yomi Connect uses the API's rrset filtering); the VPS setup installs 4.9 from the official PowerDNS repository.
 - Set `YOMI_DNS=powerdns` and `POWERDNS_API_KEY`; `POWERDNS_URL` and `POWERDNS_SERVER_ID` default to `http://127.0.0.1:8081` and `localhost`.
 
-Yomi Connect only changes rrsets of the zone set in `YOMI_CONNECT_ZONE`: one A record per server (`REPLACE`, TTL 60) and TXT records on `_acme-challenge.<id>.<zone>` (values added and removed one by one, TTL 60; the rrset is deleted when the last value goes). After every TXT change Yomi Connect asks PowerDNS to send a NOTIFY to the secondaries immediately, so they pick up ACME challenges within seconds; a failed NOTIFY is logged as a warning and does not fail the request (secondaries then catch up at the SOA refresh). DNS provider errors are logged with the operation, the server id and PowerDNS's status and message (never the API key). The API client does not follow redirects, so the API key is never sent elsewhere.
+Yomi Connect only changes rrsets of the zone set in `YOMI_CONNECT_ZONE`: one A record per server (`REPLACE`, TTL 60; deleted when the server switches to a custom URL or is removed as stale) and TXT records on `_acme-challenge.<id>.<zone>` (values added and removed one by one, TTL 60; the rrset is deleted when the last value goes, or as a whole when a stale server is removed). After every TXT change Yomi Connect asks PowerDNS to send a NOTIFY to the secondaries immediately, so they pick up ACME challenges within seconds; a failed NOTIFY is logged as a warning and does not fail the request (secondaries then catch up at the SOA refresh). DNS provider errors are logged with the operation, the server id and PowerDNS's status and message (never the API key). The API client does not follow redirects, so the API key is never sent elsewhere.
 
 The unit tests use an in-memory fake of the API. To also test against a real PowerDNS:
 
@@ -286,12 +339,12 @@ Note that Cloudflare limits the number of records per zone (200 on the free plan
 
 ### Other providers
 
-Implement `dns.Provider` in a new file in `internal/dns` and add its name to `loadConfig` and `newProvider` in `cmd/yomi-connect`.
+Implement `dns.Provider` (`SetA`, `DeleteA`, `SetTXT`, `DeleteTXT`, `ClearTXT`) in a new file in `internal/dns` and add its name to `loadConfig` and `newProvider` in `cmd/yomi-connect`.
 
 ## Public Suffix List
 
-Because all servers live under `s.yomi.watch`, request that `s.yomi.watch` be added to the [Public Suffix List](https://publicsuffix.org/submit/) (pull request on `public_suffix_list.dat` in the private section, with a `_psl.s.yomi.watch` TXT record as proof). Then servers do not share cookies and certificate rate limits count per server.
+Because all servers live under `s.yomi.watch`, request that `s.yomi.watch` be added to the [Public Suffix List](https://publicsuffix.org/submit/) (pull request on `public_suffix_list.dat` in the private section, with a `_psl.s.yomi.watch` TXT record as proof). Then servers do not share cookies and certificate rate limits count per server. Until it is listed, all servers share Let's Encrypt's limit of about 50 new certificates per week for `yomi.watch`, so get the entry in before launch.
 
 ## Client package
 
-`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `SetAddress`, `SetCustomURL`, `SetChallenge`, `ClearChallenge`, `ClaimPairing` and `Config`. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The shared types and signing live in `protocol`.
+`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `SetAddress`, `SetCustomURL`, `SetChallenge`, `ClearChallenge`, `ClaimPairing` and `Config`. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The base URL must be `https://` (plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`, for tests); otherwise every call returns the error that `Client.Err()` reports. The client does not follow redirects. The shared types and signing live in `protocol`.

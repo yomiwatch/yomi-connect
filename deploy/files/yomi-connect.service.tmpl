@@ -35,13 +35,22 @@ ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Only the listen port (YOMI_CONNECT_ADDR) may be bound.
+SocketBindAllow=tcp:@LISTEN_PORT@
+SocketBindDeny=any
+@IP_ACCESS@
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RemoveIPC=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
+PrivateUsers=yes
+PrivateIPC=yes
 SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# EPERM instead of killing the process (Go tries setrlimit at start-up).
+SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 MemoryDenyWriteExecute=yes
 LockPersonality=yes

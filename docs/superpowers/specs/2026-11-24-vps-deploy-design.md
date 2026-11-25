@@ -13,8 +13,8 @@ Connect gets its own authoritative DNS. The owner wants a reproducible,
 secure VPS setup and deploys triggered by GitHub releases.
 
 Non-goals: multi-VPS high availability of the API itself, DNSSEC (possible
-later with PowerDNS), monitoring dashboards, removing stale server records
-(existing behaviour, separate topic).
+later with PowerDNS), monitoring dashboards. (Removing stale server records was out of scope
+here; the 2026-11-25 hardening added it, see below.)
 
 ## Decisions (owner)
 
@@ -91,12 +91,18 @@ later with PowerDNS), monitoring dashboards, removing stale server records
   `CGO_ENABLED=0`, runs tests first, uploads to the VPS as the deploy user,
   activates (same command as CI), prints the result.
 - `activate` (installed on the VPS as `/usr/local/sbin/yomi-connect-activate`):
-  receives a binary + version + sha256 on stdin/args, verifies the
-  checksum, installs into `releases/<version>`, switches `current`,
+  receives a header `<version> <sha256> <base64 armored signature>` plus
+  the binary on stdin, verifies the checksum and then the signature
+  (`ssh-keygen -Y verify`, namespace `yomi-connect-release`, against
+  `/etc/yomi-connect/release-signers`; refuses when that file is missing),
+  checks `-version` in a sandboxed transient systemd unit, installs into
+  `releases/<version>`, switches `current`,
   restarts, waits for `/healthz` (30 s); on failure switches back to the
   previous release and exits non-zero. Keeps the last 5 releases.
 - `backup` (timer, daily): `sqlite3 .backup` of Yomi Connect's and
-  PowerDNS's databases into `/var/backups/yomi-connect/<date>/`, 14 days.
+  PowerDNS's databases into `/var/backups/yomi-connect/<date>/`, 14 days;
+  encrypted with `age` to `BACKUP_AGE_RECIPIENTS` when set (no plaintext
+  kept). Off-site copies are pulled from elsewhere, never pushed.
 - `watchdog` (timer, every minute): checks Yomi Connect `/healthz` and a
   PowerDNS SOA query on 127.0.0.1; restarts the failing service after 3
   consecutive failures; logs to the journal.
@@ -106,14 +112,18 @@ later with PowerDNS), monitoring dashboards, removing stale server records
 `.github/workflows/release.yml`, on `release: published`:
 1. Test job: `go vet`, `go test -race ./...`.
 2. Build job: `CGO_ENABLED=0 GOOS=linux GOARCH=${{ vars.VPS_ARCH || 'amd64' }}`,
-   version from the tag (`-ldflags -X main.version=`), sha256; uploads the
-   binary and checksum as release assets.
-3. Deploy job, environment `production` (owner can add required
-   reviewers): SSH as the `deploy` user with `secrets.VPS_SSH_KEY`, host key
+   version from the tag (`-ldflags -X main.version=`), sha256, build
+   provenance attestation; uploads the binary and checksum as release
+   assets (never overwriting existing assets).
+3. Sign job, environment `release-signing` (secret `RELEASE_SIGNING_KEY`):
+   signs the binary with `ssh-keygen -Y sign` and uploads `<asset>.sig`.
+4. Deploy job, environment `production` (both environments restricted to
+   `v*` tags, with required reviewers): SSH as the `deploy` user with `secrets.VPS_SSH_KEY`, host key
    pinned via `secrets.VPS_KNOWN_HOSTS`, host from `vars.VPS_HOST`; streams
    the binary; the `deploy` user's authorized_keys entry has a forced
    command that only runs `sudo yomi-connect-activate` (sudoers allows only
-   that command), plus `restrict` (no pty, forwarding).
+   that command), plus `restrict` (no pty, forwarding). The header carries
+   the signature, so the deploy key alone cannot install code.
 
 ## DNS at the registrar (mijn.host)
 
@@ -138,3 +148,27 @@ later with PowerDNS), monitoring dashboards, removing stale server records
 
 Exact PowerDNS config keys per Debian version, Caddy repo setup, script
 structure and logging, arm64 support detail, how secrets are generated.
+
+## Security hardening (2026-11-25)
+
+After a security review the deployment was tightened; the README has the
+details. Summary:
+
+- Release signing (above), with separate deploy keys for CI and manual
+  deploys (`DEPLOY_PUBKEYS`) and separate signing keys
+  (`RELEASE_SIGNING_PUBKEYS`). Known limitation: the signature covers the
+  binary, not the version, so a deploy-key holder can reinstall an older
+  signed release.
+- Caddy's admin API on a unix socket; `/healthz` 404 from outside;
+  `/v1/pair/{token}` never logged; journald retention 30 days.
+- PowerDNS: hashed `api-key` and `webserver-password` (plain key only in
+  `/etc/yomi-connect/env`), TCP limits 512 / 4 per client / 20 s, a ufw
+  hashlimit on port 53 (`DNS_RATELIMIT_QPS`, secondaries exempt).
+- sshd `AllowUsers`; stricter systemd sandboxes for yomi-connect (socket
+  bind and, with PowerDNS, localhost-only networking), backup and watchdog.
+- Lock moved to `/run/yomi-connect-activate.lock`; `deploy.sh` pins the
+  host key and refuses a dirty tree unless `--force-dirty`.
+- Yomi Connect itself: a new signature format (id and nonce signed,
+  replays rejected; hard cut-over for yomi-server), per-/48 and global
+  limits, a janitor that removes registrations without an address after
+  7 days.

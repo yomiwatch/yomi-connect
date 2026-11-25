@@ -8,23 +8,37 @@
 # $BACKUP_KEEP_DAYS. Each database is read as the user that owns it, so
 # SQLite never leaves root-owned -wal/-shm files behind.
 #
+# When $BACKUP_AGE_RECIPIENTS_FILE (one age public key per line, written by
+# setup-vps.sh from BACKUP_AGE_RECIPIENTS) exists, each compressed copy is
+# encrypted with age (<name>.sqlite3.gz.age) and no plaintext copy is kept.
+#
 # These backups live on the same disk: copy $BACKUP_DIR off the VPS
 # regularly (see README, "Backups").
 set -euo pipefail
 
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/yomi-connect}"
 BACKUP_KEEP_DAYS="${BACKUP_KEEP_DAYS:-14}"
+BACKUP_AGE_RECIPIENTS_FILE="${BACKUP_AGE_RECIPIENTS_FILE:-/etc/yomi-connect/backup-recipients}"
 
-# name|database path|owner
+# name|database path|owner (YOMI_BACKUP_DATABASES: newline-separated, tests only)
 DATABASES=(
 	"yomi-connect|/var/lib/yomi-connect/yomi-connect.db|yomi-connect"
 	"pdns|/var/lib/powerdns/pdns.sqlite3|pdns"
 )
+if [[ -n ${YOMI_BACKUP_DATABASES:-} ]]; then
+	mapfile -t DATABASES <<<"$YOMI_BACKUP_DATABASES"
+fi
 
 [[ $BACKUP_DIR == /* ]] || { echo "BACKUP_DIR must be an absolute path" >&2; exit 2; }
 if [[ ! $BACKUP_KEEP_DAYS =~ ^[0-9]+$ ]] || ((BACKUP_KEEP_DAYS < 1)); then
 	echo "BACKUP_KEEP_DAYS must be a positive number" >&2
 	exit 2
+fi
+
+encrypt=0
+if [[ -f $BACKUP_AGE_RECIPIENTS_FILE ]] && grep -q '^age1' "$BACKUP_AGE_RECIPIENTS_FILE"; then
+	command -v age >/dev/null 2>&1 || { echo "$BACKUP_AGE_RECIPIENTS_FILE is set up but age is not installed (apt install age)" >&2; exit 2; }
+	encrypt=1
 fi
 
 umask 077
@@ -63,18 +77,40 @@ for entry in "${DATABASES[@]}"; do
 		rc=1
 		continue
 	fi
-	if ! runuser -u "$owner" -- gzip -9 -c "$out" >"$staging/$name.sqlite3.gz"; then
-		echo "$name: compressing the backup failed" >&2
-		rm -f "$staging/$name.sqlite3.gz"
-		rc=1
-		continue
+	if ((encrypt)); then
+		result="$staging/$name.sqlite3.gz.age"
+		runuser -u "$owner" -- gzip -9 -c "$out" | age -e -R "$BACKUP_AGE_RECIPIENTS_FILE" -o "$result" || {
+			echo "$name: compressing or encrypting the backup failed" >&2
+			rm -f "$result"
+			rm -rf -- "${staging:?}/$name"
+			rc=1
+			continue
+		}
+	else
+		result="$staging/$name.sqlite3.gz"
+		runuser -u "$owner" -- gzip -9 -c "$out" >"$result" || {
+			echo "$name: compressing the backup failed" >&2
+			rm -f "$result"
+			rm -rf -- "${staging:?}/$name"
+			rc=1
+			continue
+		}
 	fi
-	echo "$name: backed up $(stat -c %s "$staging/$name.sqlite3.gz") bytes (compressed)"
+	# The uncompressed copy is plaintext: remove it right away.
+	rm -rf -- "${staging:?}/$name"
+	chmod 0600 "$result"
+	echo "$name: backed up $(stat -c %s "$result") bytes ($( ((encrypt)) && echo "compressed, encrypted" || echo compressed))"
 done
 
-if compgen -G "$staging/*.gz" >/dev/null; then
+results=$(find "$staging" -mindepth 1 -maxdepth 1 -type f -name '*.sqlite3.gz*')
+if [[ -n $results ]]; then
 	install -d -m 0700 "$dest"
-	mv -f "$staging"/*.gz "$dest"/
+	# Names are fixed (<name>.sqlite3.gz[.age]); no whitespace.
+	# shellcheck disable=SC2086
+	mv -f $results "$dest"/
+	# A re-run on the day encryption was switched on leaves no plaintext
+	# copy of today behind.
+	if ((encrypt)); then rm -f -- "$dest"/*.sqlite3.gz; fi
 	echo "backups written to $dest"
 fi
 

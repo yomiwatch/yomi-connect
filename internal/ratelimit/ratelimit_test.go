@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"strconv"
 	"testing"
 	"time"
 )
@@ -81,5 +82,50 @@ func TestSweepAmortized(t *testing.T) {
 	}
 	if len(l.windows) != 2 {
 		t.Fatalf("windows = %d, expected b and c", len(l.windows))
+	}
+}
+
+func TestMaxKeysFailsClosed(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	l := New(2, time.Hour, clk.now)
+	l.MaxKeys = 2
+	if !l.Allow("a") || !l.Allow("b") {
+		t.Fatal("first two keys refused")
+	}
+	// Full: a new key is refused and counts as exhausted ...
+	if l.Allow("c") {
+		t.Fatal("new key allowed while full")
+	}
+	if !l.Exhausted("c") {
+		t.Fatal("new key not exhausted while full")
+	}
+	if len(l.windows) != 2 {
+		t.Fatalf("windows = %d", len(l.windows))
+	}
+	// ... while tracked keys keep their own budget.
+	if !l.Allow("a") || l.Allow("a") {
+		t.Fatal("tracked key: wrong budget")
+	}
+	if l.Exhausted("b") {
+		t.Fatal("tracked key b exhausted")
+	}
+	// Once the windows end they are swept and new keys fit again.
+	clk.t = clk.t.Add(time.Hour + time.Second)
+	if !l.Allow("c") {
+		t.Fatal("new key refused after windows ended")
+	}
+	if l.Exhausted("d") {
+		t.Fatal("d exhausted with room to spare")
+	}
+}
+
+func TestDefaultMaxKeys(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	l := New(1, time.Hour, clk.now)
+	for i := 0; i < DefaultMaxKeys; i++ {
+		l.windows[strconv.Itoa(i)] = &window{start: clk.t, count: 1}
+	}
+	if l.Allow("new") {
+		t.Fatal("allowed beyond DefaultMaxKeys")
 	}
 }

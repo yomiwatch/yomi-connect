@@ -99,6 +99,31 @@ func TestPowerDNSIntegration(t *testing.T) {
 		t.Fatalf("TXT after delete = %v", got)
 	}
 
+	// Clearing removes every value; deleting absent rrsets is not an error.
+	for _, v := range []string{"x1", "x2"} {
+		if err := p.SetTXT(ctx, txt, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.ClearTXT(ctx, txt); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := p.records(ctx, fqdn(txt), "TXT"); got != nil {
+		t.Fatalf("TXT after clear = %v", got)
+	}
+	if err := p.DeleteA(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := p.records(ctx, fqdn(a), "A"); got != nil {
+		t.Fatalf("A after delete = %v", got)
+	}
+	if err := p.DeleteA(ctx, a); err != nil {
+		t.Fatalf("delete absent A: %v", err)
+	}
+	if err := p.ClearTXT(ctx, txt); err != nil {
+		t.Fatalf("clear absent TXT: %v", err)
+	}
+
 	if logs.Len() != 0 {
 		t.Fatalf("unexpected warnings (notify): %s", logs.String())
 	}

@@ -1,0 +1,39 @@
+# Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
+[Unit]
+Description=Back up the yomi-connect and PowerDNS databases
+Documentation=https://github.com/yomiwatch/yomi-connect
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/yomi-connect/ops.env
+ExecStart=/usr/local/sbin/yomi-connect-backup
+Nice=10
+IOSchedulingClass=idle
+
+# Hardening. Runs as root: runuser switches to each database's owner
+# (CAP_SETUID/SETGID, PAM), install -o needs CAP_CHOWN, and root removes the
+# owners' staging directories (CAP_DAC_OVERRIDE, CAP_FOWNER). sqlite3 may
+# write the databases' -shm/-wal files, so their directories stay writable.
+ProtectSystem=strict
+ReadWritePaths=@BACKUP_DIR@ -/var/lib/yomi-connect -/var/lib/powerdns
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_AUDIT_WRITE CAP_SYS_RESOURCE

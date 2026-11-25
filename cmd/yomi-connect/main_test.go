@@ -73,3 +73,16 @@ func TestVersionLdflags(t *testing.T) {
 		t.Fatalf("output %q", out)
 	}
 }
+
+func TestRedactURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"http://admin:s3cret@127.0.0.1:8081/api": "http://127.0.0.1:8081/api",
+		"http://token@127.0.0.1:8081":            "http://127.0.0.1:8081",
+		"http://127.0.0.1:8081":                  "http://127.0.0.1:8081",
+		"://bad":                                 "(invalid URL)",
+	} {
+		if got := redactURL(in); got != want {
+			t.Errorf("redactURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

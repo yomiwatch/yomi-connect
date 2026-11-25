@@ -6,8 +6,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 
+	"github.com/yomiwatch/yomi-connect/internal/ids"
 	"github.com/yomiwatch/yomi-connect/internal/store"
 	"github.com/yomiwatch/yomi-connect/protocol"
 )
@@ -34,22 +36,31 @@ func readBody(w http.ResponseWriter, r *http.Request) (body []byte, ok bool) {
 type signedHandler func(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte)
 
 // signed verifies the signature. With pathID, the {id} in the path must
-// equal the id in the header. The signature is checked over r.Method,
-// r.URL.Path and exactly the body that is passed to next.
-func (a *api) signed(pathID bool, next signedHandler) http.HandlerFunc {
+// equal the id in the header. The signature is checked over the id,
+// r.Method, r.URL.Path and exactly the body that is passed to next.
+//
+// The cheap checks come first: a per-IP limit and the shape of the header
+// and id, before the body is read or the database is queried. A request
+// that was already accepted once (same id, timestamp and nonce) is
+// rejected as a replay.
+func (s *Service) signed(pathID bool, next signedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.signedIP.Allow(limitKey(s.clientIP(r))) {
+			tooMany(w)
+			return
+		}
+		auth, err := protocol.ParseAuth(r.Header.Get("Authorization"))
+		if err != nil || !ids.ValidServerID(auth.ID) {
+			unauthorized(w)
+			return
+		}
 		body, ok := readBody(w, r)
 		if !ok {
 			return
 		}
-		id, ts, sig, err := protocol.ParseAuth(r.Header.Get("Authorization"))
-		if err != nil {
-			writeError(w, http.StatusUnauthorized, protocol.CodeInvalidSignature, "unauthorized")
-			return
-		}
-		srv, err := a.st.GetServer(r.Context(), id)
+		srv, err := s.st.GetServer(r.Context(), auth.ID)
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusUnauthorized, protocol.CodeInvalidSignature, "unauthorized")
+			unauthorized(w)
 			return
 		}
 		if err != nil {
@@ -58,8 +69,13 @@ func (a *api) signed(pathID bool, next signedHandler) http.HandlerFunc {
 		}
 		// Signature first, path second: otherwise 403 vs 401 would reveal
 		// whether an id exists.
-		if err := protocol.VerifyRequest(srv.PublicKey, r.Method, r.URL.Path, ts, body, sig, a.cfg.Now()); err != nil {
-			writeError(w, http.StatusUnauthorized, protocol.CodeInvalidSignature, "unauthorized")
+		now := s.cfg.Now()
+		if err := protocol.VerifyRequest(srv.PublicKey, auth, r.Method, r.URL.Path, body, now); err != nil {
+			unauthorized(w)
+			return
+		}
+		if !s.replay.add(auth.ID, strconv.FormatInt(auth.TS, 10)+"\x00"+auth.Nonce, auth.TS, now.Unix()) {
+			unauthorized(w)
 			return
 		}
 		if pathID && r.PathValue("id") != srv.ID {
@@ -68,6 +84,10 @@ func (a *api) signed(pathID bool, next signedHandler) http.HandlerFunc {
 		}
 		next(w, r, srv, body)
 	}
+}
+
+func unauthorized(w http.ResponseWriter) {
+	writeError(w, http.StatusUnauthorized, protocol.CodeInvalidSignature, "unauthorized")
 }
 
 var defaultTrustedProxies = []netip.Prefix{
@@ -79,7 +99,7 @@ var defaultTrustedProxies = []netip.Prefix{
 // X-Forwarded-For (the last value, which the trusted proxy appends itself)
 // only counts if the request comes from a trusted proxy. An unparsable
 // RemoteAddr yields an invalid address.
-func (a *api) clientIP(r *http.Request) netip.Addr {
+func (s *Service) clientIP(r *http.Request) netip.Addr {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -89,7 +109,7 @@ func (a *api) clientIP(r *http.Request) netip.Addr {
 		return netip.Addr{}
 	}
 	remote = remote.Unmap().WithZone("")
-	if !a.trusted(remote) {
+	if !s.trusted(remote) {
 		return remote
 	}
 	vals := r.Header.Values("X-Forwarded-For")
@@ -119,9 +139,10 @@ func limitKey(addr netip.Addr) string {
 	return addr.String()
 }
 
-// failedKey is the key for the per-IP budget of failed claims: the address
-// for IPv4, the /48 for IPv6 (what a single customer can usually get).
-func failedKey(addr netip.Addr) string {
+// prefixKey is the key for the wider per-IP limits (failed claims, pairing,
+// registration, ACME): the address for IPv4, the /48 for IPv6 (what a
+// single customer can usually get).
+func prefixKey(addr netip.Addr) string {
 	if !addr.IsValid() {
 		return "invalid"
 	}
@@ -131,8 +152,8 @@ func failedKey(addr netip.Addr) string {
 	return addr.String()
 }
 
-func (a *api) trusted(ip netip.Addr) bool {
-	for _, p := range a.proxies {
+func (s *Service) trusted(ip netip.Addr) bool {
+	for _, p := range s.proxies {
 		if p.Contains(ip) {
 			return true
 		}

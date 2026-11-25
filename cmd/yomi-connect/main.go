@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -22,6 +23,19 @@ import (
 
 // version is set at build time with -ldflags "-X main.version=<v>".
 var version = "dev"
+
+// janitorEvery is how often stale registrations are removed.
+const janitorEvery = time.Hour
+
+// redactURL returns raw without userinfo (credentials), for logging.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "(invalid URL)"
+	}
+	u.User = nil
+	return u.String()
+}
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -69,7 +83,7 @@ func run(args []string, stdout io.Writer, getenv func(string) string, log *slog.
 	}
 	defer st.Close()
 
-	handler := api.New(api.Config{
+	svc := api.New(api.Config{
 		Zone:           cfg.Zone,
 		TMDBKey:        cfg.TMDBKey,
 		AllowedOrigins: cfg.Origins,
@@ -80,7 +94,7 @@ func run(args []string, stdout io.Writer, getenv func(string) string, log *slog.
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           handler,
+		Handler:           svc,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -90,13 +104,25 @@ func run(args []string, stdout io.Writer, getenv func(string) string, log *slog.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// The janitor stops (and is waited for) before the store is closed.
+	jctx, jcancel := context.WithCancel(ctx)
+	janitorDone := make(chan struct{})
+	go func() {
+		defer close(janitorDone)
+		svc.RunJanitor(jctx, janitorEvery)
+	}()
+	defer func() {
+		jcancel()
+		<-janitorDone
+	}()
+
 	// Do not log secrets: only whether a token/TMDB key is set.
 	log.Info("yomi-connect start", "version", version,
 		"addr", cfg.Addr, "db", cfg.DB, "zone", cfg.Zone, "dns", cfg.DNS,
 		"origins", cfg.Origins, "trustedProxies", cfg.TrustedProxies,
 		"tmdbKeySet", cfg.TMDBKey != "")
 	if cfg.DNS == "powerdns" {
-		log.Info("powerdns", "url", cfg.PowerDNSURL, "serverId", cfg.PowerDNSServerID)
+		log.Info("powerdns", "url", redactURL(cfg.PowerDNSURL), "serverId", cfg.PowerDNSServerID)
 	}
 
 	errc := make(chan error, 1)

@@ -33,6 +33,14 @@ for ver in v1.0.0 v1.1.0; do
 done
 ssh-keygen -q -t ed25519 -N '' -C e2e-admin -f "$work/admin"
 ssh-keygen -q -t ed25519 -N '' -C e2e-deploy -f "$work/deploy"
+ssh-keygen -q -t ed25519 -N '' -C e2e-manual -f "$work/manual"
+ssh-keygen -q -t ed25519 -N '' -C release-e2e -f "$work/release"
+ssh-keygen -q -t ed25519 -N '' -C stranger -f "$work/stranger"
+for ver in v1.0.0 v1.1.0; do
+	ssh-keygen -q -Y sign -f "$work/release" -n yomi-connect-release "$work/yomi-connect-$ver"
+done
+cp "$work/yomi-connect-v1.1.0" "$work/unknown-signer"
+ssh-keygen -q -Y sign -f "$work/stranger" -n yomi-connect-release "$work/unknown-signer"
 
 cat >"$work/Dockerfile" <<EOF
 FROM debian:$v
@@ -57,7 +65,9 @@ ip addr add 203.0.113.10/32 dev lo
 cat >/root/vps.env <<EOF
 ADMIN_USER=alice
 ADMIN_SSH_KEY="$(cat /work/admin.pub)"
-DEPLOY_SSH_KEY="$(cat /work/deploy.pub)"
+DEPLOY_PUBKEYS="$(cat /work/deploy.pub)
+$(cat /work/manual.pub)"
+RELEASE_SIGNING_PUBKEYS="$(cat /work/release.pub)"
 VPS_IPV4=203.0.113.10
 SECONDARY_NS="ns2.example.invalid"
 SECONDARY_AXFR_IPS="192.0.2.53"
@@ -70,12 +80,14 @@ fi
 echo "ok   setup-vps.sh"
 install -m 600 /work/admin /root/admin
 install -m 600 /work/deploy /root/deploy
+install -m 600 /work/manual /root/manual
 for f in /etc/ssh/ssh_host_*_key.pub; do echo "127.0.0.1 $(cut -d' ' -f1,2 "$f")"; done >/root/known_hosts
 SSH=(ssh -o UserKnownHostsFile=/root/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes)
+# deploy <version> [binary] [ssh key]: signed header + binary.
 deploy() {
-	local bin=/work/yomi-connect-$1
-	{ printf '%s %s\n' "$1" "$(sha256sum "$bin" | cut -d' ' -f1)"; cat "$bin"; } |
-		"${SSH[@]}" -i /root/deploy deploy@127.0.0.1 yomi-connect-activate
+	local bin=${2:-/work/yomi-connect-$1}
+	{ printf '%s %s %s\n' "$1" "$(sha256sum "$bin" | cut -d' ' -f1)" "$(base64 -w0 <"$bin.sig")"; cat "$bin"; } |
+		"${SSH[@]}" -i "${3:-/root/deploy}" deploy@127.0.0.1 yomi-connect-activate
 }
 health() { curl -fsS 127.0.0.1:8080/healthz; }
 
@@ -87,12 +99,19 @@ check "deploy v1.0.0" deploy v1.0.0
 check "healthz reports v1.0.0" bash -c 'curl -fsS 127.0.0.1:8080/healthz | grep -q "\"version\":\"v1.0.0\""'
 check "deploy v1.1.0" deploy v1.1.0
 check "healthz reports v1.1.0" bash -c 'curl -fsS 127.0.0.1:8080/healthz | grep -q "\"version\":\"v1.1.0\""'
-check "mismatching version is refused" bash -c "! { printf 'v9.0.0 %s\n' \$(sha256sum /work/yomi-connect-v1.1.0 | cut -d' ' -f1); cat /work/yomi-connect-v1.1.0; } | ${SSH[*]} -i /root/deploy deploy@127.0.0.1 x 2>/dev/null"
+check "deploy v1.1.0 with the manual deploy key" deploy v1.1.0 /work/yomi-connect-v1.1.0 /root/manual
+check "mismatching version is refused" bash -c "! { printf 'v9.0.0 %s %s\n' \$(sha256sum /work/yomi-connect-v1.1.0 | cut -d' ' -f1) \$(base64 -w0 </work/yomi-connect-v1.1.0.sig); cat /work/yomi-connect-v1.1.0; } | ${SSH[*]} -i /root/deploy deploy@127.0.0.1 x 2>/dev/null"
+check "unsigned release is refused" bash -c "! { printf 'v9.0.1 %s\n' \$(sha256sum /work/yomi-connect-v1.1.0 | cut -d' ' -f1); cat /work/yomi-connect-v1.1.0; } | ${SSH[*]} -i /root/deploy deploy@127.0.0.1 x 2>/dev/null"
+check "release signed by an unknown key is refused" bash -c "! { printf 'v1.1.0 %s %s\n' \$(sha256sum /work/unknown-signer | cut -d' ' -f1) \$(base64 -w0 </work/unknown-signer.sig); cat /work/unknown-signer; } | ${SSH[*]} -i /root/deploy deploy@127.0.0.1 x 2>/dev/null"
+check "the version probe ran in a sandboxed transient unit" bash -c "journalctl --no-pager -o cat | grep -q 'yomi-connect-probe-'"
+check "Caddy's admin API is a unix socket, port 2019 is closed" bash -c "[[ -S /run/caddy/admin.sock ]] && ! curl -s -o /dev/null --max-time 2 http://127.0.0.1:2019/config/"
+check "caddy reload works with the admin socket" systemctl reload caddy
+check "yomi-connect cannot reach other addresses" bash -c "systemctl show -p IPAddressDeny --value yomi-connect | grep -q ."
 check "admin can switch back" "${SSH[@]}" -i /root/admin alice@127.0.0.1 sudo yomi-connect-activate --switch v1.0.0
 check "healthz reports v1.0.0 again" bash -c 'curl -fsS 127.0.0.1:8080/healthz | grep -q "\"version\":\"v1.0.0\""'
 check "service runs as yomi-connect" bash -c '[[ $(systemctl show -p User --value yomi-connect) == yomi-connect ]]'
 check "backup unit" systemctl start yomi-connect-backup.service
-check "backup files" bash -c 'ls /var/backups/yomi-connect/*/pdns.sqlite3.gz >/dev/null'
+check "backup files" bash -c 'ls /var/backups/yomi-connect/*/pdns.sqlite3.gz /var/backups/yomi-connect/*/yomi-connect.sqlite3.gz >/dev/null'
 pid=$(systemctl show -p MainPID --value yomi-connect)
 kill -STOP "$pid"
 for _ in 1 2 3; do systemctl start yomi-connect-watchdog.service; done

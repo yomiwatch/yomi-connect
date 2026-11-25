@@ -9,3 +9,30 @@ EnvironmentFile=-/etc/yomi-connect/ops.env
 ExecStart=/usr/local/sbin/yomi-connect-watchdog
 RuntimeDirectory=yomi-connect-watchdog
 RuntimeDirectoryPreserve=yes
+
+# Hardening. Needs: systemctl (D-Bus / systemd's private socket, as root),
+# curl and dig to 127.0.0.1, and reading the activate lock in /run. No
+# capabilities: root talks to systemd through its socket.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=

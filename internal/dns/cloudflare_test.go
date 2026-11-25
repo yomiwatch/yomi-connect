@@ -7,8 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestCloudflareSetACreates(t *testing.T) {
@@ -209,5 +213,141 @@ func TestCloudflareSetARemovesExtras(t *testing.T) {
 	}
 	if !reflect.DeepEqual(deleted, []string{"/zones/z1/dns_records/r2", "/zones/z1/dns_records/r3"}) {
 		t.Fatalf("DELETE %v", deleted)
+	}
+}
+
+// cfState is a stateful fake Cloudflare API. GETs are slow, which widens the
+// window for lost updates if the provider did not serialise its calls.
+type cfState struct {
+	mu   sync.Mutex
+	recs []cfRecord
+	next int
+}
+
+func (s *cfState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		time.Sleep(5 * time.Millisecond)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		q := r.URL.Query()
+		out := []cfRecord{}
+		for _, rec := range s.recs {
+			if rec.Type == q.Get("type") && rec.Name == q.Get("name") && (q.Get("content") == "" || rec.Content == q.Get("content")) {
+				out = append(out, rec)
+			}
+		}
+		b, _ := json.Marshal(out)
+		w.Write([]byte(`{"success":true,"result":` + string(b) + `}`))
+	case http.MethodPost:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var rec cfRecord
+		json.NewDecoder(r.Body).Decode(&rec)
+		s.next++
+		rec.ID = "r" + strconv.Itoa(s.next)
+		s.recs = append(s.recs, rec)
+		w.Write([]byte(`{"success":true,"result":{"id":"` + rec.ID + `"}}`))
+	case http.MethodPut:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		id := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
+		var rec cfRecord
+		json.NewDecoder(r.Body).Decode(&rec)
+		rec.ID = id
+		for i := range s.recs {
+			if s.recs[i].ID == id {
+				s.recs[i] = rec
+			}
+		}
+		w.Write([]byte(`{"success":true,"result":{"id":"` + id + `"}}`))
+	case http.MethodDelete:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		id := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
+		s.recs = slices.DeleteFunc(s.recs, func(rec cfRecord) bool { return rec.ID == id })
+		w.Write([]byte(`{"success":true,"result":{"id":"` + id + `"}}`))
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *cfState) count(typ, name string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, r := range s.recs {
+		if r.Type == typ && r.Name == name {
+			n++
+		}
+	}
+	return n
+}
+
+func TestCloudflareConcurrentSetTXTRespectsMax(t *testing.T) {
+	state := &cfState{}
+	srv := httptest.NewServer(state)
+	defer srv.Close()
+	c := NewCloudflare("tok", "z1", srv.URL)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	tooMany := 0
+	for i := 0; i < 8; i++ {
+		wg.Go(func() {
+			err := c.SetTXT(context.Background(), "n.s.yomi.watch", "v"+strconv.Itoa(i))
+			if errors.Is(err, ErrTooManyTXT) {
+				mu.Lock()
+				tooMany++
+				mu.Unlock()
+			} else if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := state.count("TXT", "n.s.yomi.watch"); n != MaxTXT || tooMany != 8-MaxTXT {
+		t.Fatalf("%d TXT records, %d refused", n, tooMany)
+	}
+}
+
+func TestCloudflareConcurrentSetAKeepsOne(t *testing.T) {
+	state := &cfState{}
+	srv := httptest.NewServer(state)
+	defer srv.Close()
+	c := NewCloudflare("tok", "z1", srv.URL)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Go(func() {
+			if err := c.SetA(context.Background(), "a.s.yomi.watch", "10.0.0."+strconv.Itoa(i+1)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := state.count("A", "a.s.yomi.watch"); n != 1 {
+		t.Fatalf("%d A records", n)
+	}
+}
+
+func TestCloudflareDeleteAAndClearTXT(t *testing.T) {
+	state := &cfState{}
+	srv := httptest.NewServer(state)
+	defer srv.Close()
+	c := NewCloudflare("tok", "z1", srv.URL)
+	ctx := context.Background()
+	c.SetA(ctx, "a.s.yomi.watch", "10.0.0.1")
+	c.SetTXT(ctx, "_acme-challenge.a.s.yomi.watch", "one")
+	c.SetTXT(ctx, "_acme-challenge.a.s.yomi.watch", "two")
+	if err := c.DeleteA(ctx, "a.s.yomi.watch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ClearTXT(ctx, "_acme-challenge.a.s.yomi.watch"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(state.recs); n != 0 {
+		t.Fatalf("%d records left", n)
+	}
+	if err := c.DeleteA(ctx, "a.s.yomi.watch"); err != nil {
+		t.Fatalf("absent: %v", err)
 	}
 }

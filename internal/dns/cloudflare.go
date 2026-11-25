@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,6 +19,9 @@ const defaultCloudflareURL = "https://api.cloudflare.com/client/v4"
 type Cloudflare struct {
 	token, zoneID, baseURL string
 	client                 *http.Client
+	// mu serialises every read-then-write, so concurrent calls cannot add
+	// duplicate A records or exceed MaxTXT.
+	mu sync.Mutex
 }
 
 // NewCloudflare creates a Cloudflare provider. An empty baseURL means the
@@ -117,6 +121,8 @@ func recordBody(typ, name, content string) map[string]any {
 }
 
 func (c *Cloudflare) SetA(ctx context.Context, name, ip string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	recs, err := c.find(ctx, "A", name, "")
 	if err != nil {
 		return err
@@ -148,6 +154,8 @@ func txtContent(s string) string {
 }
 
 func (c *Cloudflare) SetTXT(ctx context.Context, name, value string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	recs, err := c.find(ctx, "TXT", name, "")
 	if err != nil {
 		return err
@@ -165,7 +173,27 @@ func (c *Cloudflare) SetTXT(ctx context.Context, name, value string) error {
 }
 
 func (c *Cloudflare) DeleteTXT(ctx context.Context, name, value string) error {
-	recs, err := c.find(ctx, "TXT", name, value)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deleteAll(ctx, "TXT", name, value)
+}
+
+func (c *Cloudflare) DeleteA(ctx context.Context, name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deleteAll(ctx, "A", name, "")
+}
+
+func (c *Cloudflare) ClearTXT(ctx context.Context, name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deleteAll(ctx, "TXT", name, "")
+}
+
+// deleteAll deletes every typ record of name (with content, if not empty).
+// Call with c.mu held.
+func (c *Cloudflare) deleteAll(ctx context.Context, typ, name, content string) error {
+	recs, err := c.find(ctx, typ, name, content)
 	if err != nil {
 		return err
 	}

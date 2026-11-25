@@ -16,6 +16,7 @@ import (
 
 var (
 	ErrExists   = errors.New("store: server already exists")
+	ErrKeyTaken = errors.New("store: public key already registered")
 	ErrNotFound = errors.New("store: server not found")
 )
 
@@ -52,6 +53,15 @@ const schema = `CREATE TABLE IF NOT EXISTS servers (
 	created_at TEXT NOT NULL
 )`
 
+// indexes are created on every Open (also on existing databases). The
+// public_key index is not UNIQUE, so an existing database that already holds
+// a duplicate key still opens; CreateServer refuses new duplicates.
+const indexes = `CREATE INDEX IF NOT EXISTS servers_public_key ON servers (public_key)`
+
+// timeFormat is how created_at is stored: UTC, second precision, fixed
+// width, so string comparison is time comparison.
+const timeFormat = "2006-01-02T15:04:05Z"
+
 // Open opens (and migrates) the database at path. ":memory:" is allowed.
 func Open(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", path)
@@ -65,7 +75,7 @@ func Open(path string) (*Store, error) {
 	if path != ":memory:" {
 		stmts = append(stmts, "PRAGMA journal_mode=WAL")
 	}
-	stmts = append(stmts, schema)
+	stmts = append(stmts, schema, indexes)
 	for _, q := range stmts {
 		if _, err := db.Exec(q); err != nil {
 			db.Close()
@@ -84,15 +94,28 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master`).Scan(&n)
 }
 
-func (s *Store) CreateServer(ctx context.Context, id string, pub ed25519.PublicKey) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO servers (id, public_key, created_at) VALUES (?, ?, ?)`,
-		id, []byte(pub), time.Now().UTC().Format(time.RFC3339))
+// CreateServer stores a new server, registered at createdAt. It returns
+// ErrExists if the id is taken and ErrKeyTaken if a server with the same
+// public key exists (checked in the same statement, so concurrent
+// registrations cannot both succeed).
+func (s *Store) CreateServer(ctx context.Context, id string, pub ed25519.PublicKey, createdAt time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO servers (id, public_key, created_at)
+		 SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM servers WHERE public_key = ?)`,
+		id, []byte(pub), createdAt.UTC().Format(timeFormat), []byte(pub))
 	var se *sqlite.Error
 	if errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY {
 		return ErrExists
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrKeyTaken
+	}
+	return nil
 }
 
 func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
@@ -130,4 +153,38 @@ func (s *Store) SetAddress(ctx context.Context, id, lanIP string, port int, cust
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ListStale returns up to limit ids of servers that never set an address
+// (no LAN IP and no custom URL) and were registered before before.
+func (s *Store) ListStale(ctx context.Context, before time.Time, limit int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM servers WHERE lan_ip = '' AND custom_url = '' AND created_at < ? ORDER BY created_at LIMIT ?`,
+		before.UTC().Format(timeFormat), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// DeleteStale deletes server id if it is still stale (see ListStale) and
+// reports whether it did.
+func (s *Store) DeleteStale(ctx context.Context, id string, before time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM servers WHERE id = ? AND lan_ip = '' AND custom_url = '' AND created_at < ?`,
+		id, before.UTC().Format(timeFormat))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }

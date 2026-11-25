@@ -28,8 +28,9 @@ type PowerDNS struct {
 
 	baseURL, apiKey, serverID, zone string
 	client                          *http.Client
-	// mu serialises the read-modify-write of TXT rrsets, so concurrent
-	// challenges for the same name cannot lose each other's values.
+	// mu serialises every rrset change (the read-modify-write of TXT
+	// rrsets in particular), so concurrent challenges for the same name
+	// cannot lose each other's values.
 	mu sync.Mutex
 }
 
@@ -172,7 +173,41 @@ func (p *PowerDNS) notify(ctx context.Context) {
 }
 
 func (p *PowerDNS) SetA(ctx context.Context, name, ip string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.replace(ctx, fqdn(name), "A", []string{ip})
+}
+
+// DeleteA deletes the A rrset, if any. It looks first, so removing a name
+// that has none does not change the zone (and its serial).
+func (p *PowerDNS) DeleteA(ctx context.Context, name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	name = fqdn(name)
+	recs, err := p.records(ctx, name, "A")
+	if err != nil || len(recs) == 0 {
+		return err
+	}
+	return p.patch(ctx, pdnsSet{Name: name, Type: "A", ChangeType: "DELETE"})
+}
+
+// ClearTXT deletes the whole TXT rrset (if any) and notifies secondaries.
+func (p *PowerDNS) ClearTXT(ctx context.Context, name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	name = fqdn(name)
+	recs, err := p.records(ctx, name, "TXT")
+	if err != nil {
+		return err
+	}
+	if len(recs) == 0 {
+		return nil
+	}
+	if err := p.patch(ctx, pdnsSet{Name: name, Type: "TXT", ChangeType: "DELETE"}); err != nil {
+		return err
+	}
+	p.notify(ctx)
+	return nil
 }
 
 // quoteTXT renders value as one quoted TXT character-string.
@@ -207,13 +242,11 @@ func unquoteTXT(content string) string {
 			}
 		case c == '\\' && i+1 < len(content):
 			i++
-			if n := content[i]; n >= '0' && n <= '9' && i+2 < len(content) {
-				// \DDD decimal escape.
-				d := int(n-'0')*100 + int(content[i+1]-'0')*10 + int(content[i+2]-'0')
-				b.WriteByte(byte(d))
+			if d, ok := decimalEscape(content[i:]); ok {
+				b.WriteByte(d)
 				i += 2
 			} else {
-				b.WriteByte(n)
+				b.WriteByte(content[i])
 			}
 		case c == '"':
 			in = false
@@ -222,6 +255,25 @@ func unquoteTXT(content string) string {
 		}
 	}
 	return b.String()
+}
+
+// decimalEscape parses the DDD of a \DDD escape at the start of s: exactly
+// three decimal digits with a value of at most 255.
+func decimalEscape(s string) (byte, bool) {
+	if len(s) < 3 {
+		return 0, false
+	}
+	d := 0
+	for i := 0; i < 3; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		d = d*10 + int(s[i]-'0')
+	}
+	if d > 255 {
+		return 0, false
+	}
+	return byte(d), true
 }
 
 func (p *PowerDNS) SetTXT(ctx context.Context, name, value string) error {

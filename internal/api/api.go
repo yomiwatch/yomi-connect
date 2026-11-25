@@ -33,10 +33,18 @@ type Config struct {
 	// Now provides the time (for tests); nil means time.Now.
 	Now func() time.Time
 	// MaxFailedClaims is the number of failed claims (unknown or malformed
-	// code) per hour across all servers combined; 0 means 3000. In addition,
-	// every server and every IP (IPv6 per /48) has its own budget of 20
-	// failed claims per hour, so a single party cannot use up the global cap.
+	// code) per hour by new servers (registered less than 24 hours ago)
+	// combined; 0 means 3000. Established servers share a second pool of
+	// MaxEstablishedFailedClaims. Exhausting one pool only blocks claims by
+	// its own class, so a flood of guesses from fresh registrations cannot
+	// lock out established servers, and the guess bound stays at the sum of
+	// both pools per hour. In addition, every server and every IP (IPv6 per
+	// /48) has its own budget of 20 failed claims per hour, so a single
+	// party cannot use up a pool.
 	MaxFailedClaims int
+	// MaxEstablishedFailedClaims is the pool for established servers; 0
+	// means the same as MaxFailedClaims.
+	MaxEstablishedFailedClaims int
 	// Version is reported by GET /healthz; empty means "dev".
 	Version string
 	// Logger receives operational errors (e.g. DNS provider failures); nil
@@ -44,20 +52,53 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-type api struct {
+// Limits. Per-IP limits use limitKey (IPv4 address, IPv6 /64) unless they
+// say /48 (prefixKey: IPv4 address, IPv6 /48).
+const (
+	registerPer64, registerPer48, registerGlobal = 5, 20, 500 // per hour
+	pairStartPer64, pairStartPer48               = 30, 300    // per hour
+	pollPer64                                    = 120        // per minute
+	claimPerServer, claimPer64                   = 10, 10     // per minute
+	failedPerServer, failedPer48                 = 20, 20     // per hour
+	defaultMaxFailedClaims                       = 3000       // per hour, per pool (new / established)
+	acmePerServer                                = 20         // set + clear, per hour
+	acmeSetPer48, acmeSetGlobal                  = 60, 500    // set only, per hour
+	addressPerServer                             = 20         // per hour
+	configPerServer, configPer64                 = 30, 60     // per hour
+	signedPer64                                  = 600        // signed requests, per minute
+
+	// newServerAge is how long a server counts as new for the global pools
+	// of failed claims.
+	newServerAge = 24 * time.Hour
+	// replayPerServer and replayEntries bound the replay cache per server
+	// and in total.
+	replayPerServer, replayEntries = 128, 1_000_000
+)
+
+// Service is the HTTP API of Yomi Connect. It is an http.Handler; call
+// RunJanitor to remove stale registrations in the background.
+type Service struct {
 	cfg     Config
 	st      *store.Store
 	dns     dns.Provider
 	pair    *pairing.Manager
 	proxies []netip.Prefix
+	mux     *http.ServeMux
+	locks   *serverLocks
+	replay  *replayCache
 
-	register, pairStart, poll, claim, claimIP, acme, address *ratelimit.Limiter
-	failedServer, failedIP                                   *ratelimit.Limiter
-	failedClaims                                             *ratelimit.Limiter // key "global"
+	register, register48, registerAll *ratelimit.Limiter
+	pairStart, pairStart48, poll      *ratelimit.Limiter
+	claim, claimIP                    *ratelimit.Limiter
+	failedServer, failedIP            *ratelimit.Limiter
+	failedNew, failedOld              *ratelimit.Limiter // global pools, key "global"
+	acme, acmeSetIP, acmeSetAll       *ratelimit.Limiter
+	address, configServer, configIP   *ratelimit.Limiter
+	signedIP                          *ratelimit.Limiter
 }
 
-// New returns the HTTP handler for the API.
-func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) http.Handler {
+// New returns the API.
+func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) *Service {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -67,47 +108,78 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) http.H
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	a := &api{cfg: cfg, st: st, dns: d, pair: p, proxies: cfg.TrustedProxies}
-	if a.proxies == nil {
-		a.proxies = defaultTrustedProxies
+	s := &Service{cfg: cfg, st: st, dns: d, pair: p, proxies: cfg.TrustedProxies,
+		locks: newServerLocks(), replay: newReplayCache(replayPerServer, replayEntries)}
+	if s.proxies == nil {
+		s.proxies = defaultTrustedProxies
 	}
-	a.register = ratelimit.New(5, time.Hour, cfg.Now)
-	a.pairStart = ratelimit.New(30, time.Hour, cfg.Now)
-	a.poll = ratelimit.New(120, time.Minute, cfg.Now)
-	a.claim = ratelimit.New(10, time.Minute, cfg.Now)
-	a.claimIP = ratelimit.New(10, time.Minute, cfg.Now)
+	lim := func(n int, per time.Duration) *ratelimit.Limiter { return ratelimit.New(n, per, cfg.Now) }
+	s.register = lim(registerPer64, time.Hour)
+	s.register48 = lim(registerPer48, time.Hour)
+	s.registerAll = lim(registerGlobal, time.Hour)
+	s.pairStart = lim(pairStartPer64, time.Hour)
+	s.pairStart48 = lim(pairStartPer48, time.Hour)
+	s.poll = lim(pollPer64, time.Minute)
+	s.claim = lim(claimPerServer, time.Minute)
+	s.claimIP = lim(claimPer64, time.Minute)
 	maxFailed := cfg.MaxFailedClaims
 	if maxFailed <= 0 {
-		maxFailed = 3000
+		maxFailed = defaultMaxFailedClaims
 	}
-	a.failedClaims = ratelimit.New(maxFailed, time.Hour, cfg.Now)
-	a.failedServer = ratelimit.New(20, time.Hour, cfg.Now)
-	a.failedIP = ratelimit.New(20, time.Hour, cfg.Now)
-	a.acme = ratelimit.New(20, time.Hour, cfg.Now)
-	a.address = ratelimit.New(20, time.Hour, cfg.Now)
+	maxOld := cfg.MaxEstablishedFailedClaims
+	if maxOld <= 0 {
+		maxOld = maxFailed
+	}
+	s.failedNew = lim(maxFailed, time.Hour)
+	s.failedOld = lim(maxOld, time.Hour)
+	s.failedServer = lim(failedPerServer, time.Hour)
+	s.failedIP = lim(failedPer48, time.Hour)
+	s.acme = lim(acmePerServer, time.Hour)
+	s.acmeSetIP = lim(acmeSetPer48, time.Hour)
+	s.acmeSetAll = lim(acmeSetGlobal, time.Hour)
+	s.address = lim(addressPerServer, time.Hour)
+	s.configServer = lim(configPerServer, time.Hour)
+	s.configIP = lim(configPer64, time.Hour)
+	s.signedIP = lim(signedPer64, time.Minute)
+	s.routes()
+	return s
+}
 
+func (s *Service) routes() {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", a.handleHealthz)
-	mux.HandleFunc("POST /v1/servers", a.handleRegister)
-	mux.HandleFunc("PUT /v1/servers/{id}/address", a.signed(true, a.handleAddress))
-	mux.HandleFunc("PUT /v1/servers/{id}/acme-challenge", a.signed(true, a.handleSetChallenge))
-	mux.HandleFunc("DELETE /v1/servers/{id}/acme-challenge", a.signed(true, a.handleClearChallenge))
-	mux.HandleFunc("POST /v1/pair", a.cors(a.handlePairStart))
-	mux.HandleFunc("GET /v1/pair/{token}", a.cors(a.handlePoll))
-	mux.HandleFunc("OPTIONS /v1/pair", a.cors(preflight))
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("POST /v1/servers", s.handleRegister)
+	mux.HandleFunc("PUT /v1/servers/{id}/address", s.signed(true, s.handleAddress))
+	mux.HandleFunc("PUT /v1/servers/{id}/acme-challenge", s.signed(true, s.handleSetChallenge))
+	mux.HandleFunc("DELETE /v1/servers/{id}/acme-challenge", s.signed(true, s.handleClearChallenge))
+	mux.HandleFunc("POST /v1/pair", s.cors(s.handlePairStart))
+	mux.HandleFunc("GET /v1/pair/{token}", s.cors(s.handlePoll))
+	// GET patterns also match HEAD. A HEAD poll would start the poll window
+	// without anyone reading the result, so refuse it.
+	mux.HandleFunc("HEAD /v1/pair/{token}", s.cors(methodNotAllowed("GET, OPTIONS")))
+	mux.HandleFunc("OPTIONS /v1/pair", s.cors(preflight))
 	mux.HandleFunc("OPTIONS /v1/pair/{token}", func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("token") == "claim" { // server-to-service, no CORS
 			writeError(w, http.StatusNotFound, protocol.CodeNotFound, "not found")
 			return
 		}
-		a.cors(preflight)(w, r)
+		s.cors(preflight)(w, r)
 	})
-	mux.HandleFunc("POST /v1/pair/claim", a.signed(false, a.handleClaim))
-	mux.HandleFunc("GET /v1/config", a.signed(false, a.handleConfig))
+	mux.HandleFunc("POST /v1/pair/claim", s.signed(false, s.handleClaim))
+	mux.HandleFunc("GET /v1/config", s.signed(false, s.handleConfig))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, protocol.CodeNotFound, "not found")
 	})
-	return mux
+	s.mux = mux
+}
+
+func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+
+func methodNotAllowed(allow string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", allow)
+		writeError(w, http.StatusMethodNotAllowed, protocol.CodeMethodNotAllowed, "method not allowed")
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -136,14 +208,14 @@ func decode(w http.ResponseWriter, body []byte, v any) bool {
 	return true
 }
 
-func (a *api) cors(next http.HandlerFunc) http.HandlerFunc {
+func (s *Service) cors(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Add("Vary", "Origin")
 		if origin := r.Header.Get("Origin"); origin != "" {
-			if slices.Contains(a.cfg.AllowedOrigins, "*") {
+			if slices.Contains(s.cfg.AllowedOrigins, "*") {
 				h.Set("Access-Control-Allow-Origin", "*")
-			} else if slices.Contains(a.cfg.AllowedOrigins, origin) {
+			} else if slices.Contains(s.cfg.AllowedOrigins, origin) {
 				h.Set("Access-Control-Allow-Origin", origin)
 			}
 		}
@@ -161,10 +233,10 @@ func preflight(w http.ResponseWriter, r *http.Request) {
 
 // handleHealthz reports whether the database answers. It is meant for the
 // deploy check and the watchdog: no rate limit, no CORS, no auth.
-func (a *api) handleHealthz(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	if err := a.st.Ping(ctx); err != nil {
+	if err := s.st.Ping(ctx); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, struct {
 			Status string `json:"status"`
 		}{"unavailable"})
@@ -173,11 +245,12 @@ func (a *api) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct {
 		Status  string `json:"status"`
 		Version string `json:"version"`
-	}{"ok", a.cfg.Version})
+	}{"ok", s.cfg.Version})
 }
 
-func (a *api) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if !a.register.Allow(limitKey(a.clientIP(r))) {
+func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
+	ip := s.clientIP(r)
+	if !s.register.Allow(limitKey(ip)) || !s.register48.Allow(prefixKey(ip)) {
 		tooMany(w)
 		return
 	}
@@ -190,30 +263,61 @@ func (a *api) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, err := base64.RawURLEncoding.Strict().DecodeString(req.PublicKey)
-	if err != nil || len(key) != ed25519.PublicKeySize {
+	if err != nil || len(key) != ed25519.PublicKeySize || smallOrderKey(key) {
 		writeError(w, http.StatusBadRequest, protocol.CodeInvalidPublicKey, "invalid public key")
+		return
+	}
+	// The global cap is counted last, so only valid requests from callers
+	// within their own budget can use it up.
+	if !s.registerAll.Allow(globalKey) {
+		tooMany(w)
 		return
 	}
 	for range 3 {
 		id := ids.NewServerID()
-		err := a.st.CreateServer(r.Context(), id, ed25519.PublicKey(key))
+		err := s.st.CreateServer(r.Context(), id, ed25519.PublicKey(key), s.cfg.Now())
 		if errors.Is(err, store.ErrExists) {
 			continue
+		}
+		if errors.Is(err, store.ErrKeyTaken) {
+			writeError(w, http.StatusConflict, protocol.CodePublicKeyTaken, "this public key is already registered")
+			return
 		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
 			return
 		}
-		writeJSON(w, http.StatusCreated, protocol.RegisterResponse{ID: id, Hostname: id + "." + a.cfg.Zone})
+		writeJSON(w, http.StatusCreated, protocol.RegisterResponse{ID: id, Hostname: s.hostname(id)})
 		return
 	}
 	writeError(w, http.StatusInternalServerError, protocol.CodeIDAllocationFailed, "could not assign an id")
 }
 
-func (a *api) hostname(id string) string { return id + "." + a.cfg.Zone }
+func (s *Service) hostname(id string) string { return id + "." + s.cfg.Zone }
 
-func (a *api) handleAddress(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
-	if !a.address.Allow(srv.ID) {
+func (s *Service) challengeName(id string) string { return "_acme-challenge." + s.hostname(id) }
+
+// lockServer takes the per-server lock and re-reads the server, so DNS and
+// database changes for one server never interleave and decisions use the
+// current state. On failure the response has been written and ok is false;
+// otherwise the caller must call unlock.
+func (s *Service) lockServer(w http.ResponseWriter, r *http.Request, id string) (cur store.Server, unlock func(), ok bool) {
+	unlock = s.locks.lock(id)
+	cur, err := s.st.GetServer(r.Context(), id)
+	if err == nil {
+		return cur, unlock, true
+	}
+	unlock()
+	if errors.Is(err, store.ErrNotFound) { // removed in the meantime
+		unauthorized(w)
+	} else {
+		writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
+	}
+	return store.Server{}, nil, false
+}
+
+func (s *Service) handleAddress(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
+	if !s.address.Allow(srv.ID) {
 		tooMany(w)
 		return
 	}
@@ -225,15 +329,12 @@ func (a *api) handleAddress(w http.ResponseWriter, r *http.Request, srv store.Se
 	case req.CustomURL != "" && (req.LANIP != "" || req.Port != 0):
 		writeError(w, http.StatusBadRequest, protocol.CodeInvalidAddressRequest, "provide either a LAN address with a port or a custom URL")
 	case req.CustomURL != "":
-		if err := protocol.ValidCustomURL(req.CustomURL, a.cfg.Zone); err != nil {
+		u, err := protocol.NormalizeCustomURL(req.CustomURL, s.cfg.Zone)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, protocol.CodeInvalidCustomURL, err.Error())
 			return
 		}
-		if err := a.st.SetAddress(r.Context(), srv.ID, "", 0, req.CustomURL); err != nil {
-			writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
+		s.setCustomURL(w, r, srv.ID, u)
 	case req.LANIP != "":
 		if !protocol.ValidPrivateIPv4(req.LANIP) {
 			writeError(w, http.StatusBadRequest, protocol.CodeInvalidLANIP, "LAN address must be a private IPv4 address")
@@ -243,29 +344,62 @@ func (a *api) handleAddress(w http.ResponseWriter, r *http.Request, srv store.Se
 			writeError(w, http.StatusBadRequest, protocol.CodeInvalidPort, "port must be between 1 and 65535")
 			return
 		}
-		// Same IP (only the port changes): DNS is already correct. The stored
-		// state never runs ahead of DNS, so this is safe.
-		if req.LANIP != srv.LANIP {
-			if err := a.dns.SetA(r.Context(), a.hostname(srv.ID), req.LANIP); err != nil {
-				a.dnsFailed("set-a", srv.ID, err)
-				writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
-				return
-			}
-		}
-		if err := a.st.SetAddress(r.Context(), srv.ID, req.LANIP, req.Port, ""); err != nil {
-			writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
+		s.setLANAddress(w, r, srv.ID, req.LANIP, req.Port)
 	default:
 		writeError(w, http.StatusBadRequest, protocol.CodeInvalidAddressRequest, "provide either a LAN address with a port or a custom URL")
 	}
 }
 
+// setCustomURL stores the (normalized) custom URL and then removes the A
+// record, which would otherwise keep pointing at the old LAN address. The
+// database goes first so the stored LAN IP never claims a record that is
+// gone; the delete runs every time, so a retry after a DNS failure still
+// removes a leftover record.
+func (s *Service) setCustomURL(w http.ResponseWriter, r *http.Request, id, u string) {
+	_, unlock, ok := s.lockServer(w, r, id)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if err := s.st.SetAddress(r.Context(), id, "", 0, u); err != nil {
+		writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
+		return
+	}
+	if err := s.dns.DeleteA(r.Context(), s.hostname(id)); err != nil {
+		s.dnsFailed("delete-a", id, err)
+		writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be deleted")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// setLANAddress sets the A record and stores the address. If the IP stays
+// the same (only the port changes) DNS is already correct: the stored state
+// never runs ahead of DNS, and the per-server lock keeps it that way.
+func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id, ip string, port int) {
+	cur, unlock, ok := s.lockServer(w, r, id)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if ip != cur.LANIP {
+		if err := s.dns.SetA(r.Context(), s.hostname(id), ip); err != nil {
+			s.dnsFailed("set-a", id, err)
+			writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
+			return
+		}
+	}
+	if err := s.st.SetAddress(r.Context(), id, ip, port, ""); err != nil {
+		writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // dnsFailed logs a DNS provider error, so a wrong API key or a missing zone
 // shows up in the service log. Provider errors never contain credentials.
-func (a *api) dnsFailed(op, serverID string, err error) {
-	a.cfg.Logger.Error("dns provider failed", "op", op, "server", serverID, "error", err.Error())
+func (s *Service) dnsFailed(op, serverID string, err error) {
+	s.cfg.Logger.Error("dns provider failed", "op", op, "server", serverID, "error", err.Error())
 }
 
 // validChallenge accepts an ACME DNS-01 value: 1–255 base64url characters.
@@ -281,8 +415,8 @@ func validChallenge(v string) bool {
 	return true
 }
 
-func (a *api) challenge(w http.ResponseWriter, srv store.Server, body []byte) (string, bool) {
-	if !a.acme.Allow(srv.ID) {
+func (s *Service) challenge(w http.ResponseWriter, srv store.Server, body []byte) (string, bool) {
+	if !s.acme.Allow(srv.ID) {
 		tooMany(w)
 		return "", false
 	}
@@ -297,61 +431,82 @@ func (a *api) challenge(w http.ResponseWriter, srv store.Server, body []byte) (s
 	return req.Value, true
 }
 
-func (a *api) handleSetChallenge(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
-	v, ok := a.challenge(w, srv, body)
+func (s *Service) handleSetChallenge(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
+	v, ok := s.challenge(w, srv, body)
 	if !ok {
 		return
 	}
-	err := a.dns.SetTXT(r.Context(), "_acme-challenge."+a.hostname(srv.ID), v)
+	// Setting a challenge leads to a Let's Encrypt validation, and Let's
+	// Encrypt limits the whole zone: cap it per IP prefix and overall too.
+	if !s.acmeSetIP.Allow(prefixKey(s.clientIP(r))) || !s.acmeSetAll.Allow(globalKey) {
+		tooMany(w)
+		return
+	}
+	_, unlock, ok := s.lockServer(w, r, srv.ID)
+	if !ok {
+		return
+	}
+	defer unlock()
+	err := s.dns.SetTXT(r.Context(), s.challengeName(srv.ID), v)
 	if errors.Is(err, dns.ErrTooManyTXT) {
 		writeError(w, http.StatusConflict, protocol.CodeTooManyChallenges, "too many pending ACME challenges; clear old ones first")
 		return
 	}
 	if err != nil {
-		a.dnsFailed("set-txt", srv.ID, err)
+		s.dnsFailed("set-txt", srv.ID, err)
 		writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *api) handleClearChallenge(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
-	v, ok := a.challenge(w, srv, body)
+func (s *Service) handleClearChallenge(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
+	v, ok := s.challenge(w, srv, body)
 	if !ok {
 		return
 	}
-	if err := a.dns.DeleteTXT(r.Context(), "_acme-challenge."+a.hostname(srv.ID), v); err != nil {
-		a.dnsFailed("delete-txt", srv.ID, err)
+	_, unlock, ok := s.lockServer(w, r, srv.ID)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if err := s.dns.DeleteTXT(r.Context(), s.challengeName(srv.ID), v); err != nil {
+		s.dnsFailed("delete-txt", srv.ID, err)
 		writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be deleted")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *api) handlePairStart(w http.ResponseWriter, r *http.Request) {
-	if !a.pairStart.Allow(limitKey(a.clientIP(r))) {
+func (s *Service) handlePairStart(w http.ResponseWriter, r *http.Request) {
+	ip := s.clientIP(r)
+	prefix := prefixKey(ip)
+	if !s.pairStart.Allow(limitKey(ip)) || !s.pairStart48.Allow(prefix) {
 		tooMany(w)
 		return
 	}
-	code, token, expires, err := a.pair.Start()
-	if errors.Is(err, pairing.ErrFull) {
+	code, token, expires, err := s.pair.Start(prefix)
+	switch {
+	case errors.Is(err, pairing.ErrPrefixFull):
+		tooMany(w)
+		return
+	case errors.Is(err, pairing.ErrFull):
 		w.Header().Set("Retry-After", "60")
 		writeError(w, http.StatusServiceUnavailable, protocol.CodeTooManyPendingCodes, "too many pending pairing codes, try again later")
 		return
-	}
-	if err != nil {
+	case err != nil:
 		writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
 		return
 	}
 	writeJSON(w, http.StatusCreated, protocol.PairStartResponse{Code: code, PollToken: token, ExpiresAt: expires})
 }
 
-func (a *api) handlePoll(w http.ResponseWriter, r *http.Request) {
-	if !a.poll.Allow(limitKey(a.clientIP(r))) {
+func (s *Service) handlePoll(w http.ResponseWriter, r *http.Request) {
+	if !s.poll.Allow(limitKey(s.clientIP(r))) {
 		tooMany(w)
 		return
 	}
-	url, err := a.pair.Poll(r.PathValue("token"))
+	url, err := s.pair.Poll(r.PathValue("token"))
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, protocol.PairPollResponse{ServerURL: url})
@@ -368,12 +523,17 @@ func (a *api) handlePoll(w http.ResponseWriter, r *http.Request) {
 
 const globalKey = "global"
 
-func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
+// isNew reports whether srv registered less than newServerAge ago.
+func (s *Service) isNew(srv store.Server) bool {
+	return s.cfg.Now().Sub(srv.CreatedAt) < newServerAge
+}
+
+func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
 	// Both limits count every request (no short-circuiting), so switching
 	// server or IP does not yield extra attempts.
-	ip := a.clientIP(r)
-	okServer := a.claim.Allow(srv.ID)
-	okIP := a.claimIP.Allow(limitKey(ip))
+	ip := s.clientIP(r)
+	okServer := s.claim.Allow(srv.ID)
+	okIP := s.claimIP.Allow(limitKey(ip))
 	if !okServer || !okIP {
 		tooMany(w)
 		return
@@ -382,7 +542,7 @@ func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Serv
 	if !decode(w, body, &req) {
 		return
 	}
-	serverURL := srv.URL(a.cfg.Zone)
+	serverURL := srv.URL(s.cfg.Zone)
 	if serverURL == "" {
 		writeError(w, http.StatusPreconditionFailed, protocol.CodeNoAddress, "set an address first")
 		return
@@ -390,21 +550,26 @@ func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Serv
 	// Separate budget of failed claims per server and per IP (IPv6 per /48):
 	// once that is used up, the caller no longer reaches the pairing or the
 	// global cap.
-	ipKey := failedKey(ip)
-	if a.failedServer.Exhausted(srv.ID) || a.failedIP.Exhausted(ipKey) {
+	ipKey := prefixKey(ip)
+	if s.failedServer.Exhausted(srv.ID) || s.failedIP.Exhausted(ipKey) {
 		tooMany(w)
 		return
 	}
-	// Global cap on guessing: if there have already been too many failed
-	// claims this hour, the pairing is not even consulted.
-	if a.failedClaims.Exhausted(globalKey) {
+	// Global cap on guessing, in two pools: new servers share one,
+	// established servers the other. If a server's pool already had too
+	// many failed claims this hour, the pairing is not even consulted.
+	pool := s.failedOld
+	if s.isNew(srv) {
+		pool = s.failedNew
+	}
+	if pool.Exhausted(globalKey) {
 		tooMany(w)
 		return
 	}
 	failed := func() {
-		a.failedServer.Allow(srv.ID)
-		a.failedIP.Allow(ipKey)
-		a.failedClaims.Allow(globalKey)
+		s.failedServer.Allow(srv.ID)
+		s.failedIP.Allow(ipKey)
+		pool.Allow(globalKey)
 	}
 	code, ok := protocol.NormalizeCode(req.Code)
 	if !ok {
@@ -412,7 +577,7 @@ func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Serv
 		writeError(w, http.StatusNotFound, protocol.CodePairingCodeUnknown, "unknown pairing code")
 		return
 	}
-	err := a.pair.Claim(code, serverURL)
+	err := s.pair.Claim(code, serverURL)
 	switch {
 	case err == nil:
 		w.WriteHeader(http.StatusNoContent)
@@ -428,6 +593,13 @@ func (a *api) handleClaim(w http.ResponseWriter, r *http.Request, srv store.Serv
 	}
 }
 
-func (a *api) handleConfig(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
-	writeJSON(w, http.StatusOK, protocol.ConfigResponse{TMDBKey: a.cfg.TMDBKey})
+func (s *Service) handleConfig(w http.ResponseWriter, r *http.Request, srv store.Server, body []byte) {
+	// Both limits count every request, like claims.
+	okServer := s.configServer.Allow(srv.ID)
+	okIP := s.configIP.Allow(limitKey(s.clientIP(r)))
+	if !okServer || !okIP {
+		tooMany(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, protocol.ConfigResponse{TMDBKey: s.cfg.TMDBKey})
 }
