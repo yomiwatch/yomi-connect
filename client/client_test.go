@@ -31,7 +31,7 @@ func TestErrorFromJSON(t *testing.T) {
 		w.WriteHeader(http.StatusGone)
 		w.Write([]byte(`{"error":"pairing code expired","code":"pairing_code_expired"}`))
 	})
-	err := c.ClaimPairing(context.Background(), "K7P4QX")
+	_, err := c.ClaimPairing(context.Background(), "K7P4QX")
 	var ce *client.Error
 	if !errors.As(err, &ce) {
 		t.Fatalf("expected *client.Error, got %v", err)
@@ -112,5 +112,53 @@ func TestSignsWithNonceAndID(t *testing.T) {
 	a, err := protocol.ParseAuth(auth)
 	if err != nil || a.ID != "abc234defg" || a.Nonce == "" {
 		t.Fatalf("auth %q: %+v, %v", auth, a, err)
+	}
+}
+
+func TestClaimPairingDecodesSecretHash(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/pair/claim" {
+			t.Errorf("got %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"secretHash":"n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg"}`))
+	})
+	res, err := c.ClaimPairing(context.Background(), "K7P4QX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SecretHash != "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg" {
+		t.Fatalf("SecretHash = %q", res.SecretHash)
+	}
+}
+
+func TestClaimPairingUnboundCode(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte("{}\n"))
+	})
+	res, err := c.ClaimPairing(context.Background(), "K7P4QX")
+	if err != nil || res.SecretHash != "" {
+		t.Fatalf("got %+v %v", res, err)
+	}
+}
+
+// An older service answers a successful claim with 204 and no body.
+func TestClaimPairingOldServiceNoBody(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	res, err := c.ClaimPairing(context.Background(), "K7P4QX")
+	if err != nil || res != (protocol.ClaimResponse{}) {
+		t.Fatalf("got %+v %v", res, err)
+	}
+}
+
+func TestClaimPairingInvalidResponse(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("<html>"))
+	})
+	if _, err := c.ClaimPairing(context.Background(), "K7P4QX"); err == nil || !strings.Contains(err.Error(), "invalid response") {
+		t.Fatalf("err = %v", err)
 	}
 }

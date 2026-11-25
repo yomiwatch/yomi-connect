@@ -1,9 +1,39 @@
 package protocol
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"strings"
 	"testing"
 )
+
+func TestValidSecretHash(t *testing.T) {
+	sum := sha256.Sum256([]byte("tv secret"))
+	good := base64.RawURLEncoding.EncodeToString(sum[:])
+	if !ValidSecretHash(good) {
+		t.Fatalf("ValidSecretHash(%q) = false", good)
+	}
+	bad := []string{
+		"",
+		good[:42],  // too short
+		good + "A", // too long
+		base64.URLEncoding.EncodeToString(sum[:]),      // padded
+		base64.StdEncoding.EncodeToString(sum[:])[:43], // may contain + or /
+		strings.Repeat("A", 42) + "B",                  // non-zero trailing bits
+		strings.Repeat("A", 42) + "+",                  // standard alphabet
+		strings.Repeat("A", 41) + "\nA",                // newline (decoder would skip it)
+		strings.Repeat("A", 42) + "=",
+		strings.Repeat("A", 42) + "\u00e9",
+	}
+	for _, s := range bad {
+		if s == good {
+			continue
+		}
+		if ValidSecretHash(s) {
+			t.Errorf("ValidSecretHash(%q) = true", s)
+		}
+	}
+}
 
 func TestValidPrivateIPv4(t *testing.T) {
 	tests := map[string]bool{

@@ -25,7 +25,7 @@ func newM() (*Manager, *clock) {
 
 func TestStartPending(t *testing.T) {
 	m, c := newM()
-	code, tok, exp, err := m.Start("p")
+	code, tok, exp, err := m.Start("p", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,26 +39,41 @@ func TestStartPending(t *testing.T) {
 
 func TestClaimThenPoll(t *testing.T) {
 	m, _ := newM()
-	code, tok, _, _ := m.Start("p")
-	if err := m.Claim(code, "https://a.s.yomi.watch"); err != nil {
+	code, tok, _, _ := m.Start("p", "")
+	if _, err := m.Claim(code, "https://a.s.yomi.watch"); err != nil {
 		t.Fatal(err)
 	}
 	if u, err := m.Poll(tok); err != nil || u != "https://a.s.yomi.watch" {
 		t.Fatalf("got %q %v", u, err)
 	}
-	if err := m.Claim(code, "https://b"); err != ErrClaimed {
+	if _, err := m.Claim(code, "https://b"); err != ErrClaimed {
 		t.Fatalf("want ErrClaimed, got %v", err)
+	}
+}
+
+func TestClaimReturnsSecretHash(t *testing.T) {
+	m, _ := newM()
+	code, _, _, _ := m.Start("p", "hash-a")
+	plain, _, _, _ := m.Start("p", "")
+	if h, err := m.Claim(code, "https://a"); err != nil || h != "hash-a" {
+		t.Fatalf("got %q %v", h, err)
+	}
+	if h, err := m.Claim(plain, "https://a"); err != nil || h != "" {
+		t.Fatalf("unbound: got %q %v", h, err)
+	}
+	if h, err := m.Claim(code, "https://b"); err != ErrClaimed || h != "" {
+		t.Fatalf("second claim: got %q %v", h, err)
 	}
 }
 
 func TestClaimUnknownAndExpired(t *testing.T) {
 	m, c := newM()
-	if err := m.Claim("ZZZZZZ", "x"); err != ErrUnknown {
+	if _, err := m.Claim("ZZZZZZ", "x"); err != ErrUnknown {
 		t.Fatalf("got %v", err)
 	}
-	code, tok, _, _ := m.Start("p")
+	code, tok, _, _ := m.Start("p", "")
 	c.add(10*time.Minute + time.Second)
-	if err := m.Claim(code, "x"); err != ErrExpired {
+	if _, err := m.Claim(code, "x"); err != ErrExpired {
 		t.Fatalf("got %v", err)
 	}
 	if _, err := m.Poll(tok); err != ErrExpired {
@@ -79,7 +94,7 @@ func TestPollUnknown(t *testing.T) {
 
 func TestPollWindowAfterSuccess(t *testing.T) {
 	m, c := newM()
-	code, tok, _, _ := m.Start("p")
+	code, tok, _, _ := m.Start("p", "")
 	m.Claim(code, "https://a")
 	c.add(5 * time.Minute)
 	m.Poll(tok)
@@ -95,7 +110,7 @@ func TestPollWindowAfterSuccess(t *testing.T) {
 
 func TestClaimedPastExpiryStillPolls(t *testing.T) {
 	m, c := newM()
-	code, tok, _, _ := m.Start("p")
+	code, tok, _, _ := m.Start("p", "")
 	m.Claim(code, "https://a")
 	c.add(15 * time.Minute)
 	if u, err := m.Poll(tok); err != nil || u != "https://a" {
@@ -113,7 +128,7 @@ func TestConcurrentStartsUnique(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			codes[i], _, _, _ = m.Start("p")
+			codes[i], _, _, _ = m.Start("p", "")
 		}(i)
 	}
 	wg.Wait()
@@ -136,33 +151,33 @@ func TestDefaultMaxPending(t *testing.T) {
 func TestStartFull(t *testing.T) {
 	m, c := newM()
 	m.MaxPending = 2
-	m.Start("p")
-	code, _, _, _ := m.Start("p")
-	if _, _, _, err := m.Start("p"); err != ErrFull {
+	m.Start("p", "")
+	code, _, _, _ := m.Start("p", "")
+	if _, _, _, err := m.Start("p", ""); err != ErrFull {
 		t.Fatalf("third start: %v, expected ErrFull", err)
 	}
 	// A claimed code is no longer pending.
-	if err := m.Claim(code, "https://a"); err != nil {
+	if _, err := m.Claim(code, "https://a"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := m.Start("p"); err != nil {
+	if _, _, _, err := m.Start("p", ""); err != nil {
 		t.Fatalf("after claim: %v", err)
 	}
-	if _, _, _, err := m.Start("p"); err != ErrFull {
+	if _, _, _, err := m.Start("p", ""); err != ErrFull {
 		t.Fatalf("full again: %v", err)
 	}
 	// Expired codes are no longer pending either.
 	c.add(10*time.Minute + time.Second)
-	if _, _, _, err := m.Start("p"); err != nil {
+	if _, _, _, err := m.Start("p", ""); err != nil {
 		t.Fatalf("after expiry: %v", err)
 	}
 }
 
 func TestCleanupDropsOldItems(t *testing.T) {
 	m, c := newM()
-	_, tokA, _, _ := m.Start("p")
+	_, tokA, _, _ := m.Start("p", "")
 	c.add(time.Minute)
-	_, tokB, _, _ := m.Start("p")
+	_, tokB, _, _ := m.Start("p", "")
 	c.add(19*time.Minute + time.Second) // A past retention, B not yet
 	if _, err := m.Poll(tokA); err != ErrUnknown {
 		t.Fatalf("poll A: %v", err)
@@ -189,28 +204,28 @@ func TestCleanupDropsOldItems(t *testing.T) {
 func TestStartPrefixFull(t *testing.T) {
 	m, c := newM()
 	m.MaxPerPrefix = 2
-	m.Start("a")
-	code, _, _, _ := m.Start("a")
-	if _, _, _, err := m.Start("a"); err != ErrPrefixFull {
+	m.Start("a", "")
+	code, _, _, _ := m.Start("a", "")
+	if _, _, _, err := m.Start("a", ""); err != ErrPrefixFull {
 		t.Fatalf("third start for a: %v, expected ErrPrefixFull", err)
 	}
 	// Another prefix has its own budget.
-	if _, _, _, err := m.Start("b"); err != nil {
+	if _, _, _, err := m.Start("b", ""); err != nil {
 		t.Fatalf("start for b: %v", err)
 	}
 	// Claiming frees a slot for the prefix.
-	if err := m.Claim(code, "https://a"); err != nil {
+	if _, err := m.Claim(code, "https://a"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := m.Start("a"); err != nil {
+	if _, _, _, err := m.Start("a", ""); err != nil {
 		t.Fatalf("after claim: %v", err)
 	}
-	if _, _, _, err := m.Start("a"); err != ErrPrefixFull {
+	if _, _, _, err := m.Start("a", ""); err != ErrPrefixFull {
 		t.Fatalf("full again: %v", err)
 	}
 	// Expiry frees all slots.
 	c.add(10*time.Minute + time.Second)
-	if _, _, _, err := m.Start("a"); err != nil {
+	if _, _, _, err := m.Start("a", ""); err != nil {
 		t.Fatalf("after expiry: %v", err)
 	}
 }
@@ -232,7 +247,7 @@ func TestRunningCountsMatch(t *testing.T) {
 	m, c := newM()
 	var codes []string
 	for i := 0; i < 40; i++ {
-		code, _, _, err := m.Start(string(rune('a' + i%3)))
+		code, _, _, err := m.Start(string(rune('a'+i%3)), "")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -134,8 +134,23 @@ func (c *Client) ClearChallenge(ctx context.Context, value string) error {
 // (protocol.CodePairingCodeUnknown), 409 (CodePairingCodeClaimed), 410
 // (CodePairingCodeExpired), 412 (CodeNoAddress: set an address first) or 429
 // (CodeRateLimited: too many attempts).
-func (c *Client) ClaimPairing(ctx context.Context, code string) error {
-	return c.do(ctx, http.MethodPost, "/v1/pair/claim", protocol.ClaimRequest{Code: code}, true, nil)
+//
+// On success it returns the SecretHash the TV sent when it started the
+// pairing; empty if the TV did not bind the code (older TVs) or the service
+// is an older version that answers without a body.
+func (c *Client) ClaimPairing(ctx context.Context, code string) (protocol.ClaimResponse, error) {
+	data, err := c.send(ctx, http.MethodPost, "/v1/pair/claim", protocol.ClaimRequest{Code: code}, true)
+	if err != nil {
+		return protocol.ClaimResponse{}, err
+	}
+	var res protocol.ClaimResponse
+	if len(bytes.TrimSpace(data)) == 0 { // older service: 204 without a body
+		return res, nil
+	}
+	if err := json.Unmarshal(data, &res); err != nil {
+		return protocol.ClaimResponse{}, fmt.Errorf("yomi connect: invalid response: %w", err)
+	}
+	return res, nil
 }
 
 // Config fetches the configuration for servers.
@@ -156,23 +171,39 @@ func (c *Client) serverCall(ctx context.Context, method, what string, body any) 
 
 const maxResponse = 1 << 20
 
+// do sends a request and decodes a successful response into out (if not nil).
 func (c *Client) do(ctx context.Context, method, path string, in any, signed bool, out any) error {
+	data, err := c.send(ctx, method, path, in, signed)
+	if err != nil {
+		return err
+	}
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("yomi connect: invalid response: %w", err)
+		}
+	}
+	return nil
+}
+
+// send sends a request and returns the body of a successful (2xx) response;
+// any other status becomes an *Error.
+func (c *Client) send(ctx context.Context, method, path string, in any, signed bool) ([]byte, error) {
 	if c.err != nil {
-		return c.err
+		return nil, c.err
 	}
 	if signed && c.ID == "" {
-		return errors.New("yomi connect: not registered yet")
+		return nil, errors.New("yomi connect: not registered yet")
 	}
 	var body []byte
 	if in != nil {
 		var err error
 		if body, err = json.Marshal(in); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -189,12 +220,12 @@ func (c *Client) do(ctx context.Context, method, path string, in any, signed boo
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		var er protocol.ErrorResponse
@@ -204,12 +235,7 @@ func (c *Client) do(ctx context.Context, method, path string, in any, signed boo
 		if er.Message == "" {
 			er.Message = http.StatusText(resp.StatusCode)
 		}
-		return &Error{Status: resp.StatusCode, Code: er.Code, Message: er.Message}
+		return nil, &Error{Status: resp.StatusCode, Code: er.Code, Message: er.Message}
 	}
-	if out != nil {
-		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("yomi connect: invalid response: %w", err)
-		}
-	}
-	return nil
+	return data, nil
 }

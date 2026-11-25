@@ -26,6 +26,14 @@ type ChallengeRequest struct {
 	Value string `json:"value"`
 }
 
+// PairStartRequest is the optional body of starting a pairing. SecretHash is
+// base64url (no padding) of SHA-256 of a secret only the TV knows; Connect
+// passes it to the claiming server, which then requires the secret when the
+// TV exchanges the code. Empty: the code is not bound (older TVs).
+type PairStartRequest struct {
+	SecretHash string `json:"secretHash,omitempty"`
+}
+
 // PairStartResponse is the response to starting a pairing.
 type PairStartResponse struct {
 	Code      string    `json:"code"`
@@ -41,6 +49,12 @@ type PairPollResponse struct {
 // ClaimRequest claims a pairing code.
 type ClaimRequest struct {
 	Code string `json:"code"`
+}
+
+// ClaimResponse is the response to claiming a code: the SecretHash the TV
+// sent when it started the pairing, or empty.
+type ClaimResponse struct {
+	SecretHash string `json:"secretHash,omitempty"`
 }
 
 // ConfigResponse contains the configuration for servers.
@@ -100,6 +114,9 @@ const (
 	CodeInvalidChallenge = "invalid_challenge"
 	// CodeTooManyChallenges (409): the maximum number of ACME TXT values is already set.
 	CodeTooManyChallenges = "too_many_challenges"
+	// CodeInvalidSecretHash (400): the secretHash in the body of starting a
+	// pairing is not base64url (no padding) of 32 bytes (see ValidSecretHash).
+	CodeInvalidSecretHash = "invalid_secret_hash"
 	// CodeTooManyPendingCodes (503): too many open pairing codes; try again later.
 	CodeTooManyPendingCodes = "too_many_pending_codes"
 	// CodePairingUnknown (404): unknown poll token (or already fetched and past its window).
