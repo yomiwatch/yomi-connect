@@ -38,11 +38,17 @@ check() {
 }
 
 apt-get update -qq >/dev/null
-apt-get install -y -qq iproute2 openssh-server procps >/dev/null
+apt-get install -y -qq iproute2 openssh-server procps age >/dev/null
 ip addr add "$IP/32" dev lo
 mkdir -p /run/sshd
+ssh-keygen -q -t ed25519 -N '' -C release-ci -f /root/release-ci
+age-keygen -o /root/backup.agekey 2>/dev/null
 
-cat >/root/vps.env <<'EOF'
+cat >/root/vps.env <<EOF
+RELEASE_SIGNING_PUBKEYS="$(cat /root/release-ci.pub)"
+BACKUP_AGE_RECIPIENTS=$(age-keygen -y /root/backup.agekey)
+EOF
+cat >>/root/vps.env <<'EOF'
 ADMIN_USER=alice
 ADMIN_SSH_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJr655MOQI4qusNuXmpu2jZc0s1BmTRJLaqDh0MzCDvQ test-admin"
 DEPLOY_SSH_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDGu5v+kCwogc0AHobHqyNYOB0D0DBT5tZvRzID0TG6C test-deploy"
@@ -98,13 +104,26 @@ check "deploy key is restricted" grep -q '^restrict,command="sudo -n /usr/local/
 check "deploy sudo: only the activate command" bash -c "sudo -l -U deploy | grep -q 'NOPASSWD: /usr/local/sbin/yomi-connect-activate \"\"'"
 check "admin has sudo" bash -c "sudo -l -U alice | grep -q '(ALL : ALL) NOPASSWD: ALL'"
 check "env file is root-only" bash -c "[[ \$(stat -c '%a %U' /etc/yomi-connect/env) == '600 root' ]]"
+check "PowerDNS config has only hashes of the API key and web password" bash -c "! grep -qF '$api_key' /etc/powerdns/pdns.d/yomi.conf && grep -q '^api-key=\\\$scrypt\\\$' /etc/powerdns/pdns.d/yomi.conf && grep -q '^webserver-password=\\\$scrypt\\\$' /etc/powerdns/pdns.d/yomi.conf"
+check "the secrets file has no plaintext API key" bash -c "! grep -qF '$api_key' /etc/yomi-connect/secrets"
+check "web pages need the webserver password" bash -c "[[ \$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/) == 401 ]]"
+check "release signers file" bash -c "[[ \$(stat -c '%a %U' /etc/yomi-connect/release-signers) == '644 root' ]] && grep -q '^release-ci namespaces=\"yomi-connect-release\" ssh-ed25519 ' /etc/yomi-connect/release-signers"
+check "DNS rate limit in ufw's before.rules and before6.rules" bash -c "grep -q 'hashlimit-name yomi-dns-udp' /etc/ufw/before.rules && grep -q 'hashlimit-name yomi-dns6-udp' /etc/ufw/before6.rules"
+check "secondary exempt from the DNS rate limit" grep -q -- '-A yomi-dns-limit -s 127.0.0.1 -j RETURN' /etc/ufw/before.rules
+check "Caddy runtime directory drop-in" grep -qx 'RuntimeDirectory=caddy' /etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf
+check "Caddyfile is valid with the admin socket" caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+check "sshd AllowUsers" bash -c "sshd -T | grep -qx 'allowusers alice' && sshd -T | grep -qx 'allowusers deploy'"
+check "journald retention" grep -qx 'MaxRetentionSec=30day' /etc/systemd/journald.conf.d/50-yomi-retention.conf
+check "no origin warnings for unattended-upgrades" bash -c "! grep -q 'unattended-upgrades will NOT update' /root/run1.log"
 check "fail2ban jail parses" bash -c "fail2ban-client -d 2>/dev/null | grep -q \"'sshd'\""
 check "pdns-server >= 4.9" dpkg --compare-versions "$(dpkg-query -W -f '${Version}' pdns-server)" ge 4.9
 check "apt pins pdns to repo.powerdns.com" bash -c "apt-cache policy pdns-server | grep -A1 '^ \*\*\*' | grep -q repo.powerdns.com"
 check "unattended-upgrades sees the PowerDNS and Caddy origins" bash -c "unattended-upgrade --dry-run -d 2>&1 | grep -i 'allowed origins' | grep -q 'origin=PowerDNS' "
 
 BACKUP_DIR=/var/backups/yomi-connect /usr/local/sbin/yomi-connect-backup >/root/backup.log 2>&1 || cat /root/backup.log
-check "backup of the PowerDNS database" bash -c "gunzip -c /var/backups/yomi-connect/\$(date +%F)/pdns.sqlite3.gz > /tmp/b.db && sqlite3 /tmp/b.db 'select count(*) from records' | grep -q '[1-9]'"
+check "encrypted backup of the PowerDNS database" bash -c "age -d -i /root/backup.agekey /var/backups/yomi-connect/\$(date +%F)/pdns.sqlite3.gz.age | gunzip -c > /tmp/b.db && sqlite3 /tmp/b.db 'select count(*) from records' | grep -q '[1-9]'"
+check "no plaintext backups" bash -c "! find /var/backups/yomi-connect -name '*.gz' -o -name '*.sqlite3' | grep -q ."
+check "backups are root-only" bash -c "[[ \$(stat -c '%a %U' /var/backups/yomi-connect/\$(date +%F)/pdns.sqlite3.gz.age) == '600 root' ]]"
 check "no root-owned files next to the PowerDNS database" bash -c "! find /var/lib/powerdns -user root | grep -q ."
 
 echo "---- second run (idempotency)"

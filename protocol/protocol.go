@@ -61,6 +61,8 @@ type ErrorResponse struct {
 const (
 	// CodeNotFound (404): unknown route.
 	CodeNotFound = "not_found"
+	// CodeMethodNotAllowed (405): the route does not support this method.
+	CodeMethodNotAllowed = "method_not_allowed"
 	// CodeRateLimited (429): too many requests; see the Retry-After header.
 	CodeRateLimited = "rate_limited"
 	// CodeInvalidJSON (400): the request body is not valid JSON.
@@ -78,11 +80,15 @@ const (
 	CodeInvalidSignature = "invalid_signature"
 	// CodeForbidden (403): the signed server id does not match the {id} in the path.
 	CodeForbidden = "forbidden"
-	// CodeInvalidPublicKey (400): the public key is not a base64url Ed25519 key.
+	// CodeInvalidPublicKey (400): the public key is not a base64url Ed25519
+	// key, or it is a small-order (weak) point.
 	CodeInvalidPublicKey = "invalid_public_key"
+	// CodePublicKeyTaken (409): a server with this public key is already
+	// registered; generate a new key pair to register again.
+	CodePublicKeyTaken = "public_key_taken"
 	// CodeInvalidAddressRequest (400): neither or both of LAN address and custom URL given.
 	CodeInvalidAddressRequest = "invalid_address_request"
-	// CodeInvalidCustomURL (400): the custom URL is not acceptable (see ValidCustomURL).
+	// CodeInvalidCustomURL (400): the custom URL is not acceptable (see NormalizeCustomURL).
 	CodeInvalidCustomURL = "invalid_custom_url"
 	// CodeInvalidLANIP (400): the LAN IP is not a private IPv4 address.
 	CodeInvalidLANIP = "invalid_lan_ip"

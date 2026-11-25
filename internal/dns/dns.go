@@ -22,4 +22,8 @@ type Provider interface {
 	SetTXT(ctx context.Context, name, value string) error
 	// DeleteTXT removes only the given TXT value.
 	DeleteTXT(ctx context.Context, name, value string) error
+	// DeleteA removes the A record of name; absent is not an error.
+	DeleteA(ctx context.Context, name string) error
+	// ClearTXT removes all TXT values of name; absent is not an error.
+	ClearTXT(ctx context.Context, name string) error
 }

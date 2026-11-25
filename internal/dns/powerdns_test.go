@@ -427,3 +427,68 @@ func TestPowerDNSConcurrentSetTXT(t *testing.T) {
 		t.Fatalf("TXT = %v (lost update)", got)
 	}
 }
+
+func TestPowerDNSDeleteA(t *testing.T) {
+	f, srv := newFakePDNS(t)
+	f.put(aFQDN, "A", "10.0.0.1")
+	p := newTestPowerDNS(srv.URL)
+	if err := p.DeleteA(context.Background(), aName); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.contents(aFQDN, "A"); got != nil {
+		t.Fatalf("A = %v", got)
+	}
+	last := f.patches[len(f.patches)-1]
+	if len(last) != 1 || last[0].ChangeType != "DELETE" || last[0].Name != aFQDN || last[0].Type != "A" {
+		t.Fatalf("last patch = %+v", last)
+	}
+	// Absent: no change.
+	if err := p.DeleteA(context.Background(), aName); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.patches) != 1 {
+		t.Fatalf("patches = %d", len(f.patches))
+	}
+}
+
+func TestPowerDNSClearTXT(t *testing.T) {
+	f, srv := newFakePDNS(t)
+	f.put(txtFQDN, "TXT", `"a"`, `"b"`)
+	p := newTestPowerDNS(srv.URL)
+	ctx := context.Background()
+	if err := p.ClearTXT(ctx, txtName); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.contents(txtFQDN, "TXT"); got != nil {
+		t.Fatalf("TXT = %v", got)
+	}
+	if f.notifies != 1 {
+		t.Fatalf("notifies = %d", f.notifies)
+	}
+	// Absent: no change, no notify.
+	if err := p.ClearTXT(ctx, txtName); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.patches) != 1 || f.notifies != 1 {
+		t.Fatalf("patches %d, notifies %d", len(f.patches), f.notifies)
+	}
+}
+
+func TestUnquoteTXTDecimalEscapes(t *testing.T) {
+	for in, want := range map[string]string{
+		`"a\065b"`:  "aAb",
+		`"\255"`:    "\xff",
+		`"\256"`:    "256", // out of range: not an escape
+		`"\1x9"`:    "1x9", // not three digits
+		`"\12"`:     "12",  // too short before the quote
+		`"\12x"`:    "12x",
+		`"ab\"cd"`:  `ab"cd`,
+		`"x" "\0"`:  "x0",
+		`unquoted`:  "unquoted",
+		`"\000end"`: "\x00end",
+	} {
+		if got := unquoteTXT(in); got != want {
+			t.Errorf("unquoteTXT(%s) = %q, want %q", in, got, want)
+		}
+	}
+}

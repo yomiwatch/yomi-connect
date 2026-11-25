@@ -37,13 +37,28 @@ PDNS_DB=/var/lib/powerdns/pdns.sqlite3
 PDNS_SCHEMA=/usr/share/pdns-backend-sqlite3/schema/schema.sqlite3.sql
 SSHD_DROPIN=/etc/ssh/sshd_config.d/10-yomi-hardening.conf
 DEPLOY_USER=deploy
+RELEASE_SIGNERS_FILE=$ETC_DIR/release-signers
+BACKUP_RECIPIENTS_FILE=$ETC_DIR/backup-recipients
+SIGNING_NAMESPACE=yomi-connect-release
+CADDY_ADMIN_SOCKET=/run/caddy/admin.sock
+CADDY_DROPIN=/etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf
+JOURNALD_DROPIN=/etc/systemd/journald.conf.d/50-yomi-retention.conf
+UFW_BEGIN="# BEGIN yomi-connect DNS rate limit (managed by setup-vps.sh)"
+UFW_END="# END yomi-connect DNS rate limit"
+# The setup always configures PowerDNS on this VPS; yomi-connect then only
+# talks to 127.0.0.1, which lets its unit deny all other IP traffic.
+DNS_PROVIDER=powerdns
+LISTEN_PORT=8080
 
 NO_SYSTEMD="${YOMI_SETUP_NO_SYSTEMD:-0}"
 ASSUME_YES=0
 WROTE=0
 SSH_HARDENED=0
 GENERATED_TSIG=0
+ENV_CHANGED=0
 SSH_PORTS=22
+DEPLOY_KEYS=()
+SIGNING_KEYS=()
 
 # ---------------------------------------------------------------------------
 # Output helpers
@@ -168,8 +183,35 @@ key_material() {
 	printf '%s %s' "$type" "$blob"
 }
 
+# key_lines <value>: one key per line, leading/trailing blanks and empty
+# lines removed (lists of SSH keys are newline-separated: keys contain spaces).
+key_lines() {
+	local line
+	while IFS= read -r line; do
+		line=${line#"${line%%[![:space:]]*}"}
+		line=${line%"${line##*[![:space:]]}"}
+		[[ -n $line ]] && printf '%s\n' "$line"
+	done <<<"$1"
+}
+
+# signer_principal <key line> <index>: the key's comment when it is a simple
+# name, else signer-<index>.
+signer_principal() {
+	local type blob comment
+	read -r type blob comment <<<"$1"
+	if [[ $comment =~ ^[A-Za-z0-9._@+-]{1,64}$ ]]; then
+		printf '%s' "$comment"
+	else
+		printf 'signer-%s' "$2"
+	fi
+}
+
+AGE_RECIPIENT_RE='^age1[02-9ac-hj-np-z]{58}$'
+
 apply_defaults() {
-	: "${ADMIN_USER:=}" "${ADMIN_SSH_KEY:=}" "${DEPLOY_SSH_KEY:=}"
+	: "${ADMIN_USER:=}" "${ADMIN_SSH_KEY:=}" "${DEPLOY_SSH_KEY:=}" "${DEPLOY_PUBKEYS:=}"
+	: "${RELEASE_SIGNING_PUBKEYS:=}" "${BACKUP_AGE_RECIPIENTS:=}"
+	: "${DNS_RATELIMIT_QPS:=50}"
 	: "${VPS_IPV4:=}" "${VPS_IPV6:=}" "${ACME_EMAIL:=}" "${PSL_TXT:=}" "${TMDB_KEY:=}"
 	: "${ADMIN_SUDO:=nopasswd}"
 	: "${API_HOST:=connect.yomi.watch}"
@@ -187,6 +229,13 @@ apply_defaults() {
 	if [[ -z ${AUTO_REBOOT_TIME+set} ]]; then
 		if [[ -n $SECONDARY_NS ]]; then AUTO_REBOOT_TIME=04:30; else AUTO_REBOOT_TIME=; fi
 	fi
+	# DEPLOY_SSH_KEY (one key, older configs) and DEPLOY_PUBKEYS (one per line)
+	# both feed the deploy user's authorized_keys.
+	local k
+	DEPLOY_KEYS=()
+	while IFS= read -r k; do DEPLOY_KEYS+=("$k"); done < <(key_lines "$DEPLOY_SSH_KEY"$'\n'"$DEPLOY_PUBKEYS")
+	SIGNING_KEYS=()
+	while IFS= read -r k; do SIGNING_KEYS+=("$k"); done < <(key_lines "$RELEASE_SIGNING_PUBKEYS")
 	ZONE=${ZONE%.}
 	NS_HOST=${NS_HOST%.}
 	API_HOST=${API_HOST%.}
@@ -201,7 +250,7 @@ apply_defaults() {
 
 # Checks every setting and reports all problems at once.
 validate_config() {
-	local errors=() x
+	local errors=() x k
 	apply_defaults
 
 	if [[ ! $ADMIN_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
@@ -211,13 +260,52 @@ validate_config() {
 	fi
 	is_ssh_pubkey "$ADMIN_SSH_KEY" || errors+=("ADMIN_SSH_KEY must be one OpenSSH public key line (e.g. the contents of ~/.ssh/id_ed25519.pub)")
 	[[ $ADMIN_SUDO == nopasswd || $ADMIN_SUDO == password ]] || errors+=("ADMIN_SUDO must be 'nopasswd' or 'password'")
-	if [[ -n $DEPLOY_SSH_KEY ]]; then
-		if ! is_ssh_pubkey "$DEPLOY_SSH_KEY"; then
-			errors+=("DEPLOY_SSH_KEY must be one OpenSSH public key line, without options")
-		elif [[ -n $ADMIN_SSH_KEY && $(key_material "$DEPLOY_SSH_KEY") == "$(key_material "$ADMIN_SSH_KEY")" ]]; then
-			errors+=("DEPLOY_SSH_KEY must be a separate key, not ADMIN_SSH_KEY")
-		fi
+	local admin_material="" seen=" " material i
+	[[ -z $ADMIN_SSH_KEY ]] || admin_material=$(key_material "$ADMIN_SSH_KEY")
+	if [[ $DEPLOY_SSH_KEY == *$'\n'* ]]; then
+		errors+=("DEPLOY_SSH_KEY holds one key; put several in DEPLOY_PUBKEYS (one per line)")
 	fi
+	for k in "${DEPLOY_KEYS[@]}"; do
+		if ! is_ssh_pubkey "$k"; then
+			errors+=("DEPLOY_SSH_KEY/DEPLOY_PUBKEYS: '${k:0:40}...' is not an OpenSSH public key line (one per line, without options)")
+			continue
+		fi
+		material=$(key_material "$k")
+		if [[ $material == "$admin_material" ]]; then
+			errors+=("DEPLOY_SSH_KEY/DEPLOY_PUBKEYS must be separate keys, not ADMIN_SSH_KEY")
+		elif [[ $seen == *" ${material#* } "* ]]; then
+			errors+=("DEPLOY_SSH_KEY/DEPLOY_PUBKEYS: the key '${k:0:40}...' is listed twice")
+		fi
+		seen+="${material#* } "
+	done
+	if ((${#SIGNING_KEYS[@]} == 0)); then
+		errors+=("RELEASE_SIGNING_PUBKEYS is required: the public key(s) allowed to sign releases (one per line); without it every deploy is refused (see vps.env.example)")
+	fi
+	local principals=" " principal
+	i=0
+	for k in "${SIGNING_KEYS[@]}"; do
+		i=$((i + 1))
+		if ! is_ssh_pubkey "$k"; then
+			errors+=("RELEASE_SIGNING_PUBKEYS: '${k:0:40}...' is not an OpenSSH public key line (one per line)")
+			continue
+		fi
+		material=$(key_material "$k")
+		if [[ $material == "$admin_material" ]]; then
+			errors+=("RELEASE_SIGNING_PUBKEYS must not contain ADMIN_SSH_KEY: use a separate signing key")
+		elif [[ $seen == *" ${material#* } "* ]]; then
+			errors+=("RELEASE_SIGNING_PUBKEYS: '${k:0:40}...' is also a deploy key or listed twice; signing keys must be separate keys")
+		fi
+		seen+="${material#* } "
+		principal=$(signer_principal "$k" "$i")
+		if [[ $principals == *" $principal "* ]]; then
+			errors+=("RELEASE_SIGNING_PUBKEYS: two keys have the comment '$principal'; give each key its own comment (it names the signer in the logs)")
+		fi
+		principals+="$principal "
+	done
+	for x in $BACKUP_AGE_RECIPIENTS; do
+		[[ $x =~ $AGE_RECIPIENT_RE ]] || errors+=("BACKUP_AGE_RECIPIENTS: '$x' is not an age public key (age1..., from age-keygen)")
+	done
+	[[ $DNS_RATELIMIT_QPS =~ ^[0-9]{1,5}$ ]] || errors+=("DNS_RATELIMIT_QPS must be a number of queries per second per source (0: no limit)")
 
 	if ! is_ipv4 "$VPS_IPV4"; then
 		errors+=("VPS_IPV4 must be an IPv4 address (got '$VPS_IPV4')")
@@ -272,8 +360,14 @@ validate_config() {
 	if [[ -z $SECONDARY_NS ]]; then
 		warn "no SECONDARY_NS configured: $ZONE will have a single name server (works, but add a secondary for redundancy)"
 	fi
-	if [[ -z $DEPLOY_SSH_KEY ]]; then
-		warn "DEPLOY_SSH_KEY is empty: no deploy user, so GitHub Actions cannot deploy yet"
+	if ((${#DEPLOY_KEYS[@]} == 0)); then
+		warn "DEPLOY_SSH_KEY and DEPLOY_PUBKEYS are empty: no deploy user, so GitHub Actions cannot deploy yet"
+	fi
+	if [[ -z $BACKUP_AGE_RECIPIENTS ]]; then
+		warn_backup_encryption
+	fi
+	if [[ $DNS_RATELIMIT_QPS == 0 ]]; then
+		warn "DNS_RATELIMIT_QPS=0: no per-source rate limit on port 53"
 	fi
 	if [[ -n $AXFR_ALLOW_UNSIGNED_IPS ]]; then
 		warn "AXFR_ALLOW_UNSIGNED_IPS lets $AXFR_ALLOW_UNSIGNED_IPS transfer the zone without TSIG; use it only for a secondary that cannot do TSIG"
@@ -283,9 +377,30 @@ validate_config() {
 	fi
 }
 
+warn_backup_encryption() {
+	cat >&2 <<'EOF'
+WARNING: ************************************************************************
+WARNING: BACKUP_AGE_RECIPIENTS is empty: backups are stored UNENCRYPTED. They hold
+WARNING: the TSIG secret and every server record; anyone who gets a copy (an
+WARNING: off-site copy, a leaked disk image) can read them. Strongly recommended:
+WARNING: age-keygen -o yomi-backup.key on your own machine (keep it offline) and
+WARNING: put its public key (age1...) in BACKUP_AGE_RECIPIENTS.
+WARNING: ************************************************************************
+EOF
+}
+
+# file_mode <file>: octal permission bits (GNU stat on the VPS, BSD on a Mac).
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+
 load_config() {
-	local file=$1
+	local file=$1 mode
 	[[ -f $file ]] || die "config file $file not found (copy vps.env.example to vps.env and fill it in)"
+	# vps.env may hold TSIG_SECRET and TMDB_KEY: keep it private.
+	mode=$(file_mode "$file")
+	if [[ $mode =~ ^[0-7]+$ ]] && ((8#$mode & 8#077)); then
+		warn "$file is readable or writable by group/others (mode $mode); changing it to 600"
+		chmod 600 "$file" || warn "could not chmod 600 $file; fix its permissions yourself"
+	fi
 	# shellcheck disable=SC1090
 	source "$file"
 	validate_config || exit 1
@@ -332,26 +447,118 @@ derive_values() {
 	NS_RECORDS="$NS_HOST."
 	local ns
 	for ns in $SECONDARY_NS; do NS_RECORDS+=" ${ns%.}."; done
+	SSH_ALLOW_USERS=$ADMIN_USER
+	((${#DEPLOY_KEYS[@]} == 0)) || SSH_ALLOW_USERS+=" $DEPLOY_USER"
+	if [[ $DNS_PROVIDER == powerdns ]]; then
+		IP_ACCESS=$'# Loopback only: Caddy connects in, yomi-connect calls PowerDNS on 127.0.0.1.\nIPAddressDeny=any\nIPAddressAllow=localhost'
+	else
+		IP_ACCESS="# No IP restriction: the DNS provider's API ($DNS_PROVIDER) is remote."
+	fi
 }
 
 render_pdns_conf() {
-	render_template "$FILES/pdns.conf.tmpl" PDNS_LOCAL_ADDRESS POWERDNS_API_KEY PRIMARY_SETTING \
-		DISABLE_AXFR ALLOW_AXFR_IPS ALSO_NOTIFY SOA_MNAME SOA_RNAME
+	render_template "$FILES/pdns.conf.tmpl" PDNS_LOCAL_ADDRESS POWERDNS_API_KEY_HASH PDNS_WEBSERVER_PASSWORD_HASH \
+		PRIMARY_SETTING DISABLE_AXFR ALLOW_AXFR_IPS ALSO_NOTIFY SOA_MNAME SOA_RNAME
 }
 
-render_caddyfile() { render_template "$FILES/Caddyfile.tmpl" CADDY_EMAIL_LINE API_HOST; }
+render_caddyfile() { render_template "$FILES/Caddyfile.tmpl" CADDY_EMAIL_LINE CADDY_ADMIN_SOCKET API_HOST; }
+
+render_caddy_dropin() {
+	cat <<'EOF'
+# Managed by yomi-connect setup-vps.sh: /run/caddy for Caddy's admin API socket
+# (admin unix//run/caddy/admin.sock in the Caddyfile; no TCP admin port).
+[Service]
+RuntimeDirectory=caddy
+RuntimeDirectoryMode=0750
+EOF
+}
+
+render_journald_dropin() {
+	cat <<'EOF'
+# Managed by yomi-connect setup-vps.sh: keep logs (client IPs) for 30 days at most.
+[Journal]
+MaxRetentionSec=30day
+EOF
+}
+
+render_sshd() { render_template "$FILES/sshd-hardening.conf.tmpl" SSH_ALLOW_USERS; }
+
+render_service() { render_template "$FILES/yomi-connect.service.tmpl" LISTEN_PORT IP_ACCESS; }
+
+render_backup_service() { render_template "$FILES/yomi-connect-backup.service.tmpl" BACKUP_DIR; }
+
+render_release_signers() {
+	local k i=0
+	printf '# Managed by yomi-connect setup-vps.sh (RELEASE_SIGNING_PUBKEYS): keys that may\n'
+	printf '# sign releases (ssh-keygen -Y sign -n %s), checked by yomi-connect-activate.\n' "$SIGNING_NAMESPACE"
+	for k in "${SIGNING_KEYS[@]}"; do
+		i=$((i + 1))
+		printf '%s namespaces="%s" %s\n' "$(signer_principal "$k" "$i")" "$SIGNING_NAMESPACE" "$(key_material "$k")"
+	done
+}
+
+render_backup_recipients() {
+	local r
+	printf '# Managed by yomi-connect setup-vps.sh (BACKUP_AGE_RECIPIENTS)\n'
+	for r in $BACKUP_AGE_RECIPIENTS; do printf '%s\n' "$r"; done
+}
+
+# render_dns_ratelimit <4|6>: the managed block for ufw's before.rules (4) or
+# before6.rules (6), inserted after "# End required lines" so it runs before
+# ufw's own accept rules. Loopback (the watchdog) and the secondaries are
+# exempt; UDP queries and new TCP connections are limited per source address
+# (IPv6: per /64). The hash tables are large so that a spoofed flood cannot
+# fill them (a full table drops packets).
+render_dns_ratelimit() {
+	local fam=$1 x addr mask=32 name=yomi-dns chain=ufw-before-input tcp_rate
+	# before6.rules names its chains ufw6-*.
+	[[ $fam == 6 ]] && mask=64 && name=yomi-dns6 && chain=ufw6-before-input
+	tcp_rate=$((DNS_RATELIMIT_QPS / 5))
+	((tcp_rate >= 2)) || tcp_rate=2
+	echo "$UFW_BEGIN"
+	echo "# DNS_RATELIMIT_QPS=$DNS_RATELIMIT_QPS queries/s per source over UDP, $tcp_rate new TCP connections/s."
+	echo ":yomi-dns-limit - [0:0]"
+	echo "-A $chain ! -i lo -p udp --dport 53 -j yomi-dns-limit"
+	echo "-A $chain ! -i lo -p tcp --dport 53 --syn -j yomi-dns-limit"
+	# shellcheck disable=SC2086 # word splitting of the lists is intended
+	for x in $(printf '%s\n' $SECONDARY_AXFR_IPS $SECONDARY_NOTIFY_IPS $AXFR_ALLOW_UNSIGNED_IPS | sort -u); do
+		addr=${x%/*}
+		if { [[ $fam == 4 ]] && is_ipv4 "$addr"; } || { [[ $fam == 6 ]] && is_ipv6 "$addr"; }; then
+			echo "-A yomi-dns-limit -s $x -j RETURN"
+		fi
+	done
+	local common="-m hashlimit --hashlimit-mode srcip --hashlimit-srcmask $mask --hashlimit-htable-size 65536 --hashlimit-htable-max 262144 --hashlimit-htable-expire 60000"
+	echo "-A yomi-dns-limit -p udp $common --hashlimit-above $DNS_RATELIMIT_QPS/second --hashlimit-burst $((DNS_RATELIMIT_QPS * 2)) --hashlimit-name $name-udp -j DROP"
+	echo "-A yomi-dns-limit -p tcp $common --hashlimit-above $tcp_rate/second --hashlimit-burst $((tcp_rate * 2)) --hashlimit-name $name-tcp -j DROP"
+	echo "$UFW_END"
+}
+
+# with_block <file> <block file>: prints <file> with the managed block (between
+# UFW_BEGIN and UFW_END) replaced by the contents of <block file>, or removed
+# when that is empty. The block goes right after "# End required lines".
+with_block() {
+	awk -v begin="$UFW_BEGIN" -v end="$UFW_END" -v blockfile="$2" '
+		BEGIN { while ((getline line < blockfile) > 0) block = block line "\n" }
+		$0 == begin { skip = 1; next }
+		skip && $0 == end { skip = 0; next }
+		skip { next }
+		{ print }
+		!done && $0 == "# End required lines" { printf "%s", block; done = 1 }
+		END { if (!done) exit 3 }' "$1"
+}
 
 render_unattended() { render_template "$FILES/unattended-upgrades.conf.tmpl" AUTO_REBOOT AUTO_REBOOT_TIME; }
 
 render_env() {
 	cat <<EOF
 # Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
-YOMI_CONNECT_ADDR=127.0.0.1:8080
+# The only copy of the PowerDNS API key (PowerDNS itself has a hash of it).
+YOMI_CONNECT_ADDR=127.0.0.1:$LISTEN_PORT
 YOMI_CONNECT_DB=/var/lib/yomi-connect/yomi-connect.db
 YOMI_CONNECT_ZONE=$ZONE
 YOMI_CONNECT_TRUSTED_PROXIES=127.0.0.1/32,::1/128
 YOMI_CONNECT_ORIGINS=*
-YOMI_DNS=powerdns
+YOMI_DNS=$DNS_PROVIDER
 POWERDNS_URL=http://127.0.0.1:8081
 POWERDNS_API_KEY=$POWERDNS_API_KEY
 POWERDNS_SERVER_ID=localhost
@@ -365,6 +572,7 @@ render_ops_env() {
 YOMI_ZONE=$ZONE
 BACKUP_DIR=$BACKUP_DIR
 BACKUP_KEEP_DAYS=$BACKUP_KEEP_DAYS
+BACKUP_AGE_RECIPIENTS_FILE=$BACKUP_RECIPIENTS_FILE
 EOF
 }
 
@@ -376,8 +584,11 @@ render_deploy_sudoers() {
 }
 
 render_deploy_authorized_keys() {
-	printf '# Managed by yomi-connect setup-vps.sh: this key can only activate a release.\n'
-	printf 'restrict,command="sudo -n /usr/local/sbin/yomi-connect-activate" %s\n' "$DEPLOY_SSH_KEY"
+	local k
+	printf '# Managed by yomi-connect setup-vps.sh: these keys can only activate a signed release.\n'
+	for k in "${DEPLOY_KEYS[@]}"; do
+		printf 'restrict,command="sudo -n /usr/local/sbin/yomi-connect-activate" %s\n' "$k"
+	done
 }
 
 # ---------------------------------------------------------------------------
@@ -386,14 +597,35 @@ render_deploy_authorized_keys() {
 random_token() { head -c 32 /dev/urandom | base64 | tr -d '\n=' | tr '+/' '-_'; }
 random_base64() { head -c 32 /dev/urandom | base64 | tr -d '\n'; }
 
+# shellcheck disable=SC2016 # a regex, not an expansion
+SCRYPT_RE='^\$scrypt\$ln=[0-9]+,p=[0-9]+,r=[0-9]+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$'
+
+# pdns_hash: reads a secret on stdin, prints PowerDNS's salted scrypt hash.
+# setsid: without a controlling terminal pdnsutil reads stdin, not /dev/tty.
+pdns_hash() {
+	local hash
+	hash=$(setsid -w pdnsutil hash-password 2>/dev/null) || die "pdnsutil hash-password failed"
+	[[ $hash =~ $SCRYPT_RE ]] || die "pdnsutil hash-password printed an unexpected hash"
+	printf '%s' "$hash"
+}
+
+sha256_of() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+
+# secret_value <name>: the value stored in the secrets file, or nothing.
+secret_value() { [[ -f $SECRETS_FILE ]] && sed -n "s/^$1=//p" "$SECRETS_FILE" | head -n 1 || true; }
+
+# The PowerDNS API key lives in plaintext only in /etc/yomi-connect/env (for
+# yomi-connect); PowerDNS's config gets its scrypt hash. The secrets file keeps
+# the hashes (plus a sha256 of the key, to notice when it changed) so re-runs
+# write identical files. Older setups kept the key in the secrets file; it is
+# moved to the env file.
 load_secrets() {
 	POWERDNS_API_KEY=""
-	local stored_tsig=""
-	if [[ -f $SECRETS_FILE ]]; then
-		POWERDNS_API_KEY=$(sed -n 's/^POWERDNS_API_KEY=//p' "$SECRETS_FILE")
-		stored_tsig=$(sed -n 's/^TSIG_SECRET=//p' "$SECRETS_FILE")
-	fi
+	[[ -f $ETC_DIR/env ]] && POWERDNS_API_KEY=$(sed -n 's/^POWERDNS_API_KEY=//p' "$ETC_DIR/env" | head -n 1)
+	[[ -n $POWERDNS_API_KEY ]] || POWERDNS_API_KEY=$(secret_value POWERDNS_API_KEY)
 	[[ -n $POWERDNS_API_KEY ]] || POWERDNS_API_KEY=$(random_token)
+	local stored_tsig key_sha
+	stored_tsig=$(secret_value TSIG_SECRET)
 	if [[ -n $SECONDARY_AXFR_IPS && -z $TSIG_SECRET ]]; then
 		if [[ -n $stored_tsig ]]; then
 			TSIG_SECRET=$stored_tsig
@@ -404,11 +636,29 @@ load_secrets() {
 	fi
 	local tsig_to_store=$stored_tsig
 	((GENERATED_TSIG)) && tsig_to_store=$TSIG_SECRET
+
+	key_sha=$(sha256_of "$POWERDNS_API_KEY")
+	POWERDNS_API_KEY_HASH=$(secret_value POWERDNS_API_KEY_HASH)
+	if [[ $(secret_value POWERDNS_API_KEY_SHA256) != "$key_sha" || ! $POWERDNS_API_KEY_HASH =~ $SCRYPT_RE ]]; then
+		POWERDNS_API_KEY_HASH=$(printf '%s\n' "$POWERDNS_API_KEY" | pdns_hash)
+	fi
+	# Protects PowerDNS's own web pages (statistics); only the hash is kept.
+	PDNS_WEBSERVER_PASSWORD_HASH=$(secret_value PDNS_WEBSERVER_PASSWORD_HASH)
+	if [[ ! $PDNS_WEBSERVER_PASSWORD_HASH =~ $SCRYPT_RE ]]; then
+		PDNS_WEBSERVER_PASSWORD_HASH=$(printf '%s\n' "$(random_token)" | pdns_hash)
+	fi
+
 	install -d -m 0700 -o root -g root "$ETC_DIR"
+	# The env file first: it holds the only copy of the API key.
+	write_rendered render_env "$ETC_DIR/env" 0600 root:root
+	ENV_CHANGED=$WROTE
 	local secrets
 	secrets=$({
 		echo "# Generated by setup-vps.sh. Reused on every run; keep this file root-only."
-		echo "POWERDNS_API_KEY=$POWERDNS_API_KEY"
+		echo "# The PowerDNS API key itself is in $ETC_DIR/env."
+		echo "POWERDNS_API_KEY_SHA256=$key_sha"
+		echo "POWERDNS_API_KEY_HASH=$POWERDNS_API_KEY_HASH"
+		echo "PDNS_WEBSERVER_PASSWORD_HASH=$PDNS_WEBSERVER_PASSWORD_HASH"
 		[[ -z $tsig_to_store ]] || echo "TSIG_SECRET=$tsig_to_store"
 	})
 	write_file "$SECRETS_FILE" 0600 root:root <<<"$secrets"
@@ -488,6 +738,8 @@ install_packages() {
 		# Signed requests are rejected with more than 300 s clock skew.
 		base+=(systemd-timesyncd)
 	fi
+	# age encrypts the backups (BACKUP_AGE_RECIPIENTS).
+	[[ -z $BACKUP_AGE_RECIPIENTS ]] || base+=(age)
 	apt_install "${base[@]}"
 
 	install -d -m 0755 /etc/apt/keyrings
@@ -518,6 +770,32 @@ EOF
 	dpkg --compare-versions "$v" ge "$PDNS_MIN_VERSION" ||
 		die "pdns-server $v is installed, yomi-connect needs $PDNS_MIN_VERSION or newer (check /etc/apt/preferences.d/yomi-powerdns and apt-cache policy pdns-server)"
 	info "pdns-server $v, caddy $(dpkg-query -W -f '${Version}' caddy)"
+	check_upgrade_origins
+}
+
+# apt_origin_of <URL part> < `apt-cache policy` output: prints the Origin
+# ("o=" field of the release line) of the first source whose URL contains it.
+apt_origin_of() {
+	awk -v url="$1" '
+		index($0, url) && $NF == "Packages" { want = 1; next }
+		want && $1 == "release" { n = split($2, f, ","); for (i = 1; i <= n; i++) if (f[i] ~ /^o=/) { print substr(f[i], 3); exit } }
+		{ want = 0 }'
+}
+
+# unattended-upgrades only updates packages whose repository Origin matches
+# 52yomi-unattended-upgrades; warn if a repository changed its Origin.
+check_upgrade_origins() {
+	local policy url want got
+	policy=$(apt-cache policy 2>/dev/null) || return 0
+	while read -r url want; do
+		got=$(apt_origin_of "$url" <<<"$policy")
+		if [[ $got != "$want" ]]; then
+			warn "unattended-upgrades will NOT update packages from $url: its Origin is '${got:-unknown}', the config expects '$want' (update files/unattended-upgrades.conf.tmpl; check with: unattended-upgrade --dry-run -d)"
+		fi
+	done <<'EOF'
+repo.powerdns.com/debian PowerDNS
+dl.cloudsmith.io/public/caddy/stable cloudsmith/caddy/stable
+EOF
 }
 
 setup_admin() {
@@ -631,6 +909,10 @@ setup_firewall() {
 	detect_ssh_ports
 	if [[ $NO_SYSTEMD == 1 ]]; then
 		info "(test mode, skipped) ufw: allow ${SSH_PORTS// /,}/tcp 53 80/tcp 443"
+		local backups
+		backups=$(mktemp -d)
+		write_dns_ratelimit "$backups"
+		rm -rf "$backups"
 		return 0
 	fi
 	local p
@@ -647,12 +929,54 @@ setup_firewall() {
 	if [[ -n $VPS_IPV6 ]] && grep -q '^IPV6=no' /etc/default/ufw; then
 		warn "IPV6=no in /etc/default/ufw: IPv6 traffic is not filtered by ufw"
 	fi
+	local backups
+	backups=$(mktemp -d)
+	write_dns_ratelimit "$backups"
+	local enable_rc=0
 	if ufw status | grep -q '^Status: active'; then
-		ufw reload >/dev/null
+		ufw reload >/dev/null || enable_rc=$?
 	else
-		ufw --force enable >/dev/null
+		ufw --force enable >/dev/null || enable_rc=$?
 	fi
+	if ((enable_rc)); then
+		restore_ufw_rules "$backups"
+		die "ufw rejected the rules (DNS rate limit in /etc/ufw/before*.rules?); restored the previous rules. Set DNS_RATELIMIT_QPS=0 to skip the rate limit"
+	fi
+	rm -rf "$backups"
 	info "allowed: SSH (${SSH_PORTS// /, }/tcp), 53/tcp+udp, 80/tcp, 443/tcp+udp; everything else incoming is denied"
+	if [[ $DNS_RATELIMIT_QPS != 0 ]]; then
+		info "DNS rate limit: $DNS_RATELIMIT_QPS queries/s per source (secondaries exempt)"
+	fi
+}
+
+# write_dns_ratelimit <backup dir>: installs (or removes, with
+# DNS_RATELIMIT_QPS=0) the managed block in before.rules and before6.rules,
+# keeping copies of the previous files in <backup dir>.
+write_dns_ratelimit() {
+	local backups=$1 fam file block content
+	for fam in 4 6; do
+		file=/etc/ufw/before.rules
+		[[ $fam == 6 ]] && file=/etc/ufw/before6.rules
+		[[ -f $file ]] || { warn "$file not found; no DNS rate limit for IPv$fam"; continue; }
+		block=$(mktemp)
+		[[ $DNS_RATELIMIT_QPS == 0 ]] || render_dns_ratelimit "$fam" >"$block"
+		if ! content=$(with_block "$file" "$block"); then
+			rm -f "$block"
+			warn "$file has no '# End required lines' marker; no DNS rate limit for IPv$fam"
+			continue
+		fi
+		rm -f "$block"
+		cp -p "$file" "$backups/$fam"
+		write_file "$file" 0640 root:root <<<"$content"
+	done
+}
+
+restore_ufw_rules() {
+	local backups=$1
+	[[ -f $backups/4 ]] && cp -p "$backups/4" /etc/ufw/before.rules
+	[[ -f $backups/6 ]] && cp -p "$backups/6" /etc/ufw/before6.rules
+	rm -rf "$backups"
+	ufw reload >/dev/null 2>&1 || true
 }
 
 # Makes sure the admin can log in with the key before password and root
@@ -667,7 +991,9 @@ harden_ssh() {
 	grep -Eiq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config ||
 		die "/etc/ssh/sshd_config does not include /etc/ssh/sshd_config.d/*.conf; add that line at the top and re-run"
 
-	if [[ -f $SSHD_DROPIN ]] && cmp -s "$FILES/sshd-hardening.conf" "$SSHD_DROPIN"; then
+	local rendered
+	rendered=$(render_sshd)
+	if [[ -f $SSHD_DROPIN ]] && cmp -s <(printf '%s\n' "$rendered") "$SSHD_DROPIN"; then
 		info "already hardened ($SSHD_DROPIN)"
 		SSH_HARDENED=1
 		return 0
@@ -677,8 +1003,9 @@ harden_ssh() {
 		if [[ -t 0 ]]; then
 			cat <<EOF
 
-    Next: password and root login over SSH are switched off. Before that,
-    open a NEW terminal and check that this works (keep this one open):
+    Next: password and root login over SSH are switched off, and only
+    $SSH_ALLOW_USERS may log in (AllowUsers). Before that, open a NEW
+    terminal and check that this works (keep this one open):
 
         $(admin_check_command)
 
@@ -700,7 +1027,7 @@ EOF
 		backup=$(mktemp)
 		cp -p "$SSHD_DROPIN" "$backup"
 	fi
-	write_file "$SSHD_DROPIN" 0644 root:root <"$FILES/sshd-hardening.conf"
+	write_file "$SSHD_DROPIN" 0644 root:root <<<"$rendered"
 	if ! sshd -t; then
 		if [[ -n $backup ]]; then mv -f "$backup" "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
 		die "sshd -t rejected the hardened configuration; restored the previous state, sshd was not reloaded"
@@ -821,13 +1148,31 @@ setup_caddy() {
 		die "generated Caddyfile is invalid"
 	}
 	write_file /etc/caddy/Caddyfile 0644 root:root <"$tmp"
+	local caddyfile_changed=$WROTE
 	rm -f "$tmp"
+	write_rendered render_caddy_dropin "$CADDY_DROPIN" 0644 root:root
+	local dropin_changed=$WROTE
+	((dropin_changed)) && svc daemon-reload
 	svc enable caddy
-	if ((WROTE)); then
+	if ((dropin_changed)); then
+		# The admin API moves to a socket in /run/caddy, which only exists after
+		# a restart; a reload would look for the new socket and fail.
+		svc restart caddy
+	elif ((caddyfile_changed)); then
+		# ExecReload runs `caddy reload`, which reads the admin address
+		# (the socket) from the new Caddyfile.
 		svc reload caddy || svc restart caddy
 	else
 		svc start caddy
 	fi
+	info "Caddy admin API: unix socket $CADDY_ADMIN_SOCKET (no TCP port)"
+}
+
+setup_journald() {
+	step "Journal retention"
+	write_rendered render_journald_dropin "$JOURNALD_DROPIN" 0644 root:root
+	if ((WROTE)); then svc restart systemd-journald; fi
+	info "journal entries older than 30 days are removed (client IPs in the access logs)"
 }
 
 setup_yomi_connect() {
@@ -839,17 +1184,31 @@ setup_yomi_connect() {
 	fi
 	install -d -m 0755 -o root -g root "$APP_DIR" "$APP_DIR/releases"
 	install -d -m 0700 -o root -g root "$ETC_DIR"
-	write_rendered render_env "$ETC_DIR/env" 0600 root:root
-	local env_changed=$WROTE
+	local env_changed=$ENV_CHANGED
 	write_rendered render_ops_env "$ETC_DIR/ops.env" 0644 root:root
+	# Read by yomi-connect-activate before anything is installed.
+	write_rendered render_release_signers "$RELEASE_SIGNERS_FILE" 0644 root:root
+	info "release signers: ${#SIGNING_KEYS[@]} key(s) in $RELEASE_SIGNERS_FILE"
+	if [[ -n $BACKUP_AGE_RECIPIENTS ]]; then
+		write_rendered render_backup_recipients "$BACKUP_RECIPIENTS_FILE" 0644 root:root
+		info "backups are encrypted with age to: $BACKUP_AGE_RECIPIENTS"
+	elif [[ -f $BACKUP_RECIPIENTS_FILE ]]; then
+		rm -f "$BACKUP_RECIPIENTS_FILE"
+		info "removed $BACKUP_RECIPIENTS_FILE (BACKUP_AGE_RECIPIENTS is empty)"
+	fi
+	# The backup unit can only write here (ProtectSystem=strict).
+	install -d -m 0711 -o root -g root "$BACKUP_DIR"
 
 	local s
 	for s in activate backup watchdog; do
 		write_file "/usr/local/sbin/yomi-connect-$s" 0755 root:root <"$SCRIPT_DIR/$s.sh"
 	done
 	local units_changed=0
-	for s in yomi-connect.service yomi-connect-backup.service yomi-connect-backup.timer \
-		yomi-connect-watchdog.service yomi-connect-watchdog.timer; do
+	write_rendered render_service /etc/systemd/system/yomi-connect.service 0644 root:root
+	((WROTE)) && units_changed=1
+	write_rendered render_backup_service /etc/systemd/system/yomi-connect-backup.service 0644 root:root
+	((WROTE)) && units_changed=1
+	for s in yomi-connect-backup.timer yomi-connect-watchdog.service yomi-connect-watchdog.timer; do
 		write_file "/etc/systemd/system/$s" 0644 root:root <"$FILES/$s"
 		((WROTE)) && units_changed=1
 	done
@@ -866,8 +1225,8 @@ setup_yomi_connect() {
 
 setup_deploy_user() {
 	step "Deploy user ($DEPLOY_USER)"
-	if [[ -z $DEPLOY_SSH_KEY ]]; then
-		info "skipped: DEPLOY_SSH_KEY is empty"
+	if ((${#DEPLOY_KEYS[@]} == 0)); then
+		info "skipped: DEPLOY_SSH_KEY and DEPLOY_PUBKEYS are empty"
 		return 0
 	fi
 	if ! id "$DEPLOY_USER" >/dev/null 2>&1; then
@@ -883,7 +1242,7 @@ setup_deploy_user() {
 	install -d -m 0755 -o root -g root "$home/.ssh"
 	write_rendered render_deploy_authorized_keys "$home/.ssh/authorized_keys" 0644 root:root
 	install_sudoers /etc/sudoers.d/yomi-connect-deploy "$(render_deploy_sudoers)"
-	info "the deploy key can only run: sudo /usr/local/sbin/yomi-connect-activate"
+	info "${#DEPLOY_KEYS[@]} deploy key(s); they can only run: sudo /usr/local/sbin/yomi-connect-activate (signed releases only)"
 }
 
 known_hosts_lines() {
@@ -939,24 +1298,30 @@ EOF
 	fi
 	cat <<EOF
 
-3. GitHub (repository Settings):
-    Environments -> New environment "production" (optionally add required reviewers).
-    Environment secrets:
-      VPS_SSH_KEY      contents of the PRIVATE deploy key (~/.ssh/yomi-connect-deploy)
-      VPS_KNOWN_HOSTS  these lines:
+3. GitHub (repository Settings). Restrict both environments to tags v*
+   (Deployment branches and tags) and add required reviewers:
+    Environment "production":
+      VPS_SSH_KEY         contents of the PRIVATE CI deploy key (~/.ssh/yomi-connect-deploy)
+      VPS_KNOWN_HOSTS     these lines:
 EOF
-	known_hosts_lines | sed 's/^/                         /'
+	known_hosts_lines | sed 's/^/                            /'
 	cat <<EOF
+    Environment "release-signing" (a different environment, so a leaked
+    deploy key alone cannot get a binary accepted):
+      RELEASE_SIGNING_KEY contents of the PRIVATE CI signing key
+                          (~/.ssh/yomi-connect-release-ci; its .pub is in RELEASE_SIGNING_PUBKEYS)
     Variables (Actions -> Variables):
-      VPS_HOST         $VPS_IPV4
-      VPS_ARCH         $arch
+      VPS_HOST            $VPS_IPV4
+      VPS_ARCH            $arch
 EOF
-	[[ $port == 22 ]] || printf '      VPS_SSH_PORT     %s\n' "$port"
-	[[ -n $DEPLOY_SSH_KEY ]] || printf '    NOTE: DEPLOY_SSH_KEY is empty, so deploys are not possible yet.\n'
+	[[ $port == 22 ]] || printf '      VPS_SSH_PORT        %s\n' "$port"
+	((${#DEPLOY_KEYS[@]})) || printf '    NOTE: DEPLOY_SSH_KEY/DEPLOY_PUBKEYS are empty, so deploys are not possible yet.\n'
 	cat <<EOF
 
-4. Publish a GitHub release (tag like v1.0.0) to build and deploy. Manual
-   deploy from a checkout: deploy/deploy.sh --host $VPS_IPV4
+4. Publish a GitHub release (tag like v1.0.0) to build, sign and deploy.
+   Manual deploy from a checkout (your own deploy and signing keys): save the
+   host key lines above as ~/.ssh/yomi-connect-known_hosts, then
+     deploy/deploy.sh --host $VPS_IPV4
 
 5. Verify:
     dig +norecurse @$VPS_IPV4 $ZONE SOA        # answer with the aa flag
@@ -968,12 +1333,14 @@ EOF
 		printf '    dig +norecurse @%s %s SOA   # same serial as on %s\n' "${ns%.}" "$ZONE" "$NS_HOST"
 	done
 	cat <<EOF
-    curl -fsS https://$API_HOST/healthz         # after the first release
+    curl -sS -o /dev/null -w '%{http_code}\\n' https://$API_HOST/v1/config   # any HTTP status: TLS works (/healthz is not public)
+    ssh $ADMIN_USER@$VPS_IPV4 curl -fsS 127.0.0.1:$LISTEN_PORT/healthz   # after the first release
     sudo systemctl status yomi-connect pdns caddy
     sudo ufw status verbose && sudo fail2ban-client status sshd
     systemctl list-timers 'yomi-connect-*'
     Then pair a TV from yomi-server with the "Automatic" address option.
 EOF
+	[[ -n $BACKUP_AGE_RECIPIENTS ]] || { echo; warn_backup_encryption; }
 	if ((SSH_HARDENED)); then
 		printf '\nSSH: root and password logins are off; log in as %s with your key.\n' "$ADMIN_USER"
 		printf 'Re-run later as the admin: scp -r deploy %s@%s:yomi-connect-deploy && ssh -t %s@%s sudo bash yomi-connect-deploy/setup-vps.sh\n' \
@@ -1026,6 +1393,7 @@ main() {
 	harden_ssh
 	setup_powerdns
 	setup_caddy
+	setup_journald
 	setup_yomi_connect
 	setup_deploy_user
 	print_summary

@@ -1,16 +1,22 @@
 name: Release
 
 # Builds the linux binary for a published release, attaches it (plus a
-# .sha256) to the release and deploys it to the VPS. Prereleases are built
-# but not deployed; promoting a prerelease to a release ("released") builds
-# and deploys it. Each event fires once per release state:
+# .sha256, a build provenance attestation and an SSH signature .sig) to the
+# release and deploys it to the VPS. Prereleases are built and signed but not
+# deployed; promoting a prerelease to a release ("released") deploys the
+# binary already attached to it. Each event fires once per release state:
 #   published release      -> released
-#   published prerelease   -> prereleased (build only)
-#   prerelease promoted    -> released
+#   published prerelease   -> prereleased (build and sign only)
+#   prerelease promoted    -> released (reuses the attached assets)
+# Release assets are never overwritten: a run fails if an asset with the same
+# name but other content exists.
 #
 # Settings (see README, "Deployment"):
+#   environment "release-signing" with secret RELEASE_SIGNING_KEY (private SSH
+#     key whose public half is in RELEASE_SIGNING_PUBKEYS on the VPS)
 #   environment "production" with secrets VPS_SSH_KEY and VPS_KNOWN_HOSTS
 #   variables VPS_HOST, VPS_ARCH (amd64 or arm64, default amd64), VPS_SSH_PORT (default 22)
+# Both environments should only allow tags v* and have required reviewers.
 
 on:
   release:
@@ -33,6 +39,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }} # the commit the release tag points to
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -51,42 +58,109 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # upload release assets
+      id-token: write # build provenance attestation
+      attestations: write
     outputs:
       asset: ${{ steps.build.outputs.asset }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }} # the commit the release tag points to
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
-      - name: Build
+      - name: Build (or reuse the binary attached to a promoted prerelease)
         id: build
         env:
           ARCH: ${{ vars.VPS_ARCH || 'amd64' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           case "$ARCH" in amd64|arm64) ;; *) echo "::error::VPS_ARCH must be amd64 or arm64"; exit 1 ;; esac
           asset="yomi-connect-$VERSION-linux-$ARCH"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
           mkdir dist
+          assets=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if printf '%s\n' "$assets" | grep -qxF "$asset"; then
+            echo "$asset is already attached to $VERSION (promoted prerelease); reusing it"
+            gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" -D dist -p "$asset" -p "$asset.sha256"
+            (cd dist && sha256sum -c "$asset.sha256")
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath \
             -ldflags "-s -w -X main.version=$VERSION" -o "dist/$asset" ./cmd/yomi-connect
           (cd dist && sha256sum "$asset" > "$asset.sha256")
           cat "dist/$asset.sha256"
-          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        if: ${{ steps.build.outputs.built == 'true' }}
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/${{ steps.build.outputs.asset }}
       - name: Attach to the release
+        if: ${{ steps.build.outputs.built == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           ASSET: ${{ steps.build.outputs.asset }}
-        run: gh release upload "$VERSION" "dist/$ASSET" "dist/$ASSET.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+        # No --clobber: fails if the release already has assets with these names.
+        run: gh release upload "$VERSION" "dist/$ASSET" "dist/$ASSET.sha256" --repo "$GITHUB_REPOSITORY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary
           path: dist/
           retention-days: 7
 
-  deploy:
+  sign:
     needs: build
+    runs-on: ubuntu-latest
+    # A separate environment from "production": the deploy key alone cannot
+    # get a binary accepted by the VPS, and this job never touches the VPS.
+    environment: release-signing
+    permissions:
+      contents: write # upload the .sig release asset
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary
+          path: dist
+      - name: Sign (or reuse the signature attached to a promoted prerelease)
+        env:
+          ASSET: ${{ needs.build.outputs.asset }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          cd dist
+          sha256sum -c "$ASSET.sha256"
+          assets=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if printf '%s\n' "$assets" | grep -qxF "$ASSET.sig"; then
+            echo "$ASSET.sig is already attached to $VERSION; reusing it (the VPS verifies it)"
+            gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" -p "$ASSET.sig"
+            exit 0
+          fi
+          if [ -z "$RELEASE_SIGNING_KEY" ]; then
+            echo "::error::set the RELEASE_SIGNING_KEY secret of the release-signing environment"
+            exit 1
+          fi
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          ssh-keygen -q -Y sign -f "$key" -n yomi-connect-release "$ASSET"
+          # Check the signature against the key's own public half.
+          printf 'ci namespaces="yomi-connect-release" %s\n' "$(ssh-keygen -y -f "$key")" > signers
+          ssh-keygen -Y verify -f signers -I ci -n yomi-connect-release -s "$ASSET.sig" < "$ASSET"
+          rm -f signers
+          gh release upload "$VERSION" "$ASSET.sig" --repo "$GITHUB_REPOSITORY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signature
+          path: dist/*.sig
+          retention-days: 7
+
+  deploy:
+    needs: [build, sign]
     if: ${{ github.event.action == 'released' }}
     runs-on: ubuntu-latest
     environment: production
@@ -94,6 +168,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: binary
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signature
           path: dist
       - name: Deploy to the VPS
         env:
@@ -110,11 +188,12 @@ jobs:
           cd dist
           sha256sum -c "$ASSET.sha256"
           sha=$(cut -d' ' -f1 "$ASSET.sha256")
+          sig=$(base64 -w0 < "$ASSET.sig")
           install -d -m 700 ~/.ssh
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          { printf '%s %s\n' "$VERSION" "$sha"; cat "$ASSET"; } | ssh \
+          { printf '%s %s %s\n' "$VERSION" "$sha" "$sig"; cat "$ASSET"; } | ssh \
             -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
             -o ServerAliveInterval=15 -p "$VPS_SSH_PORT" \

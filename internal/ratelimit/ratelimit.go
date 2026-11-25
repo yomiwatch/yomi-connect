@@ -12,9 +12,21 @@ type window struct {
 	count int
 }
 
+// DefaultMaxKeys is the default maximum number of keys a Limiter tracks.
+const DefaultMaxKeys = 100_000
+
 // Limiter allows at most limit requests per key within a window of per. A
 // window starts at the key's first allowed request. Safe for concurrent use.
+//
+// Memory is bounded: at most MaxKeys keys are tracked. When the map is full
+// (after removing ended windows), the limiter fails closed for new keys:
+// Allow returns false and Exhausted returns true for any key it does not
+// track yet, until windows end. Keys already tracked keep working normally.
 type Limiter struct {
+	// MaxKeys is the maximum number of tracked keys; set it before use.
+	// Zero or less means DefaultMaxKeys.
+	MaxKeys int
+
 	limit int
 	per   time.Duration
 	now   func() time.Time
@@ -45,6 +57,9 @@ func (l *Limiter) Allow(key string) bool {
 	l.sweep(now)
 
 	w, ok := l.windows[key]
+	if !ok && l.full() {
+		return false
+	}
 	if !ok || !now.Before(w.start.Add(l.per)) {
 		w = &window{start: now}
 		l.windows[key] = w
@@ -54,6 +69,15 @@ func (l *Limiter) Allow(key string) bool {
 	}
 	w.count++
 	return true
+}
+
+// full reports whether no new key can be tracked; call with the lock held.
+func (l *Limiter) full() bool {
+	max := l.MaxKeys
+	if max <= 0 {
+		max = DefaultMaxKeys
+	}
+	return len(l.windows) >= max
 }
 
 // sweep removes keys whose window has ended, at most once per second. Must
@@ -72,13 +96,19 @@ func (l *Limiter) sweep(now time.Time) {
 }
 
 // Exhausted reports whether the limit for key has been reached in the
-// current window, without counting a request.
+// current window, without counting a request. A key that cannot be tracked
+// because the limiter is full counts as exhausted (fail closed).
 func (l *Limiter) Exhausted(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	now := l.now()
+	l.sweep(now)
 	w, ok := l.windows[key]
-	if !ok || !l.now().Before(w.start.Add(l.per)) {
+	if !ok {
+		return l.full()
+	}
+	if !now.Before(w.start.Add(l.per)) {
 		return false
 	}
 	return w.count >= l.limit

@@ -13,7 +13,7 @@ set -euo pipefail
 
 ZONE="${YOMI_ZONE:-s.yomi.watch}"
 STATE_DIR="${RUNTIME_DIRECTORY:-/run/yomi-connect-watchdog}"
-ACTIVATE_LOCK="${YOMI_ACTIVATE_LOCK:-/run/lock/yomi-connect-activate.lock}"
+ACTIVATE_LOCK="${YOMI_ACTIVATE_LOCK:-/run/yomi-connect-activate.lock}"
 HEALTH_URL="http://127.0.0.1:8080/healthz"
 THRESHOLD=3
 

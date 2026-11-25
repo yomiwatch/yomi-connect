@@ -1,6 +1,9 @@
 package protocol
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidPrivateIPv4(t *testing.T) {
 	tests := map[string]bool{
@@ -17,9 +20,26 @@ func TestValidPrivateIPv4(t *testing.T) {
 
 func TestValidCustomURL(t *testing.T) {
 	const zone = "s.yomi.watch"
-	ok := []string{"https://media.mydomain.example", "https://media.mydomain.example:8443", "https://media.mydomain.example/"}
+	ok := []string{"https://media.mydomain.example", "https://media.mydomain.example:8443", "https://media.mydomain.example/",
+		"https://192.168.1.5:8443", "https://[2001:db8::1]:8443", "https://xn--bcher-kva.example"}
 	bad := []string{"http://media.mydomain.example", "https://x.nl/path", "https://abc.s.yomi.watch", "https://s.yomi.watch",
-		"https://abc.s.yomi.watch.", "https://s.yomi.watch.", "https://ABC.S.YOMI.WATCH", "https://.", "https://user@x.nl", "https://x.nl?a=1", "https://x.nl#f", "", "https://"}
+		"https://abc.s.yomi.watch.", "https://s.yomi.watch.", "https://ABC.S.YOMI.WATCH", "https://.", "https://user@x.nl", "https://x.nl?a=1", "https://x.nl#f", "", "https://",
+		// Non-ASCII dots and letters that IDNA would map onto the zone
+		// (U+FF0E fullwidth full stop, U+3002 ideographic full stop, U+FF41
+		// fullwidth a).
+		"https://abc.s.yomi\uff0ewatch", "https://abc.s.yomi\u3002watch", "https://abc\uff0es\uff0eyomi\uff0ewatch", "https://\uff41bc.s.yomi.watch",
+		"https://b\u00fccher.example", "https://abc.s.yomi%2Ewatch", "https://x.nl%2F",
+		// Ports.
+		"https://x.nl:", "https://x.nl:99999", "https://x.nl:0", "https://x.nl:65536", "https://x.nl:+1", "https://x.nl:8a", "https://[2001:db8::1]:",
+		// This machine.
+		"https://localhost", "https://LOCALHOST.", "https://a.localhost:8443", "https://127.0.0.1", "https://127.1.2.3:8443", "https://[::1]",
+		"https://0.0.0.0", "https://[::]", "https://[::ffff:127.0.0.1]",
+		// Numeric last labels that browsers treat as IPv4.
+		"https://127.1", "https://2130706433", "https://0x7f.1", "https://0x7f000001",
+		// Malformed names.
+		"https://-x.nl", "https://x-.nl", "https://x..nl", "https://x_y.nl", "https://" + strings.Repeat("a", 64) + ".nl", "https://[fe80::1%25eth0]",
+		"https:x.nl", "https://x.nl/%2e",
+	}
 	for _, u := range ok {
 		if err := ValidCustomURL(u, zone); err != nil {
 			t.Errorf("ValidCustomURL(%q) = %v, want nil", u, err)
@@ -28,6 +48,22 @@ func TestValidCustomURL(t *testing.T) {
 	for _, u := range bad {
 		if err := ValidCustomURL(u, zone); err == nil {
 			t.Errorf("ValidCustomURL(%q) = nil, want error", u)
+		}
+	}
+}
+
+func TestNormalizeCustomURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://Media.MyDomain.Example":       "https://media.mydomain.example",
+		"https://media.mydomain.example./":     "https://media.mydomain.example",
+		"https://media.mydomain.example:08443": "https://media.mydomain.example:8443",
+		"https://192.168.1.5:8443/":            "https://192.168.1.5:8443",
+		"https://[2001:DB8::1]:8443":           "https://[2001:db8::1]:8443",
+		"https://[2001:db8::1]":                "https://[2001:db8::1]",
+	} {
+		got, err := NormalizeCustomURL(in, "s.yomi.watch")
+		if err != nil || got != want {
+			t.Errorf("NormalizeCustomURL(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
 }

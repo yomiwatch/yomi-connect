@@ -16,7 +16,9 @@ const (
 
 	// DefaultMaxPending is the default maximum number of pending codes.
 	DefaultMaxPending = 10000
-	cleanupEvery      = time.Second // clean up at most this often
+	// DefaultMaxPerPrefix is the default maximum number of pending codes
+	// per requester prefix (IPv4 address or IPv6 /48).
+	DefaultMaxPerPrefix = 20
 )
 
 var (
@@ -25,32 +27,54 @@ var (
 	ErrClaimed = errors.New("pairing: already claimed")
 	ErrPending = errors.New("pairing: not claimed yet")
 	ErrFull    = errors.New("pairing: too many pending codes")
+	// ErrPrefixFull means the requester's prefix already has MaxPerPrefix
+	// pending codes.
+	ErrPrefixFull = errors.New("pairing: too many pending codes for this requester")
 )
 
 type item struct {
 	code, token string
+	prefix      string
 	expires     time.Time
 	serverURL   string
 	claimed     bool
+	pending     bool      // counted in pendingN and perPrefix
 	polledAt    time.Time // zero until the first successful poll
 }
 
 // Manager manages pairing codes; safe for concurrent use.
+//
+// Pending (unclaimed, unexpired) codes are counted as they come and go, so
+// the caps cost O(1): every code has the same validity, so creation order is
+// expiry order and a queue suffices to notice expiry and drop old items.
 type Manager struct {
-	// MaxPending is the maximum number of pending (unclaimed, unexpired)
-	// codes; beyond that Start returns ErrFull. Set it before use.
+	// MaxPending is the maximum number of pending codes; beyond that Start
+	// returns ErrFull. Set it before use.
 	MaxPending int
+	// MaxPerPrefix is the maximum number of pending codes per prefix (see
+	// Start); beyond that Start returns ErrPrefixFull. Set it before use.
+	MaxPerPrefix int
 
-	mu          sync.Mutex
-	now         func() time.Time
-	byCode      map[string]*item
-	byToken     map[string]*item
-	lastCleanup time.Time
+	mu        sync.Mutex
+	now       func() time.Time
+	byCode    map[string]*item
+	byToken   map[string]*item
+	queue     []*item // in creation (= expiry) order
+	expired   int     // queue[:expired] are past their expiry and no longer pending
+	pendingN  int
+	perPrefix map[string]int
 }
 
 // New creates a Manager that uses now as its clock.
 func New(now func() time.Time) *Manager {
-	return &Manager{MaxPending: DefaultMaxPending, now: now, byCode: map[string]*item{}, byToken: map[string]*item{}}
+	return &Manager{
+		MaxPending:   DefaultMaxPending,
+		MaxPerPrefix: DefaultMaxPerPrefix,
+		now:          now,
+		byCode:       map[string]*item{},
+		byToken:      map[string]*item{},
+		perPrefix:    map[string]int{},
+	}
 }
 
 // gone reports whether an item no longer exists (past its poll window or retention).
@@ -61,47 +85,66 @@ func gone(it *item, now time.Time) bool {
 	return now.After(it.expires.Add(retention))
 }
 
+// drop removes it from the lookup maps (only where they still point to it:
+// a later item may reuse the code).
 func (m *Manager) drop(it *item) {
-	delete(m.byToken, it.token)
-	delete(m.byCode, it.code)
+	if m.byToken[it.token] == it {
+		delete(m.byToken, it.token)
+	}
+	if m.byCode[it.code] == it {
+		delete(m.byCode, it.code)
+	}
 }
 
-// cleanup removes expired items, at most once per second; call with m.mu
-// held. The lookup functions check gone themselves, so the outcome does not
-// depend on cleanup.
-func (m *Manager) cleanup(now time.Time) {
-	if d := now.Sub(m.lastCleanup); !m.lastCleanup.IsZero() && d >= 0 && d < cleanupEvery {
+// unpend stops counting it as pending; call with m.mu held.
+func (m *Manager) unpend(it *item) {
+	if !it.pending {
 		return
 	}
-	m.lastCleanup = now
-	for _, it := range m.byToken {
-		if gone(it, now) {
-			m.drop(it)
-		}
+	it.pending = false
+	m.pendingN--
+	if n := m.perPrefix[it.prefix] - 1; n > 0 {
+		m.perPrefix[it.prefix] = n
+	} else {
+		delete(m.perPrefix, it.prefix)
 	}
 }
 
-// pending counts the pending codes; call with m.mu held.
-func (m *Manager) pending(now time.Time) int {
+// advance stops counting expired codes as pending and drops items past
+// their retention, from the front of the queue; call with m.mu held. Each
+// item is handled once, so the cost is amortized O(1). Items polled earlier
+// are dropped by the lookups (gone) or here at the latest.
+func (m *Manager) advance(now time.Time) {
+	for m.expired < len(m.queue) && now.After(m.queue[m.expired].expires) {
+		m.unpend(m.queue[m.expired])
+		m.expired++
+	}
 	n := 0
-	for _, it := range m.byToken {
-		if !it.claimed && !now.After(it.expires) {
-			n++
-		}
+	for n < m.expired && now.After(m.queue[n].expires.Add(retention)) {
+		m.drop(m.queue[n])
+		n++
 	}
-	return n
+	if n > 0 {
+		clear(m.queue[:n])
+		m.queue = m.queue[n:]
+		m.expired -= n
+	}
 }
 
-// Start returns a new, unique code with a secret pollToken, or ErrFull if
-// MaxPending codes are already pending.
-func (m *Manager) Start() (code, pollToken string, expires time.Time, err error) {
+// Start returns a new, unique code with a secret pollToken. prefix
+// identifies the requester (e.g. the IPv4 address or the IPv6 /48). It
+// returns ErrFull if MaxPending codes are pending, or ErrPrefixFull if
+// MaxPerPrefix codes are pending for prefix.
+func (m *Manager) Start(prefix string) (code, pollToken string, expires time.Time, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	m.cleanup(now)
-	// Only count if it could be full at all.
-	if len(m.byToken) >= m.MaxPending && m.pending(now) >= m.MaxPending {
+	m.advance(now)
+	if m.pendingN >= m.MaxPending {
 		return "", "", time.Time{}, ErrFull
+	}
+	if m.perPrefix[prefix] >= m.MaxPerPrefix {
+		return "", "", time.Time{}, ErrPrefixFull
 	}
 	for {
 		code = ids.NewCode()
@@ -116,9 +159,12 @@ func (m *Manager) Start() (code, pollToken string, expires time.Time, err error)
 		}
 	}
 	expires = now.Add(validity)
-	it := &item{code: code, token: pollToken, expires: expires}
+	it := &item{code: code, token: pollToken, prefix: prefix, expires: expires, pending: true}
 	m.byCode[code] = it
 	m.byToken[pollToken] = it
+	m.queue = append(m.queue, it)
+	m.pendingN++
+	m.perPrefix[prefix]++
 	return code, pollToken, expires, nil
 }
 
@@ -127,7 +173,7 @@ func (m *Manager) Claim(code, serverURL string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	m.cleanup(now)
+	m.advance(now)
 	it, ok := m.byCode[code]
 	if ok && gone(it, now) {
 		m.drop(it)
@@ -144,6 +190,7 @@ func (m *Manager) Claim(code, serverURL string) error {
 	}
 	it.claimed = true
 	it.serverURL = serverURL
+	m.unpend(it)
 	return nil
 }
 
@@ -152,7 +199,7 @@ func (m *Manager) Poll(pollToken string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	m.cleanup(now)
+	m.advance(now)
 	it, ok := m.byToken[pollToken]
 	if ok && gone(it, now) {
 		m.drop(it)

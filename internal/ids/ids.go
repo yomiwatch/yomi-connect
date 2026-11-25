@@ -4,6 +4,7 @@ package ids
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"strings"
 )
 
 const (
@@ -29,8 +30,25 @@ func pick(alphabet string, n int) string {
 	return string(out)
 }
 
+// serverIDLen is the length of a server id.
+const serverIDLen = 10
+
 // NewServerID returns a 10-character id.
-func NewServerID() string { return pick(serverAlphabet, 10) }
+func NewServerID() string { return pick(serverAlphabet, serverIDLen) }
+
+// ValidServerID reports whether s has the shape of a server id made by
+// NewServerID (10 characters from the server alphabet).
+func ValidServerID(s string) bool {
+	if len(s) != serverIDLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if strings.IndexByte(serverAlphabet, s[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
 
 // NewCode returns a 6-character pairing code.
 func NewCode() string { return pick(codeAlphabet, 6) }

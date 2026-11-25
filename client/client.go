@@ -45,19 +45,53 @@ type Client struct {
 	Now func() time.Time
 
 	base string
+	err  error // set by New for an unacceptable baseURL; returned by every call
 	priv ed25519.PrivateKey
 	http *http.Client
 }
 
-// New creates a Client. id is "" before registration.
+// New creates a Client. id is "" before registration. baseURL must be an
+// https URL; plain http is only accepted for localhost, 127.0.0.1 and [::1]
+// (tests and local development). For any other URL the Client is unusable:
+// every call returns an error.
 func New(baseURL string, priv ed25519.PrivateKey, id string) *Client {
 	return &Client{
 		ID:   id,
 		Now:  time.Now,
 		base: strings.TrimRight(baseURL, "/"),
+		err:  checkBaseURL(baseURL),
 		priv: priv,
-		http: &http.Client{Timeout: 10 * time.Second},
+		http: &http.Client{
+			Timeout: 10 * time.Second,
+			// A redirect could move a signed request to plain http or to
+			// another host; the service never redirects.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("yomi connect: redirects are not followed")
+			},
+		},
 	}
+}
+
+// Err reports whether the Client is usable: it returns the error every call
+// would return because of an unacceptable base URL, or nil.
+func (c *Client) Err() error { return c.err }
+
+// checkBaseURL accepts https URLs, and http only for loopback hosts.
+func checkBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("yomi connect: invalid base URL %q", raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		switch u.Hostname() {
+		case "localhost", "127.0.0.1", "::1":
+			return nil
+		}
+	}
+	return fmt.Errorf("yomi connect: base URL must use https: %q", raw)
 }
 
 // Register registers the public key and sets c.ID.
@@ -123,6 +157,9 @@ func (c *Client) serverCall(ctx context.Context, method, what string, body any) 
 const maxResponse = 1 << 20
 
 func (c *Client) do(ctx context.Context, method, path string, in any, signed bool, out any) error {
+	if c.err != nil {
+		return c.err
+	}
 	if signed && c.ID == "" {
 		return errors.New("yomi connect: not registered yet")
 	}

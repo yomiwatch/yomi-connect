@@ -1,6 +1,9 @@
 # Managed by yomi-connect setup-vps.sh; changes are overwritten on re-run.
 {
 	@CADDY_EMAIL_LINE@
+	# Admin API on a unix socket in /run/caddy (0750, caddy only) instead of
+	# localhost:2019, where any local process could change the config.
+	admin unix/@CADDY_ADMIN_SOCKET@
 }
 
 @API_HOST@ {
@@ -19,13 +22,18 @@
 	log {
 		format json
 	}
-	# The TV polls GET /v1/pair/{token}; the token is a bearer secret for the
-	# pairing result, so those requests are not logged.
-	@pair_poll {
-		method GET
-		path_regexp ^/v1/pair/[^/]+$
+	# /v1/pair/{token} (GET polls and OPTIONS preflights): the token is a
+	# bearer secret for the pairing result, so these requests are never
+	# logged, whatever the method. POST /v1/pair/claim is logged.
+	@pair_token {
+		path /v1/pair/*
+		not path /v1/pair/claim
 	}
-	log_skip @pair_poll
+	log_skip @pair_token
+
+	# Health checks are local only (the watchdog and yomi-connect-activate
+	# use 127.0.0.1:8080 directly).
+	respond /healthz 404
 
 	reverse_proxy 127.0.0.1:8080
 }

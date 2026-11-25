@@ -56,6 +56,20 @@ func (m *Memory) DeleteTXT(_ context.Context, name, value string) error {
 	return nil
 }
 
+func (m *Memory) DeleteA(_ context.Context, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.a, name)
+	return nil
+}
+
+func (m *Memory) ClearTXT(_ context.Context, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.txt, name)
+	return nil
+}
+
 // A returns the A record for name, or "".
 func (m *Memory) A(name string) string {
 	m.mu.Lock()

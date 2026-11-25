@@ -2,3 +2,9 @@
 .superpowers
 *.db
 *.db-*
+/yomi-connect
+# Local configuration with secrets (deploy/vps.env etc.); the example is kept.
+*.env
+**/*.env
+!deploy/vps.env.example
+deploy/known_hosts*

@@ -49,3 +49,16 @@ func TestNewToken(t *testing.T) {
 		t.Fatalf("bad token %q: %v", a, err)
 	}
 }
+
+func TestValidServerID(t *testing.T) {
+	for range 100 {
+		if id := NewServerID(); !ValidServerID(id) {
+			t.Fatalf("ValidServerID(%q) = false", id)
+		}
+	}
+	for _, s := range []string{"", "abc234def", "abc234defgh", "ABC234DEFG", "abc234defl", "abc234def0", "abc234def\n", "abc234défg"} {
+		if ValidServerID(s) {
+			t.Errorf("ValidServerID(%q) = true", s)
+		}
+	}
+}

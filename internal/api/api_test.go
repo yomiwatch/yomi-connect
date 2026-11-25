@@ -6,9 +6,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	mrand "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -48,6 +50,7 @@ func (c *clock) Add(d time.Duration) {
 type env struct {
 	srv   *httptest.Server
 	h     http.Handler
+	svc   *api.Service
 	st    *store.Store
 	mem   *dns.Memory
 	clock *clock
@@ -84,7 +87,7 @@ func newEnvFull(t *testing.T, d dns.Provider, mod func(*api.Config), pmod func(*
 	h := api.New(cfg, st, d, pm)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	e := &env{srv: srv, h: h, st: st, clock: clk}
+	e := &env{srv: srv, h: h, svc: h, st: st, clock: clk}
 	if m, ok := d.(*dns.Memory); ok {
 		e.mem = m
 	}
@@ -217,6 +220,8 @@ type failingDNS struct{}
 func (failingDNS) SetA(context.Context, string, string) error      { return errors.New("broken") }
 func (failingDNS) SetTXT(context.Context, string, string) error    { return errors.New("broken") }
 func (failingDNS) DeleteTXT(context.Context, string, string) error { return errors.New("broken") }
+func (failingDNS) DeleteA(context.Context, string) error           { return errors.New("broken") }
+func (failingDNS) ClearTXT(context.Context, string) error          { return errors.New("broken") }
 
 func TestSetAddressDNSFailure(t *testing.T) {
 	e := newEnvWith(t, failingDNS{})
@@ -637,7 +642,7 @@ func (e *env) newServerKey(t *testing.T) (*client.Client, ed25519.PrivateKey) {
 	t.Helper()
 	priv := newKey(t)
 	id := ids.NewServerID()
-	if err := e.st.CreateServer(ctx, id, priv.Public().(ed25519.PublicKey)); err != nil {
+	if err := e.st.CreateServer(ctx, id, priv.Public().(ed25519.PublicKey), e.clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	c := client.New(e.srv.URL, priv, id)
@@ -1094,4 +1099,635 @@ func TestDNSFailureIsLogged(t *testing.T) {
 	if strings.Join(ops, ",") != "set-a,set-txt,delete-txt" {
 		t.Fatalf("ops = %v", ops)
 	}
+}
+
+// serve sends a request straight to the handler from xff (via the trusted
+// loopback proxy) and returns the recorder.
+func serve(h http.Handler, method, path, xff string, body []byte, hdr map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:5000"
+	if xff != "" {
+		req.Header.Set("X-Forwarded-For", xff)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func errorCode(rec *httptest.ResponseRecorder) string {
+	var er protocol.ErrorResponse
+	json.Unmarshal(rec.Body.Bytes(), &er)
+	return er.Code
+}
+
+func pairFrom(e *env, ip string) int { return serve(e.h, "POST", "/v1/pair", ip, nil, nil).Code }
+
+func TestPairStartPendingPerPrefix(t *testing.T) {
+	e := newEnv(t)
+	// 20 pending codes per /48, even from different /64s (each within its
+	// own 30/h).
+	for i := 0; i < 20; i++ {
+		if st := pairFrom(e, "2001:db8:1:"+strconv.Itoa(i)+"::1"); st != 201 {
+			t.Fatalf("start %d: %d", i+1, st)
+		}
+	}
+	rec := serve(e.h, "POST", "/v1/pair", "2001:db8:1:ff::1", nil, nil)
+	if rec.Code != 429 || errorCode(rec) != protocol.CodeRateLimited || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("21st in the /48: %d %s", rec.Code, errorCode(rec))
+	}
+	if st := pairFrom(e, "2001:db8:2::1"); st != 201 {
+		t.Fatalf("other /48: %d", st)
+	}
+	// IPv4: per address.
+	for i := 0; i < 20; i++ {
+		if st := pairFrom(e, "203.0.113.7"); st != 201 {
+			t.Fatalf("v4 start %d: %d", i+1, st)
+		}
+	}
+	if st := pairFrom(e, "203.0.113.7"); st != 429 {
+		t.Fatalf("21st v4: %d", st)
+	}
+	if st := pairFrom(e, "203.0.113.8"); st != 201 {
+		t.Fatalf("other v4: %d", st)
+	}
+	// Expired codes no longer count.
+	e.clock.Add(11 * time.Minute)
+	if st := pairFrom(e, "2001:db8:1:ff::1"); st != 201 {
+		t.Fatalf("after expiry: %d", st)
+	}
+}
+
+func TestPairStartPer48Limit(t *testing.T) {
+	e := newEnvFull(t, dns.NewMemory(), nil, func(m *pairing.Manager) { m.MaxPerPrefix = 1000 })
+	for i := 0; i < 300; i++ {
+		ip := "2001:db8:1:" + strconv.FormatInt(int64(i/25), 16) + "::" + strconv.Itoa(i%25+1) // 25 per /64
+		if st := pairFrom(e, ip); st != 201 {
+			t.Fatalf("start %d: %d", i+1, st)
+		}
+	}
+	if st := pairFrom(e, "2001:db8:1:ffff::1"); st != 429 {
+		t.Fatalf("301st in the /48: %d", st)
+	}
+	if st := pairFrom(e, "2001:db8:2::1"); st != 201 {
+		t.Fatalf("other /48: %d", st)
+	}
+	// The per-/64 limit still applies on its own.
+	for i := 0; i < 30; i++ {
+		if st := pairFrom(e, "2001:db8:3::1"); st != 201 {
+			t.Fatalf("v6 /64 start %d: %d", i+1, st)
+		}
+	}
+	if st := pairFrom(e, "2001:db8:3::2"); st != 429 {
+		t.Fatalf("31st in the /64: %d", st)
+	}
+}
+
+func TestPairStartWithoutContentType(t *testing.T) {
+	e := newEnv(t)
+	// The TV app sends a bare POST; no JSON content type is required.
+	if rec := serve(e.h, "POST", "/v1/pair", "", nil, nil); rec.Code != 201 {
+		t.Fatalf("bare POST: %d", rec.Code)
+	}
+	if rec := serve(e.h, "POST", "/v1/pair", "", []byte("x"), map[string]string{"Content-Type": "text/plain"}); rec.Code != 201 {
+		t.Fatalf("text/plain POST: %d", rec.Code)
+	}
+}
+
+// newClaimerAt is newClaimer for a server registered at createdAt.
+func (e *env) newClaimerAt(t *testing.T, createdAt time.Time) claimer {
+	t.Helper()
+	priv := newKey(t)
+	id := ids.NewServerID()
+	if err := e.st.CreateServer(ctx, id, priv.Public().(ed25519.PublicKey), createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetAddress(ctx, id, "192.168.2.6", 8443, ""); err != nil {
+		t.Fatal(err)
+	}
+	return claimer{e: e, id: id, priv: priv}
+}
+
+func TestGlobalFailedClaimPools(t *testing.T) {
+	e := newEnvCfg(t, dns.NewMemory(), func(c *api.Config) {
+		c.MaxFailedClaims = 2
+		c.MaxEstablishedFailedClaims = 3
+	})
+	aged := e.clock.Now().Add(-25 * time.Hour)
+	old := e.newClaimerAt(t, aged)
+	young := e.newClaimerAt(t, e.clock.Now().Add(-23*time.Hour))
+	// Fresh registrations use up the new pool.
+	for i := 0; i < 2; i++ {
+		if st := e.newClaimer(t).claim("AAAAAA", "203.0.113."+strconv.Itoa(i+1)); st != 404 {
+			t.Fatalf("new server failed claim %d: %d", i+1, st)
+		}
+	}
+	ps := startPair(t, e)
+	if st := young.claim(ps.Code, "198.51.100.1"); st != 429 {
+		t.Fatalf("new server (23h) with the new pool exhausted: %d, expected 429", st)
+	}
+	// Established servers still claim while the new pool is exhausted.
+	if st := old.claim(ps.Code, "198.51.100.2"); st != 204 {
+		t.Fatalf("established server with the new pool exhausted: %d, expected 204", st)
+	}
+	// Established servers on other IPs use up their own pool ...
+	for i := 0; i < 3; i++ {
+		if st := e.newClaimerAt(t, aged).claim("AAAAAA", "192.0.2."+strconv.Itoa(i+1)); st != 404 {
+			t.Fatalf("established failed claim %d: %d", i+1, st)
+		}
+	}
+	// ... after which established servers are blocked, even with a valid code.
+	ps = startPair(t, e)
+	if st := old.claim(ps.Code, "198.51.100.3"); st != 429 {
+		t.Fatalf("established server with its pool exhausted: %d, expected 429", st)
+	}
+	// After the window the new pool is free again, and the established
+	// pool does not affect new servers.
+	e.clock.Add(61 * time.Minute)
+	for i := 0; i < 3; i++ {
+		if st := e.newClaimerAt(t, e.clock.Now().Add(-25*time.Hour)).claim("AAAAAA", "192.0.2."+strconv.Itoa(i+10)); st != 404 {
+			t.Fatalf("established failed claim %d (new window): %d", i+1, st)
+		}
+	}
+	ps = startPair(t, e)
+	if st := e.newClaimer(t).claim(ps.Code, "198.51.100.4"); st != 204 {
+		t.Fatalf("new server with the established pool exhausted: %d, expected 204", st)
+	}
+	if st := old.claim("AAAAAA", "198.51.100.5"); st != 429 {
+		t.Fatalf("established pool not exhausted: %d", st)
+	}
+}
+
+func TestEstablishedPoolDefaultsToMaxFailedClaims(t *testing.T) {
+	e := newEnvCfg(t, dns.NewMemory(), func(c *api.Config) { c.MaxFailedClaims = 2 })
+	aged := e.clock.Now().Add(-25 * time.Hour)
+	for i := 0; i < 2; i++ {
+		if st := e.newClaimerAt(t, aged).claim("AAAAAA", "192.0.2."+strconv.Itoa(i+1)); st != 404 {
+			t.Fatalf("established failed claim %d: %d", i+1, st)
+		}
+	}
+	if st := e.newClaimerAt(t, aged).claim("AAAAAA", "192.0.2.9"); st != 429 {
+		t.Fatalf("third established failed claim: %d", st)
+	}
+}
+
+func TestConfigRateLimit(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	for i := 0; i < 30; i++ {
+		if _, err := c.Config(ctx); err != nil {
+			t.Fatalf("config %d: %v", i+1, err)
+		}
+	}
+	_, err := c.Config(ctx)
+	wantError(t, err, 429, protocol.CodeRateLimited)
+	// Per IP: 60 per hour across servers (31 used by c so far).
+	for i := 0; i < 29; i++ {
+		if _, err := e.newServerClient(t).Config(ctx); err != nil {
+			t.Fatalf("other server %d: %v", i+1, err)
+		}
+	}
+	_, err = e.newServerClient(t).Config(ctx)
+	wantError(t, err, 429, protocol.CodeRateLimited)
+	e.clock.Add(61 * time.Minute)
+	if _, err := c.Config(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegisterPer48AndGlobalLimit(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 20; i++ {
+		ip := "2001:db8:1:" + strconv.Itoa(i/5) + "::" + strconv.Itoa(i%5+1)
+		if st := registerFrom(e.h, "127.0.0.1:5000", ip); st != 201 {
+			t.Fatalf("registration %d: %d", i+1, st)
+		}
+	}
+	if st := registerFrom(e.h, "127.0.0.1:5000", "2001:db8:1:ff::1"); st != 429 {
+		t.Fatalf("21st in the /48: %d", st)
+	}
+	// Global: 500 per hour (20 used).
+	for i := 0; i < 480; i++ {
+		ip := "198.51." + strconv.Itoa(i/200) + "." + strconv.Itoa(i%200+1)
+		if st := registerFrom(e.h, "127.0.0.1:5000", ip); st != 201 {
+			t.Fatalf("registration %d: %d", i+21, st)
+		}
+	}
+	if st := registerFrom(e.h, "127.0.0.1:5000", "192.0.2.1"); st != 429 {
+		t.Fatalf("501st: %d", st)
+	}
+	e.clock.Add(61 * time.Minute)
+	if st := registerFrom(e.h, "127.0.0.1:5000", "192.0.2.1"); st != 201 {
+		t.Fatalf("after an hour: %d", st)
+	}
+}
+
+func TestRegisterGlobalLimitIgnoresInvalidRequests(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 600; i++ {
+		ip := "198.51." + strconv.Itoa(i/200) + "." + strconv.Itoa(i%200+1)
+		if rec := serve(e.h, "POST", "/v1/servers", ip, []byte(`{"publicKey":"x"}`), nil); rec.Code != 400 {
+			t.Fatalf("invalid %d: %d", i, rec.Code)
+		}
+	}
+	if st := registerFrom(e.h, "127.0.0.1:5000", "192.0.2.1"); st != 201 {
+		t.Fatalf("valid registration after invalid ones: %d", st)
+	}
+}
+
+func registerKey(h http.Handler, key []byte, xff string) *httptest.ResponseRecorder {
+	body := []byte(`{"publicKey":"` + base64.RawURLEncoding.EncodeToString(key) + `"}`)
+	return serve(h, "POST", "/v1/servers", xff, body, nil)
+}
+
+func TestRegisterRefusesTakenKey(t *testing.T) {
+	e := newEnv(t)
+	pub := newKey(t).Public().(ed25519.PublicKey)
+	if rec := registerKey(e.h, pub, "203.0.113.1"); rec.Code != 201 {
+		t.Fatalf("first: %d", rec.Code)
+	}
+	rec := registerKey(e.h, pub, "203.0.113.2")
+	if rec.Code != 409 || errorCode(rec) != protocol.CodePublicKeyTaken {
+		t.Fatalf("second: %d %s", rec.Code, errorCode(rec))
+	}
+}
+
+func TestRegisterRejectsSmallOrderKeys(t *testing.T) {
+	e := newEnv(t)
+	for i, key := range smallOrderKeys(t) {
+		rec := registerKey(e.h, key, "203.0.113."+strconv.Itoa(i+1))
+		if rec.Code != 400 || errorCode(rec) != protocol.CodeInvalidPublicKey {
+			t.Errorf("key %x: %d %s", key, rec.Code, errorCode(rec))
+		}
+	}
+}
+
+// smallOrderKeys returns encodings of points of order 1, 2, 4 and 8 (the
+// libsodium blocklist), also with the sign bit set.
+func smallOrderKeys(t *testing.T) [][]byte {
+	t.Helper()
+	hexKeys := []string{
+		"0000000000000000000000000000000000000000000000000000000000000000", // order 4
+		"0100000000000000000000000000000000000000000000000000000000000000", // identity
+		"26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", // order 8
+		"c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", // order 8
+		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // order 2 (y = p-1)
+		"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // y = p (non-canonical 0)
+		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // y = p+1 (non-canonical 1)
+	}
+	var out [][]byte
+	for _, h := range hexKeys {
+		k, err := hex.DecodeString(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed := append([]byte(nil), k...)
+		signed[31] |= 0x80
+		out = append(out, k, signed)
+	}
+	return out
+}
+
+func TestRegisterAcceptsNormalKeys(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 20; i++ {
+		if rec := registerKey(e.h, newKey(t).Public().(ed25519.PublicKey), "203.0.113."+strconv.Itoa(i+1)); rec.Code != 201 {
+			t.Fatalf("key %d: %d %s", i, rec.Code, errorCode(rec))
+		}
+	}
+}
+
+func TestACMESetLimitsPerPrefixAndGlobal(t *testing.T) {
+	e := newEnv(t)
+	set := func(c claimer, ip string) int {
+		body := []byte(`{"value":"v1"}`)
+		path := "/v1/servers/" + c.id + "/acme-challenge"
+		return serve(e.h, "PUT", path, ip, body, map[string]string{
+			"Authorization": protocol.SignRequest(c.priv, c.id, "PUT", path, e.clock.Now(), body)}).Code
+	}
+	// Per /48: 60 per hour across servers (each within its 20/h).
+	var cs []claimer
+	for i := 0; i < 4; i++ {
+		cs = append(cs, e.newClaimer(t))
+	}
+	for i := 0; i < 60; i++ {
+		if st := set(cs[i/20], "2001:db8:1:"+strconv.Itoa(i)+"::1"); st != 204 {
+			t.Fatalf("set %d: %d", i+1, st)
+		}
+	}
+	if st := set(cs[3], "2001:db8:1:ffff::1"); st != 429 {
+		t.Fatalf("61st in the /48: %d", st)
+	}
+	if st := set(cs[3], "2001:db8:2::1"); st != 204 {
+		t.Fatalf("other /48: %d", st)
+	}
+	// Global: 500 per hour (61 used).
+	for i := 0; i < 439; i++ {
+		if i%20 == 0 {
+			cs = append(cs, e.newClaimer(t))
+		}
+		if st := set(cs[len(cs)-1], "198.51."+strconv.Itoa(i/50)+"."+strconv.Itoa(i%50+1)); st != 204 {
+			t.Fatalf("global set %d: %d", i+62, st)
+		}
+	}
+	if st := set(e.newClaimer(t), "192.0.2.1"); st != 429 {
+		t.Fatalf("501st: %d", st)
+	}
+	// Clearing is not capped globally (only per server).
+	c := cs[len(cs)-1]
+	body := []byte(`{"value":"v1"}`)
+	path := "/v1/servers/" + c.id + "/acme-challenge"
+	e.clock.Add(61 * time.Minute)
+	if rec := serve(e.h, "DELETE", path, "192.0.2.2", body, map[string]string{
+		"Authorization": protocol.SignRequest(c.priv, c.id, "DELETE", path, e.clock.Now(), body)}); rec.Code != 204 {
+		t.Fatalf("clear: %d", rec.Code)
+	}
+}
+
+func TestSignedPreAuthLimit(t *testing.T) {
+	e := newEnv(t)
+	garbage := map[string]string{"Authorization": "Yomi-Sig garbage"}
+	for i := 0; i < 600; i++ {
+		if rec := serve(e.h, "GET", "/v1/config", "2001:db8:1:2::"+strconv.Itoa(i%9+1), nil, garbage); rec.Code != 401 {
+			t.Fatalf("request %d: %d", i+1, rec.Code)
+		}
+	}
+	// The /64 is out of budget, even for a valid request.
+	c := e.newClaimer(t)
+	valid := map[string]string{"Authorization": protocol.SignRequest(c.priv, c.id, "GET", "/v1/config", e.clock.Now(), nil)}
+	if rec := serve(e.h, "GET", "/v1/config", "2001:db8:1:2::ffff", nil, valid); rec.Code != 429 {
+		t.Fatalf("601st from the /64: %d", rec.Code)
+	}
+	if rec := serve(e.h, "GET", "/v1/config", "2001:db8:1:3::1", nil, valid); rec.Code != 200 {
+		t.Fatalf("other /64: %d", rec.Code)
+	}
+	e.clock.Add(61 * time.Second)
+	if rec := serve(e.h, "GET", "/v1/config", "2001:db8:1:2::1", nil, garbage); rec.Code != 401 {
+		t.Fatalf("after a minute: %d", rec.Code)
+	}
+}
+
+// Ids that cannot exist are refused before the database is asked: with the
+// store closed they still get 401, not 500.
+func TestSignedRejectsMalformedIDWithoutLookup(t *testing.T) {
+	e := newEnv(t)
+	priv := newKey(t)
+	e.st.Close()
+	for _, id := range []string{"unknown234", "ABC234DEFG", "abc234def", strings.Repeat("a", 1000)} {
+		hdr := map[string]string{"Authorization": protocol.SignRequest(priv, id, "GET", "/v1/config", e.clock.Now(), nil)}
+		if rec := serve(e.h, "GET", "/v1/config", "", nil, hdr); rec.Code != 401 || errorCode(rec) != protocol.CodeInvalidSignature {
+			t.Errorf("id %q: %d %s", id, rec.Code, errorCode(rec))
+		}
+	}
+	// A well-formed id does reach the (closed) database.
+	hdr := map[string]string{"Authorization": protocol.SignRequest(priv, "abc234defg", "GET", "/v1/config", e.clock.Now(), nil)}
+	if rec := serve(e.h, "GET", "/v1/config", "", nil, hdr); rec.Code != 500 {
+		t.Errorf("well-formed id: %d", rec.Code)
+	}
+}
+
+func TestReplayRejected(t *testing.T) {
+	e := newEnv(t)
+	c := e.newClaimer(t)
+	body := []byte(`{"lanIP":"192.168.2.9","port":8443}`)
+	path := "/v1/servers/" + c.id + "/address"
+	hdr := map[string]string{"Authorization": protocol.SignRequest(c.priv, c.id, "PUT", path, e.clock.Now(), body)}
+	if rec := serve(e.h, "PUT", path, "", body, hdr); rec.Code != 204 {
+		t.Fatalf("first: %d", rec.Code)
+	}
+	rec := serve(e.h, "PUT", path, "", body, hdr)
+	if rec.Code != 401 || errorCode(rec) != protocol.CodeInvalidSignature {
+		t.Fatalf("replay: %d %s", rec.Code, errorCode(rec))
+	}
+	// Still refused later within the skew window ...
+	e.clock.Add(290 * time.Second)
+	if rec := serve(e.h, "PUT", path, "", body, hdr); rec.Code != 401 {
+		t.Fatalf("replay later: %d", rec.Code)
+	}
+	// ... and a fresh signature of the same request works.
+	hdr["Authorization"] = protocol.SignRequest(c.priv, c.id, "PUT", path, e.clock.Now(), body)
+	if rec := serve(e.h, "PUT", path, "", body, hdr); rec.Code != 204 {
+		t.Fatalf("fresh signature: %d", rec.Code)
+	}
+}
+
+// Identical requests from the client in the same second are not replays:
+// each gets its own nonce.
+func TestIdenticalClientRequestsSameSecond(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	for i := 0; i < 5; i++ {
+		if err := c.SetChallenge(ctx, "same"); err != nil {
+			t.Fatalf("request %d: %v", i+1, err)
+		}
+	}
+}
+
+func TestPollHEADNotAllowed(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	ps := startPair(t, e)
+	if err := c.ClaimPairing(ctx, ps.Code); err != nil {
+		t.Fatal(err)
+	}
+	rec := serve(e.h, "HEAD", "/v1/pair/"+ps.PollToken, "", nil, nil)
+	if rec.Code != 405 || rec.Header().Get("Allow") == "" {
+		t.Fatalf("HEAD: %d, Allow %q", rec.Code, rec.Header().Get("Allow"))
+	}
+	// The HEAD did not start the one-minute poll window.
+	e.clock.Add(2 * time.Minute)
+	if st, _ := poll(t, e, ps.PollToken); st != 200 {
+		t.Fatalf("GET after HEAD: %d", st)
+	}
+}
+
+func TestCustomURLNormalizedAndARecordRemoved(t *testing.T) {
+	d := &countingDNS{Memory: dns.NewMemory()}
+	e := newEnvWith(t, d)
+	c := e.register(t)
+	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetCustomURL(ctx, "https://Media.MyDomain.Example.:08443/"); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.CustomURL != "https://media.mydomain.example:8443" || srv.LANIP != "" {
+		t.Fatalf("stored: %+v", srv)
+	}
+	if got := d.A(c.ID + "." + zone); got != "" {
+		t.Fatalf("stale A record %q", got)
+	}
+	// The pairing result uses the normalized URL.
+	ps := startPair(t, e)
+	if err := c.ClaimPairing(ctx, ps.Code); err != nil {
+		t.Fatal(err)
+	}
+	if _, body := poll(t, e, ps.PollToken); !strings.Contains(string(body), `"https://media.mydomain.example:8443"`) {
+		t.Fatalf("poll: %s", body)
+	}
+	// Back to a LAN address: the A record comes back.
+	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.A(c.ID + "." + zone); got != "192.168.2.6" {
+		t.Fatalf("A = %q", got)
+	}
+	for _, u := range []string{"https://abc.s.yomi．watch", "https://x.nl:", "https://localhost"} {
+		wantError(t, c.SetCustomURL(ctx, u), 400, protocol.CodeInvalidCustomURL)
+	}
+}
+
+// failDeleteA fails DeleteA only.
+type failDeleteA struct{ *dns.Memory }
+
+func (failDeleteA) DeleteA(context.Context, string) error { return errors.New("broken") }
+
+func TestCustomURLDNSFailureCanBeRetried(t *testing.T) {
+	d := failDeleteA{dns.NewMemory()}
+	e := newEnvWith(t, d)
+	c := e.register(t)
+	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	wantError(t, c.SetCustomURL(ctx, "https://media.mydomain.example"), 502, protocol.CodeDNSFailed)
+	// The database no longer claims the LAN address, so a later LAN update
+	// with the same IP sets the A record again instead of skipping DNS.
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.LANIP != "" {
+		t.Fatalf("stored: %+v", srv)
+	}
+}
+
+// slowDNS returns after a random delay once the record is set, which widens
+// the window between the DNS change and the database write.
+type slowDNS struct{ *dns.Memory }
+
+func (s slowDNS) SetA(ctx context.Context, name, ip string) error {
+	err := s.Memory.SetA(ctx, name, ip)
+	time.Sleep(time.Duration(mrand.IntN(3000)) * time.Microsecond)
+	return err
+}
+
+func TestConcurrentAddressUpdatesStayConsistent(t *testing.T) {
+	d := slowDNS{dns.NewMemory()}
+	e := newEnvWith(t, d)
+	c := e.register(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Go(func() {
+			if err := c.SetAddress(ctx, "192.168.2."+strconv.Itoa(i+1), 8443); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if got := d.A(c.ID + "." + zone); got != srv.LANIP {
+		t.Fatalf("DNS %q, database %q", got, srv.LANIP)
+	}
+}
+
+func TestJanitorRemovesStaleServers(t *testing.T) {
+	var logs syncBuffer
+	e := newEnvCfg(t, dns.NewMemory(), func(c *api.Config) {
+		c.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	})
+	old := e.clock.Now().Add(-8 * 24 * time.Hour)
+	mk := func(createdAt time.Time) string {
+		id := ids.NewServerID()
+		if err := e.st.CreateServer(ctx, id, newKey(t).Public().(ed25519.PublicKey), createdAt); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	stale, withLAN, withURL, fresh := mk(old), mk(old), mk(old), mk(e.clock.Now().Add(-6*24*time.Hour))
+	e.st.SetAddress(ctx, withLAN, "192.168.2.6", 8443, "")
+	e.st.SetAddress(ctx, withURL, "", 0, "https://media.mydomain.example")
+	// Leftover records of the stale server (e.g. an A record whose database
+	// write failed, and ACME challenges).
+	e.mem.SetA(ctx, stale+"."+zone, "192.168.2.7")
+	e.mem.SetTXT(ctx, "_acme-challenge."+stale+"."+zone, "one")
+	e.mem.SetTXT(ctx, "_acme-challenge."+stale+"."+zone, "two")
+
+	removed, failed, err := e.svc.CleanupStale(ctx)
+	if err != nil || removed != 1 || failed != 0 {
+		t.Fatalf("removed %d, failed %d, err %v", removed, failed, err)
+	}
+	if _, err := e.st.GetServer(ctx, stale); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stale server kept: %v", err)
+	}
+	if e.mem.A(stale+"."+zone) != "" || len(e.mem.TXT("_acme-challenge."+stale+"."+zone)) != 0 {
+		t.Fatal("DNS records of the stale server kept")
+	}
+	for _, id := range []string{withLAN, withURL, fresh} {
+		if _, err := e.st.GetServer(ctx, id); err != nil {
+			t.Fatalf("%s removed: %v", id, err)
+		}
+	}
+	// A day later the fresh one is stale too; RunJanitor removes it right
+	// away, logs the count and stops when cancelled.
+	e.clock.Add(25 * time.Hour)
+	jctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { e.svc.RunJanitor(jctx, time.Hour); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := e.st.GetServer(ctx, fresh); errors.Is(err, store.ErrNotFound) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("RunJanitor did not remove the server")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !strings.Contains(logs.String(), `"msg":"janitor removed stale servers","removed":1`) {
+		t.Fatalf("logs: %s", logs.String())
+	}
+}
+
+func TestJanitorKeepsServerWhenDNSFails(t *testing.T) {
+	e := newEnvWith(t, failingDNS{})
+	id := ids.NewServerID()
+	if err := e.st.CreateServer(ctx, id, newKey(t).Public().(ed25519.PublicKey), e.clock.Now().Add(-8*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	removed, failed, err := e.svc.CleanupStale(ctx)
+	if err != nil || removed != 0 || failed != 1 {
+		t.Fatalf("removed %d, failed %d, err %v", removed, failed, err)
+	}
+	if _, err := e.st.GetServer(ctx, id); err != nil {
+		t.Fatalf("server removed despite DNS failure: %v", err)
+	}
+}
+
+func TestJanitorManyStale(t *testing.T) {
+	e := newEnv(t)
+	for i := 0; i < 450; i++ { // more than one batch
+		if err := e.st.CreateServer(ctx, ids.NewServerID(), newKey(t).Public().(ed25519.PublicKey), e.clock.Now().Add(-8*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if removed, _, err := e.svc.CleanupStale(ctx); err != nil || removed != 450 {
+		t.Fatalf("removed %d, err %v", removed, err)
+	}
+}
+
+// A request signed by a server that the janitor removed meanwhile is
+// refused like an unknown id.
+func TestRemovedServerIsUnauthorized(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	e.clock.Add(8 * 24 * time.Hour)
+	if removed, _, _ := e.svc.CleanupStale(ctx); removed != 1 {
+		t.Fatalf("removed %d", removed)
+	}
+	wantError(t, c.SetAddress(ctx, "192.168.2.6", 8443), 401, protocol.CodeInvalidSignature)
 }

@@ -2,6 +2,8 @@
 # Installed as /etc/ssh/sshd_config.d/10-yomi-hardening.conf. sshd uses the
 # first value it reads for each keyword, and this file sorts before most other
 # drop-ins (such as 50-cloud-init.conf), so these settings win.
+# Only the admin and the deploy user may log in.
+AllowUsers @SSH_ALLOW_USERS@
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
