@@ -57,6 +57,7 @@ Errors are returned as JSON:
 | `invalid_lan_ip` | 400 | `CodeInvalidLANIP` | LAN IP is not a private IPv4 address (10/8, 172.16/12, 192.168/16) |
 | `invalid_port` | 400 | `CodeInvalidPort` | Port is not between 1 and 65535 |
 | `dns_failed` | 502 | `CodeDNSFailed` | The DNS provider could not set or delete the record |
+| `invalid_secret_hash` | 400 | `CodeInvalidSecretHash` | `secretHash` when requesting a pairing code is not unpadded base64url of 32 bytes (43 characters; see `protocol.ValidSecretHash`) |
 | `invalid_challenge` | 400 | `CodeInvalidChallenge` | ACME challenge value is not 1–255 base64url characters |
 | `too_many_challenges` | 409 | `CodeTooManyChallenges` | 4 TXT values are already set; clear old ones first |
 | `too_many_pending_codes` | 503 | `CodeTooManyPendingCodes` | Too many open pairing codes; try again later (`Retry-After` is set) |
@@ -70,9 +71,13 @@ Errors are returned as JSON:
 
 `POST /v1/pair` (request a pairing code):
 
+The body is optional. A TV that binds the code to itself generates a random secret and sends only its hash, `{"secretHash": "<base64url without padding of SHA-256(secret)>"}` (`protocol.PairStartRequest`). Yomi Connect stores the hash with the code and hands it to the server that claims the code; the server then requires the secret itself when the TV exchanges the code, so a code read off the screen by someone else is useless to them. Yomi Connect never sees the secret. Without a body (or with `{}`) the code is not bound, as for older TVs. A non-empty body must be JSON whatever its `Content-Type` (`text/plain` avoids a CORS preflight; `application/json` is allowed by the preflight).
+
 | Status | Meaning |
 |---|---|
 | 201 | Code, `pollToken` and expiry time |
+| 400 | `invalid_json` (a body that is not JSON) or `invalid_secret_hash` (a `secretHash` that is not 43 base64url characters encoding 32 bytes) |
+| 413 | Body larger than 64 KB |
 | 429 | Too many requests: 30 per hour per IP (IPv6 per /64), 300 per hour per IPv6 /48, or already 20 pending codes for this IPv4 address or IPv6 /48 |
 | 503 | Too many open pairing codes (at most 10,000 at a time); try again later |
 
@@ -91,7 +96,7 @@ Errors are returned as JSON:
 
 | Status | Meaning |
 |---|---|
-| 204 | Paired |
+| 200 | Paired; `{"secretHash": ...}` (`protocol.ClaimResponse`) with the hash the TV sent when it requested the code, or `{}` if the code is not bound. Older versions of Yomi Connect answered 204 without a body; `client.ClaimPairing` treats that as an unbound code |
 | 404 | Unknown or malformed code |
 | 409 | Code has already been used |
 | 410 | Code expired |
@@ -347,4 +352,4 @@ Because all servers live under `s.yomi.watch`, request that `s.yomi.watch` be ad
 
 ## Client package
 
-`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `SetAddress`, `SetCustomURL`, `SetChallenge`, `ClearChallenge`, `ClaimPairing` and `Config`. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The base URL must be `https://` (plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`, for tests); otherwise every call returns the error that `Client.Err()` reports. The client does not follow redirects. The shared types and signing live in `protocol`.
+`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `SetAddress`, `SetCustomURL`, `SetChallenge`, `ClearChallenge`, `ClaimPairing` and `Config`. `ClaimPairing` returns a `protocol.ClaimResponse` whose `SecretHash` is empty for unbound codes. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The base URL must be `https://` (plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`, for tests); otherwise every call returns the error that `Client.Err()` reports. The client does not follow redirects. The shared types and signing live in `protocol`.

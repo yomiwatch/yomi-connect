@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -485,7 +486,21 @@ func (s *Service) handlePairStart(w http.ResponseWriter, r *http.Request) {
 		tooMany(w)
 		return
 	}
-	code, token, expires, err := s.pair.Start(prefix)
+	// The body is optional: older TVs send none. A TV that binds the code
+	// sends the hash of its secret, which the claiming server gets back.
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var req protocol.PairStartRequest
+	if len(bytes.TrimSpace(body)) > 0 && !decode(w, body, &req) {
+		return
+	}
+	if req.SecretHash != "" && !protocol.ValidSecretHash(req.SecretHash) {
+		writeError(w, http.StatusBadRequest, protocol.CodeInvalidSecretHash, "secretHash must be base64url (no padding) of a SHA-256 hash")
+		return
+	}
+	code, token, expires, err := s.pair.Start(prefix, req.SecretHash)
 	switch {
 	case errors.Is(err, pairing.ErrPrefixFull):
 		tooMany(w)
@@ -577,10 +592,10 @@ func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, srv store.
 		writeError(w, http.StatusNotFound, protocol.CodePairingCodeUnknown, "unknown pairing code")
 		return
 	}
-	err := s.pair.Claim(code, serverURL)
+	secretHash, err := s.pair.Claim(code, serverURL)
 	switch {
 	case err == nil:
-		w.WriteHeader(http.StatusNoContent)
+		writeJSON(w, http.StatusOK, protocol.ClaimResponse{SecretHash: secretHash})
 	case errors.Is(err, pairing.ErrUnknown):
 		failed()
 		writeError(w, http.StatusNotFound, protocol.CodePairingCodeUnknown, "unknown pairing code")

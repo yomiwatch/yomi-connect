@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -376,7 +377,7 @@ func TestPairingFlow(t *testing.T) {
 		t.Fatalf("pending poll: %d %s", st, body)
 	}
 	typed := strings.ToLower(protocol.FormatCode(ps.Code))
-	if err := c.ClaimPairing(ctx, typed); err != nil {
+	if _, err := c.ClaimPairing(ctx, typed); err != nil {
 		t.Fatal(err)
 	}
 	st, body := poll(t, e, ps.PollToken)
@@ -396,7 +397,7 @@ func TestClaimWithoutAddress(t *testing.T) {
 	e := newEnv(t)
 	c := e.register(t)
 	ps := startPair(t, e)
-	wantError(t, c.ClaimPairing(ctx, ps.Code), 412, protocol.CodeNoAddress)
+	wantError(t, claimErr(c.ClaimPairing(ctx, ps.Code)), 412, protocol.CodeNoAddress)
 }
 
 func TestClaimTwice(t *testing.T) {
@@ -406,10 +407,10 @@ func TestClaimTwice(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps := startPair(t, e)
-	if err := c.ClaimPairing(ctx, ps.Code); err != nil {
+	if _, err := c.ClaimPairing(ctx, ps.Code); err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, c.ClaimPairing(ctx, ps.Code), 409, protocol.CodePairingCodeClaimed)
+	wantError(t, claimErr(c.ClaimPairing(ctx, ps.Code)), 409, protocol.CodePairingCodeClaimed)
 }
 
 func TestClaimExpired(t *testing.T) {
@@ -420,7 +421,7 @@ func TestClaimExpired(t *testing.T) {
 	}
 	ps := startPair(t, e)
 	e.clock.Add(11 * time.Minute)
-	wantError(t, c.ClaimPairing(ctx, ps.Code), 410, protocol.CodePairingCodeExpired)
+	wantError(t, claimErr(c.ClaimPairing(ctx, ps.Code)), 410, protocol.CodePairingCodeExpired)
 	if st, _ := poll(t, e, ps.PollToken); st != 410 {
 		t.Fatalf("poll after expiry: %d", st)
 	}
@@ -432,8 +433,8 @@ func TestClaimUnknownOrInvalidCode(t *testing.T) {
 	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown)
-	wantError(t, c.ClaimPairing(ctx, "0OI1L!"), 404, protocol.CodePairingCodeUnknown)
+	wantError(t, claimErr(c.ClaimPairing(ctx, "AAAAAA")), 404, protocol.CodePairingCodeUnknown)
+	wantError(t, claimErr(c.ClaimPairing(ctx, "0OI1L!")), 404, protocol.CodePairingCodeUnknown)
 }
 
 func TestPollUnknown(t *testing.T) {
@@ -576,9 +577,9 @@ func TestClaimRateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 10; i++ {
-		wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown)
+		wantError(t, claimErr(c.ClaimPairing(ctx, "AAAAAA")), 404, protocol.CodePairingCodeUnknown)
 	}
-	wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 429, protocol.CodeRateLimited)
+	wantError(t, claimErr(c.ClaimPairing(ctx, "AAAAAA")), 429, protocol.CodeRateLimited)
 }
 
 func TestACMEChallenge(t *testing.T) {
@@ -667,7 +668,9 @@ func (e *env) newClaimer(t *testing.T) claimer {
 	return claimer{e: e, id: c.ID, priv: priv}
 }
 
-func (c claimer) claim(code, ip string) int {
+func (c claimer) claim(code, ip string) int { return c.claimRec(code, ip).Code }
+
+func (c claimer) claimRec(code, ip string) *httptest.ResponseRecorder {
 	body := []byte(`{"code":"` + code + `"}`)
 	req := httptest.NewRequest("POST", "/v1/pair/claim", bytes.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:5000"
@@ -675,19 +678,19 @@ func (c claimer) claim(code, ip string) int {
 	req.Header.Set("Authorization", protocol.SignRequest(c.priv, c.id, "POST", "/v1/pair/claim", c.e.clock.Now(), body))
 	rec := httptest.NewRecorder()
 	c.e.h.ServeHTTP(rec, req)
-	return rec.Code
+	return rec
 }
 
 func TestClaimRateLimitPerIP(t *testing.T) {
 	e := newEnv(t)
 	for i := 0; i < 10; i++ {
 		c := e.newServerClient(t)
-		wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 412, protocol.CodeNoAddress) // no address; still counts
+		wantError(t, claimErr(c.ClaimPairing(ctx, "AAAAAA")), 412, protocol.CodeNoAddress) // no address; still counts
 	}
 	c := e.newServerClient(t)
-	wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 429, protocol.CodeRateLimited)
+	wantError(t, claimErr(c.ClaimPairing(ctx, "AAAAAA")), 429, protocol.CodeRateLimited)
 	e.clock.Add(61 * time.Second)
-	wantError(t, c.ClaimPairing(ctx, "AAAAAA"), 412, protocol.CodeNoAddress)
+	wantError(t, claimErr(c.ClaimPairing(ctx, "AAAAAA")), 412, protocol.CodeNoAddress)
 }
 
 func TestIPv6SameSlash64SharesLimit(t *testing.T) {
@@ -725,21 +728,21 @@ func TestGlobalFailedClaimCap(t *testing.T) {
 	if err := b.SetAddress(ctx, "192.168.2.7", 8443); err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, a.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown)
-	wantError(t, a.ClaimPairing(ctx, "0OI1L!"), 404, protocol.CodePairingCodeUnknown) // malformed counts too
-	wantError(t, b.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown) // across servers
-	wantError(t, b.ClaimPairing(ctx, "AAAAAA"), 429, protocol.CodeRateLimited)
+	wantError(t, claimErr(a.ClaimPairing(ctx, "AAAAAA")), 404, protocol.CodePairingCodeUnknown)
+	wantError(t, claimErr(a.ClaimPairing(ctx, "0OI1L!")), 404, protocol.CodePairingCodeUnknown) // malformed counts too
+	wantError(t, claimErr(b.ClaimPairing(ctx, "AAAAAA")), 404, protocol.CodePairingCodeUnknown) // across servers
+	wantError(t, claimErr(b.ClaimPairing(ctx, "AAAAAA")), 429, protocol.CodeRateLimited)
 
 	// Even a valid code is refused while the window lasts.
 	ps := startPair(t, e)
-	wantError(t, a.ClaimPairing(ctx, ps.Code), 429, protocol.CodeRateLimited)
+	wantError(t, claimErr(a.ClaimPairing(ctx, ps.Code)), 429, protocol.CodeRateLimited)
 	if st, _ := poll(t, e, ps.PollToken); st != 202 {
 		t.Fatalf("pairing touched: poll %d", st)
 	}
 
 	e.clock.Add(61 * time.Minute)
 	ps = startPair(t, e)
-	if err := a.ClaimPairing(ctx, ps.Code); err != nil {
+	if _, err := a.ClaimPairing(ctx, ps.Code); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -752,12 +755,12 @@ func TestSuccessfulClaimsDoNotCountGlobally(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		ps := startPair(t, e)
-		if err := a.ClaimPairing(ctx, ps.Code); err != nil {
+		if _, err := a.ClaimPairing(ctx, ps.Code); err != nil {
 			t.Fatalf("claim %d: %v", i, err)
 		}
 	}
-	wantError(t, a.ClaimPairing(ctx, "AAAAAA"), 404, protocol.CodePairingCodeUnknown)
-	wantError(t, a.ClaimPairing(ctx, "AAAAAA"), 429, protocol.CodeRateLimited)
+	wantError(t, claimErr(a.ClaimPairing(ctx, "AAAAAA")), 404, protocol.CodePairingCodeUnknown)
+	wantError(t, claimErr(a.ClaimPairing(ctx, "AAAAAA")), 429, protocol.CodeRateLimited)
 }
 
 func TestFailedClaimBudgetPerCaller(t *testing.T) {
@@ -788,7 +791,7 @@ func TestFailedClaimBudgetPerCaller(t *testing.T) {
 	}
 	// A valid claim from elsewhere succeeds: the global cap is not exhausted.
 	ps := startPair(t, e)
-	if st := e.newClaimer(t).claim(ps.Code, "198.51.100.5"); st != 204 {
+	if st := e.newClaimer(t).claim(ps.Code, "198.51.100.5"); st != 200 {
 		t.Fatalf("valid claim from elsewhere: %d", st)
 	}
 	// After an hour there is budget again.
@@ -959,7 +962,7 @@ func TestPollKeepsAddressAtClaimTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps := startPair(t, e)
-	if err := c.ClaimPairing(ctx, ps.Code); err != nil {
+	if _, err := c.ClaimPairing(ctx, ps.Code); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.SetAddress(ctx, "192.168.2.7", 9443); err != nil {
@@ -1191,8 +1194,15 @@ func TestPairStartWithoutContentType(t *testing.T) {
 	if rec := serve(e.h, "POST", "/v1/pair", "", nil, nil); rec.Code != 201 {
 		t.Fatalf("bare POST: %d", rec.Code)
 	}
-	if rec := serve(e.h, "POST", "/v1/pair", "", []byte("x"), map[string]string{"Content-Type": "text/plain"}); rec.Code != 201 {
-		t.Fatalf("text/plain POST: %d", rec.Code)
+	// A JSON body is read whatever the content type (text/plain avoids a
+	// CORS preflight), so a hash is never dropped silently.
+	body := []byte(`{"secretHash":"` + secretHash("s") + `"}`)
+	if rec := serve(e.h, "POST", "/v1/pair", "", body, map[string]string{"Content-Type": "text/plain"}); rec.Code != 201 {
+		t.Fatalf("text/plain JSON POST: %d", rec.Code)
+	}
+	// A body that is not JSON is refused rather than ignored.
+	if rec := serve(e.h, "POST", "/v1/pair", "", []byte("x"), map[string]string{"Content-Type": "text/plain"}); rec.Code != 400 || errorCode(rec) != protocol.CodeInvalidJSON {
+		t.Fatalf("text/plain non-JSON POST: %d %s", rec.Code, rec.Body)
 	}
 }
 
@@ -1229,8 +1239,8 @@ func TestGlobalFailedClaimPools(t *testing.T) {
 		t.Fatalf("new server (23h) with the new pool exhausted: %d, expected 429", st)
 	}
 	// Established servers still claim while the new pool is exhausted.
-	if st := old.claim(ps.Code, "198.51.100.2"); st != 204 {
-		t.Fatalf("established server with the new pool exhausted: %d, expected 204", st)
+	if st := old.claim(ps.Code, "198.51.100.2"); st != 200 {
+		t.Fatalf("established server with the new pool exhausted: %d, expected 200", st)
 	}
 	// Established servers on other IPs use up their own pool ...
 	for i := 0; i < 3; i++ {
@@ -1252,8 +1262,8 @@ func TestGlobalFailedClaimPools(t *testing.T) {
 		}
 	}
 	ps = startPair(t, e)
-	if st := e.newClaimer(t).claim(ps.Code, "198.51.100.4"); st != 204 {
-		t.Fatalf("new server with the established pool exhausted: %d, expected 204", st)
+	if st := e.newClaimer(t).claim(ps.Code, "198.51.100.4"); st != 200 {
+		t.Fatalf("new server with the established pool exhausted: %d, expected 200", st)
 	}
 	if st := old.claim("AAAAAA", "198.51.100.5"); st != 429 {
 		t.Fatalf("established pool not exhausted: %d", st)
@@ -1532,7 +1542,7 @@ func TestPollHEADNotAllowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps := startPair(t, e)
-	if err := c.ClaimPairing(ctx, ps.Code); err != nil {
+	if _, err := c.ClaimPairing(ctx, ps.Code); err != nil {
 		t.Fatal(err)
 	}
 	rec := serve(e.h, "HEAD", "/v1/pair/"+ps.PollToken, "", nil, nil)
@@ -1565,7 +1575,7 @@ func TestCustomURLNormalizedAndARecordRemoved(t *testing.T) {
 	}
 	// The pairing result uses the normalized URL.
 	ps := startPair(t, e)
-	if err := c.ClaimPairing(ctx, ps.Code); err != nil {
+	if _, err := c.ClaimPairing(ctx, ps.Code); err != nil {
 		t.Fatal(err)
 	}
 	if _, body := poll(t, e, ps.PollToken); !strings.Contains(string(body), `"https://media.mydomain.example:8443"`) {
@@ -1730,4 +1740,121 @@ func TestRemovedServerIsUnauthorized(t *testing.T) {
 		t.Fatalf("removed %d", removed)
 	}
 	wantError(t, c.SetAddress(ctx, "192.168.2.6", 8443), 401, protocol.CodeInvalidSignature)
+}
+
+// claimErr drops the response of ClaimPairing, for wantError.
+func claimErr(_ protocol.ClaimResponse, err error) error { return err }
+
+func secretHash(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func TestPairingSecretHash(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	hash := secretHash("tv secret")
+	body, _ := json.Marshal(protocol.PairStartRequest{SecretHash: hash})
+	rec := serve(e.h, "POST", "/v1/pair", "203.0.113.7", body, map[string]string{"Content-Type": "application/json"})
+	if rec.Code != 201 {
+		t.Fatalf("pair start: %d %s", rec.Code, rec.Body)
+	}
+	var bound protocol.PairStartResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &bound); err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.ClaimPairing(ctx, bound.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.SecretHash != hash {
+		t.Fatalf("SecretHash = %q, want %q", res.SecretHash, hash)
+	}
+	// The TV still gets the server URL by polling; the hash is not echoed.
+	st, pollBody := poll(t, e, bound.PollToken)
+	if st != 200 || strings.Contains(string(pollBody), hash) {
+		t.Fatalf("poll: %d %s", st, pollBody)
+	}
+
+	// Without a body, with an empty JSON object or with whitespace only: not bound.
+	for _, b := range [][]byte{nil, []byte("{}"), []byte(`{"secretHash":""}`), []byte(" \n"), []byte("null")} {
+		rec := serve(e.h, "POST", "/v1/pair", "203.0.113.8", b, nil)
+		if rec.Code != 201 {
+			t.Fatalf("body %q: %d %s", b, rec.Code, rec.Body)
+		}
+		var ps protocol.PairStartResponse
+		json.Unmarshal(rec.Body.Bytes(), &ps)
+		res, err := c.ClaimPairing(ctx, ps.Code)
+		if err != nil || res.SecretHash != "" {
+			t.Fatalf("body %q: claim %+v %v", b, res, err)
+		}
+	}
+}
+
+func TestClaimResponseIsJSON(t *testing.T) {
+	e := newEnv(t)
+	c := e.newClaimer(t)
+	ps := startPair(t, e)
+	rec := c.claimRec(ps.Code, "198.51.100.1")
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("claim: %d %q %s", rec.Code, rec.Header().Get("Content-Type"), rec.Body)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != "{}" {
+		t.Fatalf("unbound claim body = %s", got)
+	}
+}
+
+func TestPairStartRejectsInvalidSecretHash(t *testing.T) {
+	e := newEnv(t)
+	h := secretHash("x")
+	for _, v := range []string{"abc", h + "A", h[:42], h[:42] + "+", strings.Repeat("A", 42) + "B", h + "="} {
+		body, _ := json.Marshal(protocol.PairStartRequest{SecretHash: v})
+		rec := serve(e.h, "POST", "/v1/pair", "203.0.113.7", body, nil)
+		if rec.Code != 400 || errorCode(rec) != protocol.CodeInvalidSecretHash {
+			t.Fatalf("%q: %d %s", v, rec.Code, rec.Body)
+		}
+	}
+	rec := serve(e.h, "POST", "/v1/pair", "203.0.113.7", []byte(`{"secretHash":`), nil)
+	if rec.Code != 400 || errorCode(rec) != protocol.CodeInvalidJSON {
+		t.Fatalf("broken JSON: %d %s", rec.Code, rec.Body)
+	}
+	rec = serve(e.h, "POST", "/v1/pair", "203.0.113.7", []byte(`{"secretHash":42}`), nil)
+	if rec.Code != 400 || errorCode(rec) != protocol.CodeInvalidJSON {
+		t.Fatalf("wrong type: %d %s", rec.Code, rec.Body)
+	}
+	big := append([]byte(`{"secretHash":"`), bytes.Repeat([]byte("A"), 70<<10)...)
+	big = append(big, `"}`...)
+	rec = serve(e.h, "POST", "/v1/pair", "203.0.113.7", big, nil)
+	if rec.Code != 413 || errorCode(rec) != protocol.CodeRequestTooLarge {
+		t.Fatalf("too large: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// The TV sends the hash as JSON from the browser: the preflight must allow
+// Content-Type, and the POST itself gets the CORS header.
+func TestPairStartJSONCORS(t *testing.T) {
+	e := newEnv(t)
+	const origin = "https://yomiwatch.github.io"
+	rec := serve(e.h, "OPTIONS", "/v1/pair", "203.0.113.7", nil, map[string]string{
+		"Origin":                         origin,
+		"Access-Control-Request-Method":  "POST",
+		"Access-Control-Request-Headers": "content-type",
+	})
+	if rec.Code/100 != 2 || rec.Header().Get("Access-Control-Allow-Origin") != origin ||
+		!strings.Contains(strings.ToLower(rec.Header().Get("Access-Control-Allow-Headers")), "content-type") {
+		t.Fatalf("preflight: %d %v", rec.Code, rec.Header())
+	}
+	body, _ := json.Marshal(protocol.PairStartRequest{SecretHash: secretHash("s")})
+	rec = serve(e.h, "POST", "/v1/pair", "203.0.113.7", body, map[string]string{"Origin": origin, "Content-Type": "application/json"})
+	if rec.Code != 201 || rec.Header().Get("Access-Control-Allow-Origin") != origin {
+		t.Fatalf("POST: %d %v", rec.Code, rec.Header())
+	}
+	// Errors carry the CORS header too, so the TV can read the code.
+	rec = serve(e.h, "POST", "/v1/pair", "203.0.113.7", []byte(`{"secretHash":"x"}`), map[string]string{"Origin": origin, "Content-Type": "application/json"})
+	if rec.Code != 400 || rec.Header().Get("Access-Control-Allow-Origin") != origin {
+		t.Fatalf("invalid hash: %d %v", rec.Code, rec.Header())
+	}
 }

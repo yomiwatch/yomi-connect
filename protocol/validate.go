@@ -1,6 +1,8 @@
 package protocol
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"net/netip"
 	"net/url"
@@ -14,6 +16,17 @@ var privateRanges = []netip.Prefix{
 	netip.MustParsePrefix("10.0.0.0/8"),
 	netip.MustParsePrefix("172.16.0.0/12"),
 	netip.MustParsePrefix("192.168.0.0/16"),
+}
+
+// ValidSecretHash reports whether s is a pairing secret hash: base64url
+// without padding of a SHA-256 digest, i.e. exactly 43 characters of the
+// base64url alphabet that decode (strictly) to 32 bytes.
+func ValidSecretHash(s string) bool {
+	if len(s) != base64.RawURLEncoding.EncodedLen(sha256.Size) {
+		return false
+	}
+	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	return err == nil && len(b) == sha256.Size
 }
 
 // ValidPrivateIPv4 reports whether s is an IPv4 address in 10/8, 172.16/12 or 192.168/16.

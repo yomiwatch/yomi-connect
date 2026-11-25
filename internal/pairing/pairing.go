@@ -35,6 +35,7 @@ var (
 type item struct {
 	code, token string
 	prefix      string
+	secretHash  string // from the TV at Start; handed to the claiming server
 	expires     time.Time
 	serverURL   string
 	claimed     bool
@@ -132,10 +133,12 @@ func (m *Manager) advance(now time.Time) {
 }
 
 // Start returns a new, unique code with a secret pollToken. prefix
-// identifies the requester (e.g. the IPv4 address or the IPv6 /48). It
+// identifies the requester (e.g. the IPv4 address or the IPv6 /48).
+// secretHash (may be empty) is stored with the code and returned by Claim;
+// the caller validates it. It
 // returns ErrFull if MaxPending codes are pending, or ErrPrefixFull if
 // MaxPerPrefix codes are pending for prefix.
-func (m *Manager) Start(prefix string) (code, pollToken string, expires time.Time, err error) {
+func (m *Manager) Start(prefix, secretHash string) (code, pollToken string, expires time.Time, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
@@ -159,7 +162,7 @@ func (m *Manager) Start(prefix string) (code, pollToken string, expires time.Tim
 		}
 	}
 	expires = now.Add(validity)
-	it := &item{code: code, token: pollToken, prefix: prefix, expires: expires, pending: true}
+	it := &item{code: code, token: pollToken, prefix: prefix, secretHash: secretHash, expires: expires, pending: true}
 	m.byCode[code] = it
 	m.byToken[pollToken] = it
 	m.queue = append(m.queue, it)
@@ -168,8 +171,9 @@ func (m *Manager) Start(prefix string) (code, pollToken string, expires time.Tim
 	return code, pollToken, expires, nil
 }
 
-// Claim attaches serverURL to a (normalized) code.
-func (m *Manager) Claim(code, serverURL string) error {
+// Claim attaches serverURL to a (normalized) code and returns the secret
+// hash given to Start ("" if none).
+func (m *Manager) Claim(code, serverURL string) (secretHash string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
@@ -180,18 +184,18 @@ func (m *Manager) Claim(code, serverURL string) error {
 		ok = false
 	}
 	if !ok {
-		return ErrUnknown
+		return "", ErrUnknown
 	}
 	if it.claimed {
-		return ErrClaimed
+		return "", ErrClaimed
 	}
 	if now.After(it.expires) {
-		return ErrExpired
+		return "", ErrExpired
 	}
 	it.claimed = true
 	it.serverURL = serverURL
 	m.unpend(it)
-	return nil
+	return it.secretHash, nil
 }
 
 // Poll returns the server URL once the code has been claimed.
