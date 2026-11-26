@@ -26,9 +26,12 @@ function renderServers(list, target) {
   const section = document.getElementById("servers-section");
   const ul = document.getElementById("servers");
   if (!section || !ul || !list.length) return;
-  const label = ul.dataset.lastUsed || "";
+  // Under a list the field is the other choice: its label says so.
+  const label = document.getElementById("address-label");
+  if (label && label.dataset.withServers) label.textContent = label.dataset.withServers;
+  const lastUsed = ul.dataset.lastUsed || "";
   list.forEach((s, i) => {
-    const row = serverRow(s, i, label);
+    const row = serverRow(s, i, lastUsed);
     const li = document.createElement("li");
     const a = document.createElement("a");
     a.className = "server";
@@ -49,23 +52,28 @@ function renderServers(list, target) {
 function wireAddress(target) {
   const form = document.getElementById("address-form");
   const input = document.getElementById("address");
+  const empty = document.getElementById("address-empty");
   const error = document.getElementById("address-error");
   if (!form || !input) return;
+  const clear = () => {
+    if (empty) empty.hidden = true;
+    if (error) error.hidden = true;
+    input.removeAttribute("aria-invalid");
+  };
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     const server = normalizeAddress(input.value);
     if (!server) {
-      if (error) error.hidden = false;
+      clear();
+      const shown = input.value.trim() === "" ? empty : error;
+      if (shown) shown.hidden = false;
       input.setAttribute("aria-invalid", "true");
       input.focus();
       return;
     }
     location.assign(target(server));
   });
-  input.addEventListener("input", () => {
-    if (error) error.hidden = true;
-    input.removeAttribute("aria-invalid");
-  });
+  input.addEventListener("input", clear);
 }
 
 function isApple() {

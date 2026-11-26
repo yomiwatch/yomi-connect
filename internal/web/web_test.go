@@ -109,6 +109,8 @@ func TestEntryPage(t *testing.T) {
 		"Eerder gebruikt op dit apparaat",
 		"Adres van een server",
 		"Staat in je uitnodiging, of vraag het aan de beheerder.",
+		`<p id="address-empty" class="error" role="alert" hidden>Vul het adres van je server in.</p>`,
+		`<p id="address-error" class="error" role="alert" hidden>Dit is geen geldig adres.</p>`,
 		"Verder",
 		"Yomi onthoudt alleen in deze browser welke servers je gebruikt. Je wachtwoord vul je in op je eigen server, niet hier.",
 		`href="/static/yomi.css"`, `src="/static/pages.js"`, `type="module"`, `src="/static/mark.svg"`,
@@ -129,10 +131,17 @@ func TestPairPageShowsCode(t *testing.T) {
 		pageHeaders(t, resp)
 		noInline(t, body)
 		for _, want := range []string{"K7M", "Q2F", "Tv koppelen", "Je tv vraagt om te koppelen met code",
-			"Naar welke server?", "Of vul het adres van een andere server in", "Verder",
-			"Yomi Connect", "connect.yomi.watch",
-			"Yomi Connect onthoudt alleen in deze browser welke servers je gebruikt. Daarna log je in op je eigen server en kies je daar Koppelen.",
-			"<strong>QR-code scannen</strong>"} {
+			"Kies de Yomi-server waar je tv bij hoort. Je logt daar in en bevestigt de koppeling.",
+			"<h2>Kies je server</h2>",
+			// Without script (and so without a list) the field is the only choice.
+			`<label id="address-label" for="address" data-with-servers="Andere server">Adres van je server</label>`,
+			`aria-describedby="address-hint"`,
+			`<p id="address-hint" class="field-hint">Plak de link uit je uitnodiging, of typ het adres, bijvoorbeeld abc123.s.yomi.watch:8098.</p>`,
+			`<p id="address-empty" class="error" role="alert" hidden>Vul het adres van je server in.</p>`,
+			`<p id="address-error" class="error" role="alert" hidden>Dit is geen geldig adres.</p>`,
+			"Verder", "Yomi Connect", "connect.yomi.watch",
+			"<footer><p>Yomi Connect onthoudt alleen in deze browser welke servers je gebruikt.</p></footer>",
+			"Al ingelogd in de Yomi-app op je beginscherm? Open de app en kies daar <strong>Apparaten › QR-code scannen</strong>."} {
 			if !strings.Contains(body, want) {
 				t.Errorf("%s: body lacks %q", path, want)
 			}
@@ -143,6 +152,23 @@ func TestPairPageShowsCode(t *testing.T) {
 		// The iPhone hint is there but hidden until the script shows it.
 		if !regexp.MustCompile(`<p id="iphone-hint"[^>]* hidden>`).MatchString(body) {
 			t.Errorf("%s: iPhone hint not hidden by default", path)
+		}
+	}
+}
+
+func TestPairPageEnglish(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	_, body := get(t, h, "/p/K7MQ2F", "en")
+	for _, want := range []string{"Pair a TV", "Your TV asks to pair with code",
+		"Choose the Yomi server your TV belongs to. You sign in there and confirm the pairing.",
+		"<h2>Choose your server</h2>",
+		`data-with-servers="Another server">Your server&#39;s address</label>`,
+		"Paste the link from your invitation, or type the address, for example abc123.s.yomi.watch:8098.",
+		"Enter your server&#39;s address.", "That is not a valid address.", "Continue",
+		"<footer><p>Yomi Connect only remembers, in this browser, which servers you use.</p></footer>",
+		"Already signed in to the Yomi app on your home screen? Open the app and choose <strong>Devices › Scan QR code</strong> there."} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body lacks %q", want)
 		}
 	}
 }

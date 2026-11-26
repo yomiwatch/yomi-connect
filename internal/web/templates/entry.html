@@ -8,6 +8,7 @@
 <label for="address">{{.T.EntryAddress}}</label>
 <input id="address" type="text" inputmode="url" autocomplete="url" autocapitalize="none" spellcheck="false" aria-describedby="address-hint">
 <p id="address-hint" class="field-hint">{{.T.EntryAddressHint}}</p>
+<p id="address-empty" class="error" role="alert" hidden>{{.T.EmptyAddress}}</p>
 <p id="address-error" class="error" role="alert" hidden>{{.T.InvalidAddress}}</p>
 <button type="submit">{{.T.Continue}}</button>
 </form>

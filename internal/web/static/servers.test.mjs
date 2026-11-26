@@ -48,6 +48,8 @@ test("normalizes typed addresses", () => {
   assert.equal(normalizeAddress("abc.s.yomi.watch:8098"), "https://abc.s.yomi.watch:8098");
   assert.equal(normalizeAddress("HTTPS://Media.Example/x?y"), "https://media.example");
   assert.equal(normalizeAddress("https://media.example:443"), "https://media.example");
+  // The link from an invitation works as is: only its server is kept.
+  assert.equal(normalizeAddress("https://abc123.s.yomi.watch:8098/uitnodiging/XYZ"), "https://abc123.s.yomi.watch:8098");
   assert.equal(normalizeAddress("http://x.example"), null);
   assert.equal(normalizeAddress(""), null);
   assert.equal(normalizeAddress("   "), null);
