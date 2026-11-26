@@ -112,7 +112,7 @@ func TestPublicAddressAndURLs(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv, _ = s.GetServer(ctx, "abc")
-	if srv.PublicIP != "203.0.113.7" || srv.PublicPort != 9443 {
+	if srv.PublicIP != "203.0.113.7" || srv.PublicPort != 9443 || srv.LANRecordSet {
 		t.Fatalf("got %+v", srv)
 	}
 	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch:9443" {
@@ -155,7 +155,7 @@ func TestStoreMigratesPublicColumns(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv, err := s.GetServer(context.Background(), "a")
-		if err != nil || srv.LANIP != "192.168.1.5" || srv.PublicIP != "" || srv.PublicPort != 0 {
+		if err != nil || srv.LANIP != "192.168.1.5" || srv.PublicIP != "" || srv.PublicPort != 0 || srv.LANRecordSet {
 			t.Fatalf("got %+v, %v", srv, err)
 		}
 		s.Close()

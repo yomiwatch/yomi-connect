@@ -395,7 +395,8 @@ func (s *Service) setCustomURL(w http.ResponseWriter, r *http.Request, id, u str
 
 // setLANAddress points lan.<id> at the LAN IP and <id> at the public IP (if
 // any) or else the LAN IP, then stores the address. DNS is only called for
-// a record whose IP changes (a new port alone is only stored): the stored
+// a record whose IP changes, or for a lan.<id> record never written (a new
+// port alone is only stored): the stored
 // state never runs ahead of DNS, and the per-server lock keeps it that way.
 func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id string, a store.Address) {
 	cur, unlock, ok := s.lockServer(w, r, id)
@@ -403,13 +404,16 @@ func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id strin
 		return
 	}
 	defer unlock()
-	if a.LANIP != cur.LANIP {
+	// Servers registered before the LAN name have no lan.<id> record yet:
+	// write it on their first update, even with an unchanged LAN IP.
+	if a.LANIP != cur.LANIP || !cur.LANRecordSet {
 		if err := s.dns.SetA(r.Context(), s.lanHostname(id), a.LANIP); err != nil {
 			s.dnsFailed("set-a", id, err)
 			writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
 			return
 		}
 	}
+	a.LANRecordSet = true
 	if target := recordIP(a.PublicIP, a.LANIP); target != recordIP(cur.PublicIP, cur.LANIP) {
 		if err := s.dns.SetA(r.Context(), s.hostname(id), target); err != nil {
 			s.dnsFailed("set-a", id, err)

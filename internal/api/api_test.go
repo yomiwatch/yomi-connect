@@ -2042,3 +2042,32 @@ func TestCustomURLDeletesBothRecords(t *testing.T) {
 		t.Fatalf("LANURL = %q", got)
 	}
 }
+
+// A server whose address was stored before the LAN name existed gets
+// lan.<id> on its first update, even with the same LAN IP; only once.
+func TestLANRecordWrittenForOldServer(t *testing.T) {
+	d := &countingDNS{Memory: dns.NewMemory()}
+	e := newEnvWith(t, d)
+	c := e.newServerClient(t)
+	if err := d.Memory.SetA(ctx, c.ID+"."+zone, "192.168.2.6"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetAddress(ctx, c.ID, store.Address{LANIP: "192.168.2.6", Port: 8443}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+			t.Fatal(err)
+		}
+		if d.setA != 1 {
+			t.Fatalf("SetA %d times, expected 1", d.setA)
+		}
+	}
+	if got := d.A("lan." + c.ID + "." + zone); got != "192.168.2.6" {
+		t.Fatalf("lan A = %q", got)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if !srv.LANRecordSet {
+		t.Fatalf("flag not stored: %+v", srv)
+	}
+}
