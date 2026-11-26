@@ -233,7 +233,7 @@ func remember(server, back string) string {
 
 func TestRememberAccepts(t *testing.T) {
 	h, asked := newHandler(known{"https://abc.s.yomi.watch:8098": true, "https://media.example": true}, true)
-	resp, body := get(t, h, remember("https://ABC.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/profielen"), "nl")
+	resp, body := get(t, h, remember("https://ABC.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/profiles"), "nl")
 	if resp.StatusCode != 200 {
 		t.Fatalf("status %d: %s", resp.StatusCode, body)
 	}
@@ -242,11 +242,11 @@ func TestRememberAccepts(t *testing.T) {
 	if s, _ := meta(body, "yomi-server"); s != "https://abc.s.yomi.watch:8098" {
 		t.Errorf("yomi-server %q", s)
 	}
-	if b, _ := meta(body, "yomi-back"); b != "https://abc.s.yomi.watch:8098/profielen" {
+	if b, _ := meta(body, "yomi-back"); b != "https://abc.s.yomi.watch:8098/profiles" {
 		t.Errorf("yomi-back %q", b)
 	}
 	if !strings.Contains(body, "Even geduld…") || !strings.Contains(body, "<noscript>") ||
-		!strings.Contains(body, `href="https://abc.s.yomi.watch:8098/profielen"`) {
+		!strings.Contains(body, `href="https://abc.s.yomi.watch:8098/profiles"`) {
 		t.Errorf("body %s", body)
 	}
 	if (*asked)[0] != "https://abc.s.yomi.watch:8098" {
@@ -285,26 +285,26 @@ func TestRememberRefuses(t *testing.T) {
 	good := "https://abc.s.yomi.watch:8098"
 	cases := []struct{ server, back string }{
 		{"https://unknown.example", "https://unknown.example/x"},
-		{"http://abc.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/profielen"},
-		{"http://abc.s.yomi.watch:8098", "http://abc.s.yomi.watch:8098/profielen"},
-		{good + "/profielen", good + "/profielen"},
-		{good + "?x=1", good + "/profielen"},
-		{good + "#x", good + "/profielen"},
-		{"https://user@abc.s.yomi.watch:8098", good + "/profielen"},
+		{"http://abc.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/profiles"},
+		{"http://abc.s.yomi.watch:8098", "http://abc.s.yomi.watch:8098/profiles"},
+		{good + "/profiles", good + "/profiles"},
+		{good + "?x=1", good + "/profiles"},
+		{good + "#x", good + "/profiles"},
+		{"https://user@abc.s.yomi.watch:8098", good + "/profiles"},
 		{good, "https://evil.example/x"},
 		{good, "//evil.example"},
 		{good, "//abc.s.yomi.watch:8098/x"},
-		{good, "/profielen"},
+		{good, "/profiles"},
 		{good, "javascript:alert(1)"},
-		{good, "http://abc.s.yomi.watch:8098/profielen"},
-		{good, "https://abc.s.yomi.watch:8099/profielen"},
-		{good, "https://abc.s.yomi.watch/profielen"},
-		{good, "https://user@abc.s.yomi.watch:8098/profielen"},
+		{good, "http://abc.s.yomi.watch:8098/profiles"},
+		{good, "https://abc.s.yomi.watch:8099/profiles"},
+		{good, "https://abc.s.yomi.watch/profiles"},
+		{good, "https://user@abc.s.yomi.watch:8098/profiles"},
 		{good, "https://abc.s.yomi.watch:8098"},
 		{good, "https://abc.s.yomi.watch:8098\\@evil.example/"},
 		{good, "https://abc.s.yomi.watch:8098/a\nb"},
 		{good, ""},
-		{"", good + "/profielen"},
+		{"", good + "/profiles"},
 		{"", ""},
 		{"https://media.example", "https://media.example.evil.example/"},
 	}

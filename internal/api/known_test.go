@@ -106,7 +106,7 @@ func TestRememberRateLimit(t *testing.T) {
 	e := newEnv(t)
 	id := e.storedServer(t, store.Address{LANIP: "192.168.2.6", Port: 8098})
 	origin := "https://" + id + "." + zone + ":8098"
-	path := "/remember?server=" + origin + "&back=" + origin + "/profielen"
+	path := "/remember?server=" + origin + "&back=" + origin + "/profiles"
 	for i := range 61 {
 		resp, err := noRedirect.Get(e.srv.URL + path)
 		if err != nil {

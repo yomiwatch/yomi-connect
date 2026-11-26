@@ -49,7 +49,7 @@ test("normalizes typed addresses", () => {
   assert.equal(normalizeAddress("HTTPS://Media.Example/x?y"), "https://media.example");
   assert.equal(normalizeAddress("https://media.example:443"), "https://media.example");
   // The link from an invitation works as is: only its server is kept.
-  assert.equal(normalizeAddress("https://abc123.s.yomi.watch:8098/uitnodiging/XYZ"), "https://abc123.s.yomi.watch:8098");
+  assert.equal(normalizeAddress("https://abc123.s.yomi.watch:8098/invite/XYZ"), "https://abc123.s.yomi.watch:8098");
   assert.equal(normalizeAddress("http://x.example"), null);
   assert.equal(normalizeAddress(""), null);
   assert.equal(normalizeAddress("   "), null);
@@ -58,8 +58,8 @@ test("normalizes typed addresses", () => {
 });
 
 test("builds the targets", () => {
-  assert.equal(pairTarget("https://a.example", "K7MQ2F"), "https://a.example/koppelen?code=K7MQ2F");
-  assert.equal(signInTarget("https://a.example"), "https://a.example/inloggen");
+  assert.equal(pairTarget("https://a.example", "K7MQ2F"), "https://a.example/pair?code=K7MQ2F");
+  assert.equal(signInTarget("https://a.example"), "https://a.example/login");
 });
 
 test("reads the name from the fragment", () => {

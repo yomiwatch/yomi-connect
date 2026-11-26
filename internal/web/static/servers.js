@@ -50,14 +50,14 @@ export function normalizeAddress(input) {
   }
 }
 
-/** `${server}/koppelen?code=${code}` */
+/** `${server}/pair?code=${code}` */
 export function pairTarget(server, code) {
-  return `${server}/koppelen?code=${encodeURIComponent(code)}`;
+  return `${server}/pair?code=${encodeURIComponent(code)}`;
 }
 
-/** `${server}/inloggen` */
+/** `${server}/login` */
 export function signInTarget(server) {
-  return `${server}/inloggen`;
+  return `${server}/login`;
 }
 
 /** The name from a fragment "#name=…" (decoded, trimmed, at most 64 characters), else "". */
