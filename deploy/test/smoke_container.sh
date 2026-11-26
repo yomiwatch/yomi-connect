@@ -60,6 +60,7 @@ SECONDARY_NS="ns2.example.invalid ns3.example.invalid"
 SECONDARY_AXFR_IPS="127.0.0.1"
 SECONDARY_NOTIFY_IPS="127.0.0.1"
 PSL_TXT=https://github.com/publicsuffix/list/pull/1234
+TV_APP_HOST=tv-app.yomi.watch
 EOF
 
 echo "---- first run"
@@ -112,6 +113,8 @@ check "DNS rate limit in ufw's before.rules and before6.rules" bash -c "grep -q 
 check "secondary exempt from the DNS rate limit" grep -q -- '-A yomi-dns-limit -s 127.0.0.1 -j RETURN' /etc/ufw/before.rules
 check "Caddy runtime directory drop-in" grep -qx 'RuntimeDirectory=caddy' /etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf
 check "Caddyfile is valid with the admin socket" caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+check "Caddyfile has the TV app site" grep -qx 'tv-app.yomi.watch {' /etc/caddy/Caddyfile
+check "TV app releases directory" bash -c "[[ \$(stat -c '%a %U' /var/www/yomi-tv/releases) == '755 root' && ! -e /var/www/yomi-tv/current ]]"
 check "sshd AllowUsers" bash -c "sshd -T | grep -qx 'allowusers alice' && sshd -T | grep -qx 'allowusers deploy'"
 check "journald retention" grep -qx 'MaxRetentionSec=30day' /etc/systemd/journald.conf.d/50-yomi-retention.conf
 check "no origin warnings for unattended-upgrades" bash -c "! grep -q 'unattended-upgrades will NOT update' /root/run1.log"

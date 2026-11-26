@@ -78,7 +78,7 @@ example=$(grep -oE '^(# )?[A-Z_0-9]+=' "$DEPLOY_DIR/vps.env.example" | tr -d '=#
 for v in ADMIN_USER ADMIN_SSH_KEY ADMIN_SUDO DEPLOY_SSH_KEY VPS_IPV4 VPS_IPV6 API_HOST ZONE NS_HOST \
 	HOSTMASTER_EMAIL ACME_EMAIL SECONDARY_NS SECONDARY_AXFR_IPS SECONDARY_NOTIFY_IPS TSIG_KEY_NAME \
 	TSIG_ALGORITHM TSIG_SECRET AXFR_ALLOW_UNSIGNED_IPS PSL_TXT TMDB_KEY PDNS_SERIES BACKUP_DIR BACKUP_KEEP_DAYS AUTO_REBOOT_TIME \
-	DEPLOY_PUBKEYS RELEASE_SIGNING_PUBKEYS BACKUP_AGE_RECIPIENTS DNS_RATELIMIT_QPS; do
+	DEPLOY_PUBKEYS RELEASE_SIGNING_PUBKEYS BACKUP_AGE_RECIPIENTS DNS_RATELIMIT_QPS TV_APP_HOST; do
 	assert_contains "$example" "$v " "vps.env.example variables"
 done
 
@@ -168,6 +168,11 @@ invalid "API_HOST=Connect.Yomi.Watch" "API_HOST"
 invalid "NS_HOST=ns1.s.yomi.watch" "NS_HOST must be outside ZONE"
 invalid "HOSTMASTER_EMAIL=host.master@yomi.watch" "HOSTMASTER_EMAIL"
 invalid "ACME_EMAIL=not-an-email" "ACME_EMAIL"
+invalid "TV_APP_HOST=TV-App.yomi.watch" "TV_APP_HOST must be a lowercase DNS name"
+invalid "TV_APP_HOST=https://tv-app.yomi.watch" "TV_APP_HOST must be a lowercase DNS name"
+invalid "TV_APP_HOST=connect.yomi.watch" "TV_APP_HOST must differ"
+invalid "TV_APP_HOST=ns1.yomi.watch" "TV_APP_HOST must differ"
+invalid "TV_APP_HOST=tv.s.yomi.watch" "TV_APP_HOST must be outside ZONE"
 invalid 'SECONDARY_NS="ns2.he.net bad_name"' "SECONDARY_NS: 'bad_name'"
 invalid 'SECONDARY_AXFR_IPS="1.2.3.4/40"' "SECONDARY_AXFR_IPS"
 invalid 'SECONDARY_AXFR_IPS=""' "SECONDARY_AXFR_IPS is empty"
@@ -258,6 +263,52 @@ assert_contains "$dropin" "RuntimeDirectory=caddy"
 caddy=$(rendered render_caddyfile "ACME_EMAIL=ops@yomi.watch" "API_HOST=api.example.org")
 assert_contains "$caddy" "email ops@yomi.watch"
 assert_contains "$caddy" "api.example.org {"
+
+# The Connect site alone, as render_caddyfile rendered it before TV_APP_HOST.
+connect_site() { render_template "$FILES/Caddyfile.tmpl" CADDY_EMAIL_LINE CADDY_ADMIN_SOCKET API_HOST; }
+
+test_case "Caddyfile without TV_APP_HOST is exactly the Connect site"
+plain=$(rendered connect_site)
+assert_eq "$plain" "$(rendered render_caddyfile)" "Caddyfile without TV_APP_HOST"
+assert_eq "$plain" "$(rendered render_caddyfile "TV_APP_HOST=")" "Caddyfile with an empty TV_APP_HOST"
+assert_not_contains "$plain" "file_server"
+assert_not_contains "$plain" "yomi-tv"
+check_config "TV_APP_HOST="
+assert_eq 0 "$RC" "exit code with an empty TV_APP_HOST"
+
+test_case "Caddyfile with TV_APP_HOST adds a static site for the TV app"
+check_config "TV_APP_HOST=tv-app.yomi.watch."
+assert_eq 0 "$RC" "exit code"
+caddy=$(rendered render_caddyfile "TV_APP_HOST=tv-app.yomi.watch.")
+[[ $caddy == "$plain"$'\n'* ]] || fail_test "the Connect site does not come first, unchanged"
+tv=${caddy#"$plain"}
+assert_contains "$tv" $'\ntv-app.yomi.watch {\n'
+assert_contains "$tv" "root * /var/www/yomi-tv/current"
+assert_contains "$tv" "encode zstd gzip"
+assert_contains "$tv" 'Strict-Transport-Security "max-age=31536000"'
+assert_contains "$tv" 'X-Content-Type-Options "nosniff"'
+assert_contains "$tv" "format json"
+assert_contains "$tv" "@entry path / /index.html"$'\n\t'"header @entry Cache-Control \"no-cache\""
+assert_contains "$tv" "path /assets/*"
+assert_contains "$tv" 'header @hashed Cache-Control "public, max-age=31536000, immutable"'
+assert_contains "$tv" $'\tfile_server\n'
+for no in "Content-Security-Policy \"" "X-Frame-Options \"" try_files reverse_proxy; do
+	assert_not_contains "$tv" "$no" "TV app site"
+done
+[[ ! $caddy =~ @[A-Z_]+@ ]] || fail_test "Caddyfile has an unreplaced placeholder ${BASH_REMATCH[0]}"
+# Syntax check with a real Caddy that is recent enough for the Connect site
+# (log_skip needs 2.8+; Debian's own package is older; smoke_container.sh
+# checks with Caddy's repository).
+printf '%s\n' "$plain" >"$WORK/Caddyfile"
+if command -v caddy >/dev/null 2>&1 && caddy adapt --adapter caddyfile --config "$WORK/Caddyfile" >/dev/null 2>&1; then
+	for variant in "TV_APP_HOST=tv-app.yomi.watch" "ACME_EMAIL=ops@yomi.watch"$'\n'"TV_APP_HOST=tv.example.org"; do
+		rendered render_caddyfile "$variant" >"$WORK/Caddyfile"
+		caddy adapt --adapter caddyfile --config "$WORK/Caddyfile" >/dev/null 2>"$WORK/caddy.err" ||
+			fail_test "caddy adapt rejects the Caddyfile ($variant): $(cat "$WORK/caddy.err")"
+	done
+else
+	echo "  (no Caddy 2.8+ here; Caddyfile syntax not checked)"
+fi
 
 test_case "yomi-connect env file matches the shared contract"
 env=$(rendered render_env)
@@ -483,7 +534,7 @@ assert_eq two "$(cat "$WORK/out/file")" "content"
 test_case "static files are present for every unit and template the script installs"
 for f in yomi-connect.service.tmpl yomi-connect-backup.service.tmpl yomi-connect-backup.timer \
 	yomi-connect-watchdog.service yomi-connect-watchdog.timer sshd-hardening.conf.tmpl \
-	fail2ban-yomi.local powerdns.pref pdns.conf.tmpl Caddyfile.tmpl unattended-upgrades.conf.tmpl; do
+	fail2ban-yomi.local powerdns.pref pdns.conf.tmpl Caddyfile.tmpl Caddyfile-tv-app.tmpl unattended-upgrades.conf.tmpl; do
 	assert_file_exists "$DEPLOY_DIR/files/$f"
 done
 if command -v systemd-analyze >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then

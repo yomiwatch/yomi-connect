@@ -11,7 +11,8 @@
 # ufw, sshd hardening (keys only, no root login) after checking that the
 # admin can log in, PowerDNS Authoritative (repo.powerdns.com, SQLite, API on
 # localhost, AXFR/NOTIFY with TSIG to the secondaries, the zone), Caddy
-# (Caddy's repo, TLS + reverse proxy), the yomi-connect service user, env
+# (Caddy's repo, TLS + reverse proxy; optionally the static TV app at
+# TV_APP_HOST), the yomi-connect service user, env
 # file, systemd unit, activate/backup/watchdog scripts and timers, and a
 # restricted `deploy` user for GitHub Actions. At the end it prints the DNS
 # records for the registrar, the GitHub settings and a verification checklist.
@@ -42,6 +43,8 @@ BACKUP_RECIPIENTS_FILE=$ETC_DIR/backup-recipients
 SIGNING_NAMESPACE=yomi-connect-release
 CADDY_ADMIN_SOCKET=/run/caddy/admin.sock
 CADDY_DROPIN=/etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf
+# The TV app's releases (deploy/deploy-tv.sh), served by Caddy at TV_APP_HOST.
+TV_APP_ROOT=/var/www/yomi-tv
 JOURNALD_DROPIN=/etc/systemd/journald.conf.d/50-yomi-retention.conf
 UFW_BEGIN="# BEGIN yomi-connect DNS rate limit (managed by setup-vps.sh)"
 UFW_END="# END yomi-connect DNS rate limit"
@@ -214,7 +217,7 @@ apply_defaults() {
 	: "${DNS_RATELIMIT_QPS:=50}"
 	: "${VPS_IPV4:=}" "${VPS_IPV6:=}" "${ACME_EMAIL:=}" "${PSL_TXT:=}" "${TMDB_KEY:=}"
 	: "${ADMIN_SUDO:=nopasswd}"
-	: "${API_HOST:=connect.yomi.watch}"
+	: "${API_HOST:=connect.yomi.watch}" "${TV_APP_HOST:=}"
 	: "${ZONE:=s.yomi.watch}"
 	: "${NS_HOST:=ns1.yomi.watch}"
 	: "${HOSTMASTER_EMAIL:=hostmaster@yomi.watch}"
@@ -239,6 +242,7 @@ apply_defaults() {
 	ZONE=${ZONE%.}
 	NS_HOST=${NS_HOST%.}
 	API_HOST=${API_HOST%.}
+	TV_APP_HOST=${TV_APP_HOST%.}
 	if [[ -z $SECONDARY_NOTIFY_IPS ]]; then
 		local a
 		for a in $SECONDARY_AXFR_IPS; do
@@ -319,6 +323,15 @@ validate_config() {
 	done
 	[[ $NS_HOST != *".$ZONE" ]] || errors+=("NS_HOST must be outside ZONE (its address lives at the registrar)")
 	[[ $API_HOST != *".$ZONE" && $API_HOST != "$ZONE" ]] || errors+=("API_HOST must be outside ZONE")
+	if [[ -n $TV_APP_HOST ]]; then
+		if ! is_hostname "$TV_APP_HOST"; then
+			errors+=("TV_APP_HOST must be a lowercase DNS name or empty (got '$TV_APP_HOST')")
+		elif [[ $TV_APP_HOST == "$API_HOST" || $TV_APP_HOST == "$NS_HOST" ]]; then
+			errors+=("TV_APP_HOST must differ from API_HOST and NS_HOST")
+		elif [[ $TV_APP_HOST == *".$ZONE" || $TV_APP_HOST == "$ZONE" ]]; then
+			errors+=("TV_APP_HOST must be outside ZONE")
+		fi
+	fi
 	if [[ ! $HOSTMASTER_EMAIL =~ ^[a-z0-9_+-]+@([a-z0-9-]+\.)+[a-z]{2,63}$ ]]; then
 		errors+=("HOSTMASTER_EMAIL must be an address like hostmaster@yomi.watch (no dots before the @)")
 	fi
@@ -465,7 +478,11 @@ render_pdns_conf() {
 		PRIMARY_SETTING DISABLE_AXFR ALLOW_AXFR_IPS ALSO_NOTIFY SOA_MNAME SOA_RNAME
 }
 
-render_caddyfile() { render_template "$FILES/Caddyfile.tmpl" CADDY_EMAIL_LINE CADDY_ADMIN_SOCKET API_HOST; }
+# Only the Connect site, plus a second site block when TV_APP_HOST is set.
+render_caddyfile() {
+	render_template "$FILES/Caddyfile.tmpl" CADDY_EMAIL_LINE CADDY_ADMIN_SOCKET API_HOST
+	[[ -z $TV_APP_HOST ]] || render_template "$FILES/Caddyfile-tv-app.tmpl" TV_APP_HOST TV_APP_ROOT
+}
 
 render_caddy_dropin() {
 	cat <<'EOF'
@@ -1142,8 +1159,14 @@ setup_powerdns() {
 }
 
 setup_caddy() {
-	step "Caddy ($API_HOST)"
+	step "Caddy ($API_HOST${TV_APP_HOST:+, $TV_APP_HOST})"
 	local tmp
+	if [[ -n $TV_APP_HOST ]]; then
+		# deploy-tv.sh unpacks releases here; until the first one there is
+		# no `current` and Caddy answers 404.
+		install -d -m 0755 -o root -g root "$TV_APP_ROOT" "$TV_APP_ROOT/releases"
+		info "TV app: $TV_APP_ROOT/releases (deploy with deploy/deploy-tv.sh)"
+	fi
 	tmp=$(mktemp)
 	render_caddyfile >"$tmp"
 	caddy adapt --adapter caddyfile --config "$tmp" >/dev/null 2>&1 || {
@@ -1279,6 +1302,10 @@ EOF
 	[[ -z $VPS_IPV6 ]] || record "$API_HOST." AAAA "$VPS_IPV6"
 	record "$NS_HOST." A "$VPS_IPV4"
 	[[ -z $VPS_IPV6 ]] || record "$NS_HOST." AAAA "$VPS_IPV6"
+	if [[ -n $TV_APP_HOST ]]; then
+		record "$TV_APP_HOST." A "$VPS_IPV4"
+		[[ -z $VPS_IPV6 ]] || record "$TV_APP_HOST." AAAA "$VPS_IPV6"
+	fi
 	for ns in $NS_RECORDS; do
 		record "$ZONE." NS "$ns"
 	done
@@ -1326,6 +1353,12 @@ EOF
    Manual deploy from a checkout (your own deploy and signing keys): save the
    host key lines above as ~/.ssh/yomi-connect-known_hosts, then
      deploy/deploy.sh --host $VPS_IPV4
+EOF
+	[[ -z $TV_APP_HOST ]] || cat <<EOF
+   TV app (build it first: npm run build in the yomi-tv checkout):
+     deploy/deploy-tv.sh --host $VPS_IPV4 --user $ADMIN_USER --site $TV_APP_HOST
+EOF
+	cat <<EOF
 
 5. Verify:
     dig +norecurse @$VPS_IPV4 $ZONE SOA        # answer with the aa flag
@@ -1338,6 +1371,11 @@ EOF
 	done
 	cat <<EOF
     curl -sS -o /dev/null -w '%{http_code}\\n' https://$API_HOST/v1/config   # any HTTP status: TLS works (/healthz is not public)
+EOF
+	[[ -z $TV_APP_HOST ]] || cat <<EOF
+    curl -sS -o /dev/null -w '%{http_code}\\n' https://$TV_APP_HOST/   # TV app: 404 until the first deploy-tv.sh, then 200
+EOF
+	cat <<EOF
     ssh $ADMIN_USER@$VPS_IPV4 curl -fsS 127.0.0.1:$LISTEN_PORT/healthz   # after the first release
     sudo systemctl status yomi-connect pdns caddy
     sudo ufw status verbose && sudo fail2ban-client status sshd

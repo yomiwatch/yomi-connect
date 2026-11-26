@@ -232,7 +232,7 @@ Yomi Connect runs natively on one Debian 12 or 13 VPS, without Docker:
 
 | Part | Installed from | Listens on |
 |---|---|---|
-| Caddy (TLS for `connect.yomi.watch`, reverse proxy) | Caddy's apt repository | 80, 443 (tcp + udp) |
+| Caddy (TLS for `connect.yomi.watch`, reverse proxy; optionally the static TV app at `tv-app.yomi.watch`) | Caddy's apt repository | 80, 443 (tcp + udp) |
 | yomi-connect (static binary under systemd, hardened unit) | GitHub release, `/opt/yomi-connect/releases/<version>/` | 127.0.0.1:8080 |
 | PowerDNS Authoritative **4.9 or newer** (SQLite backend, authoritative for `s.yomi.watch`) | `repo.powerdns.com` (`auth-49` series, pinned in `/etc/apt/preferences.d/yomi-powerdns`); Debian 12's own 4.7 is too old for the API's rrset filtering | 53 (tcp + udp); API on 127.0.0.1:8081 |
 
@@ -244,6 +244,7 @@ Everything lives in `deploy/`:
 | `activate.sh` | Installed as `/usr/local/sbin/yomi-connect-activate`: verifies the checksum and release signature, installs and activates a release; rolls back if `/healthz` fails |
 | `backup.sh`, `watchdog.sh` | Daily database backup; restart a service that stops answering |
 | `deploy.sh` | Manual deploy from a Mac (emergencies) |
+| `deploy-tv.sh` | Deploy (and roll back) the Yomi TV app from a Mac, see [TV app](#tv-app-optional) |
 | `files/` | systemd units and timers, Caddyfile and PowerDNS templates, sshd/fail2ban/unattended-upgrades config |
 | `test/` | Script tests (`deploy/test/run.sh`; uses Docker on macOS, runs in CI). Optional, with Docker: `smoke_container.sh` (setup in Debian 12/13 containers, PowerDNS DNS/API/TSIG checks) and `e2e_systemd.sh` (full setup with systemd, deploys over SSH, rollback, watchdog, backup) |
 
@@ -272,7 +273,7 @@ chmod 600 deploy/vps.env
 $EDITOR deploy/vps.env
 ```
 
-Set at least the admin user and key, `VPS_IPV4` (and `VPS_IPV6`), `DEPLOY_PUBKEYS` (both deploy `.pub` files, one per line; the older single `DEPLOY_SSH_KEY` still works and is added to them), `RELEASE_SIGNING_PUBKEYS` (both release `.pub` files, one per line; required), `BACKUP_AGE_RECIPIENTS` (the `age1...` public key) and the secondaries. `DNS_RATELIMIT_QPS` (default 50) sets the per-source query limit on port 53.
+Set at least the admin user and key, `VPS_IPV4` (and `VPS_IPV6`), `DEPLOY_PUBKEYS` (both deploy `.pub` files, one per line; the older single `DEPLOY_SSH_KEY` still works and is added to them), `RELEASE_SIGNING_PUBKEYS` (both release `.pub` files, one per line; required), `BACKUP_AGE_RECIPIENTS` (the `age1...` public key) and the secondaries. `DNS_RATELIMIT_QPS` (default 50) sets the per-source query limit on port 53. `TV_APP_HOST` (e.g. `tv-app.yomi.watch`; empty: none) adds the [TV app](#tv-app-optional) site.
 
 Copy `deploy/` to the fresh VPS and run the setup as root, with `-t` so it can ask questions:
 
@@ -298,7 +299,7 @@ sshd allows 4 authentication attempts (`MaxAuthTries 4`). If your SSH agent hold
 - journald keeps logs for at most 30 days (`/etc/systemd/journald.conf.d/50-yomi-retention.conf`).
 - SSH hardening (`/etc/ssh/sshd_config.d/10-yomi-hardening.conf`: keys only, no root login, `AllowUsers` the admin and the deploy user): only after checking that your key is installed and the admin can sudo, and after you confirm in a second terminal that `ssh <admin>@<ip> sudo -n true && echo OK` works (with `ADMIN_SUDO=password`: `ssh -t <admin>@<ip> 'sudo -v && echo OK'`). The new config is checked with `sshd -t` (and rolled back if it fails) before sshd is reloaded; the current session stays open. Answering anything but `yes` skips this step; re-run later.
 - PowerDNS: SQLite database `/var/lib/powerdns/pdns.sqlite3`, config `/etc/powerdns/pdns.d/yomi.conf`, API key generated once, zone `s.yomi.watch` (kind primary, `SOA-EDIT-API=DEFAULT`, NS records for this VPS and the secondaries, `_psl` TXT if `PSL_TXT` is set). PowerDNS only gets scrypt hashes of the API key and of a generated `webserver-password`; the plain API key lives only in `/etc/yomi-connect/env`. Zone transfers (AXFR) always require the TSIG key, from any address (`allow-axfr-ips` stays empty); only addresses listed in `AXFR_ALLOW_UNSIGNED_IPS`, meant for a secondary provider without TSIG support, may transfer without it. NOTIFY goes to the NS names and `SECONDARY_NOTIFY_IPS` (default: the plain addresses in `SECONDARY_AXFR_IPS`). TCP is limited to 512 connections, 4 per client and 20 s per connection (PowerDNS cannot exempt the secondaries from this; 4 still leaves room for AXFR). Beyond the firewall limit above PowerDNS has no response rate limiting; put dnsdist in front if abuse ever becomes a problem.
-- Caddy with `/etc/caddy/Caddyfile` (compression, security headers, JSON access log in the journal: `journalctl -u caddy`; requests to `/v1/pair/{token}` are not logged, whatever the method, since the token gives access to the pairing result; `/healthz` answers 404 from outside). Caddy's admin API listens on the unix socket `/run/caddy/admin.sock` (directory 0750, via the drop-in `/etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf`) instead of `localhost:2019`.
+- Caddy with `/etc/caddy/Caddyfile` (compression, security headers, JSON access log in the journal: `journalctl -u caddy`; requests to `/v1/pair/{token}` are not logged, whatever the method, since the token gives access to the pairing result; `/healthz` answers 404 from outside). Caddy's admin API listens on the unix socket `/run/caddy/admin.sock` (directory 0750, via the drop-in `/etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf`) instead of `localhost:2019`. With `TV_APP_HOST` set, a second site serves the TV app from `/var/www/yomi-tv/current` (see [TV app](#tv-app-optional)).
 - The `yomi-connect` system user, `/etc/yomi-connect/env` (root only, read by systemd), the systemd unit (sandboxed; it may only bind its listen port and, with PowerDNS, only talk to localhost and public addresses, never to private, link-local, CGNAT or multicast networks: the reachability check and the check of a public address dial servers on the internet), and the backup and watchdog timers (their units are sandboxed too).
 - `/etc/yomi-connect/release-signers` (root, 0644): the `RELEASE_SIGNING_PUBKEYS` in `allowed_signers` format, namespace `yomi-connect-release`; each key's comment names the signer in the logs.
 - A `deploy` user whose keys (one `restrict,command=` line per key in `DEPLOY_PUBKEYS`) may only run `sudo /usr/local/sbin/yomi-connect-activate` (sudoers allows exactly that command without arguments). Deploy keys can only activate signed releases.
@@ -315,6 +316,7 @@ In the `yomi.watch` zone at the registrar (mijn.host), with the VPS address:
 | `ns1.yomi.watch` | A (and AAAA) | VPS |
 | `s.yomi.watch` | NS | `ns1.yomi.watch` |
 | `s.yomi.watch` | NS | each secondary's name server (e.g. `ns2.he.net`) |
+| `tv-app.yomi.watch` | A (and AAAA) | VPS (only with `TV_APP_HOST`) |
 
 `ns1.yomi.watch` lies outside `s.yomi.watch`, so its plain A record in `yomi.watch` is all the "glue" needed.
 
@@ -370,6 +372,24 @@ ssh admin@203.0.113.10 'sudo systemctl status yomi-connect pdns caddy; sudo ufw 
 ```
 
 Then pair a TV from yomi-server with the "Automatic" address option.
+
+### TV app (optional)
+
+The Yomi TV app (repository `yomi-tv`, a static Vite build) can be served from the same VPS at `TV_APP_HOST`:
+
+1. Set `TV_APP_HOST=tv-app.yomi.watch` in `vps.env`, add its A (and AAAA) record at the registrar (step 2) and re-run `setup-vps.sh`. Setup adds a second site to the Caddyfile and creates `/var/www/yomi-tv/releases/` (root, 0755). Until the first deploy there is no `current` and every request gets 404; Caddy gets the certificate as soon as the DNS record points at the VPS.
+2. Build and deploy from the Mac, as the admin user (SSH and sudo; with `ADMIN_SUDO=password` sudo asks for the password, the session has a terminal):
+
+   ```sh
+   (cd ../yomi-tv && npm run build)
+   deploy/deploy-tv.sh --host 203.0.113.10 --site tv-app.yomi.watch [--dist ../yomi-tv/dist] [--build] \
+       [--version V] [--user admin] [--identity ~/.ssh/id_ed25519] [--known-hosts ~/.ssh/yomi-connect-known_hosts]
+   ```
+
+   It packs the dist directory (which must contain `index.html`), uploads it and unpacks it to `/var/www/yomi-tv/releases/<version>/` (root:root, files 0644, directories 0755; archives with absolute paths, `..` or links are refused), switches the `current` symlink atomically and keeps the last 5 releases (plus the one that was live before). `--build` runs `npm run build` in the directory above `--dist` first; by default the existing build is deployed as it is. The version defaults to the UTC time plus `git describe --tags --always --dirty` of the yomi-tv checkout (e.g. `20261126T190400Z-5217a6f`); an existing version is refused. With `--site` it then fetches `https://<site>/` from `--host` (`curl --resolve`, so before the DNS record is live too) and checks that the new `index.html` is served; without `--site` that check is skipped. The host key is checked against the same known_hosts file as `deploy.sh` and never accepted on first use. Defaults from the environment: `YOMI_ADMIN_USER` (else your local user name), `YOMI_ADMIN_IDENTITY` (else ssh's own choice), `YOMI_KNOWN_HOSTS`, `YOMI_TV_DIST` (else `../yomi-tv/dist` next to this checkout), `YOMI_TV_SITE`.
+3. Rollback: `deploy/deploy-tv.sh --host 203.0.113.10 --list` lists the releases (`*` marks the live one), `deploy/deploy-tv.sh --host 203.0.113.10 --switch <version>` makes another one live. Nothing needs restarting: Caddy follows the symlink on every request.
+
+Caching: `/` and `/index.html` are sent with `Cache-Control: no-cache` (always revalidated, so a deploy is picked up at the next load), files under `/assets/` (Vite's hashed names) with `public, max-age=31536000, immutable`. There is no fallback to `index.html`: the app only lives at `/`, any other path is a 404. The site has compression, the JSON access log, HSTS, `nosniff` and `Referrer-Policy: no-referrer`, but deliberately no Content-Security-Policy (the app talks to any home server) and no `X-Frame-Options` (the TV platform may embed it).
 
 ### Operations
 

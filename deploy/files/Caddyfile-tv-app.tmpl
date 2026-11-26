@@ -1,0 +1,41 @@
+
+# The Yomi TV app (TV_APP_HOST): the static build of yomi-tv, installed by
+# deploy/deploy-tv.sh as /var/www/yomi-tv/releases/<version>/ with the
+# `current` symlink pointing at the live one. Until the first deploy there is
+# no `current` and every request gets 404.
+@TV_APP_HOST@ {
+	encode zstd gzip
+
+	# No Content-Security-Policy and no X-Frame-Options: the app talks to
+	# any home server and to the pairing service, and the TV platform may
+	# embed it.
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Access log to stderr, which systemd sends to the journal:
+	#   journalctl -u caddy
+	log {
+		format json
+	}
+
+	root * @TV_APP_ROOT@/current
+
+	# The entry page names the current hashed assets: always revalidated.
+	@entry path / /index.html
+	header @entry Cache-Control "no-cache"
+	# Vite's hashed file names never change content: cached for a year.
+	# Only for files that exist, so a 404 is never cached.
+	@hashed {
+		path /assets/*
+		file
+	}
+	header @hashed Cache-Control "public, max-age=31536000, immutable"
+
+	# No fallback to index.html: the app only lives at /, so an unknown
+	# path is a 404.
+	file_server
+}
