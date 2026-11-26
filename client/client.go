@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -48,6 +49,9 @@ type Client struct {
 	err  error // set by New for an unacceptable baseURL; returned by every call
 	priv ed25519.PrivateKey
 	http *http.Client
+	// http4 only dials IPv4, for updates whose source address Connect
+	// takes as the server's public IPv4 address.
+	http4 *http.Client
 }
 
 // New creates a Client. id is "" before registration. baseURL must be an
@@ -56,20 +60,36 @@ type Client struct {
 // every call returns an error.
 func New(baseURL string, priv ed25519.PrivateKey, id string) *Client {
 	return &Client{
-		ID:   id,
-		Now:  time.Now,
-		base: strings.TrimRight(baseURL, "/"),
-		err:  checkBaseURL(baseURL),
-		priv: priv,
-		http: &http.Client{
-			Timeout: 10 * time.Second,
-			// A redirect could move a signed request to plain http or to
-			// another host; the service never redirects.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return errors.New("yomi connect: redirects are not followed")
-			},
+		ID:    id,
+		Now:   time.Now,
+		base:  strings.TrimRight(baseURL, "/"),
+		err:   checkBaseURL(baseURL),
+		priv:  priv,
+		http:  newHTTPClient(nil),
+		http4: newHTTPClient(ipv4Transport()),
+	}
+}
+
+func newHTTPClient(t http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport: t,
+		Timeout:   10 * time.Second,
+		// A redirect could move a signed request to plain http or to
+		// another host; the service never redirects.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("yomi connect: redirects are not followed")
 		},
 	}
+}
+
+// ipv4Transport is the default transport, but dialing only over IPv4.
+func ipv4Transport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	t.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return d.DialContext(ctx, "tcp4", addr)
+	}
+	return t
 }
 
 // Err reports whether the Client is usable: it returns the error every call
@@ -109,14 +129,46 @@ func (c *Client) Register(ctx context.Context) (protocol.RegisterResponse, error
 	return res, nil
 }
 
-// SetAddress sets the LAN address; the service sets the A record <id>.<zone>.
+// PutAddress sets the address. With a LAN address the service points
+// lan.<id>.<zone> at the LAN IP, and <id>.<zone> at the LAN IP or, with
+// req.PublicPort > 0, at the public IPv4 address the request comes from;
+// such a request is therefore sent over IPv4 only. Errors (*Error) include
+// 400 protocol.CodeNoPublicIP when that source address is not public.
+//
+// A custom URL, or an older service, answers without a body: the result is
+// then the zero AddressResponse and nil.
+func (c *Client) PutAddress(ctx context.Context, req protocol.AddressRequest) (protocol.AddressResponse, error) {
+	if c.ID == "" {
+		return protocol.AddressResponse{}, errors.New("yomi connect: not registered yet")
+	}
+	hc := c.http
+	if req.PublicPort > 0 {
+		hc = c.http4
+	}
+	data, err := c.sendVia(ctx, hc, http.MethodPut, "/v1/servers/"+url.PathEscape(c.ID)+"/address", req, true)
+	if err != nil {
+		return protocol.AddressResponse{}, err
+	}
+	var res protocol.AddressResponse
+	if len(bytes.TrimSpace(data)) == 0 { // 204 without a body
+		return res, nil
+	}
+	if err := json.Unmarshal(data, &res); err != nil {
+		return protocol.AddressResponse{}, fmt.Errorf("yomi connect: invalid response: %w", err)
+	}
+	return res, nil
+}
+
+// SetAddress sets the LAN address (internet access off); see PutAddress.
 func (c *Client) SetAddress(ctx context.Context, lanIP string, port int) error {
-	return c.serverCall(ctx, http.MethodPut, "address", protocol.AddressRequest{LANIP: lanIP, Port: port})
+	_, err := c.PutAddress(ctx, protocol.AddressRequest{LANIP: lanIP, Port: port})
+	return err
 }
 
 // SetCustomURL sets a custom https URL instead of a LAN address.
 func (c *Client) SetCustomURL(ctx context.Context, url string) error {
-	return c.serverCall(ctx, http.MethodPut, "address", protocol.AddressRequest{CustomURL: url})
+	_, err := c.PutAddress(ctx, protocol.AddressRequest{CustomURL: url})
+	return err
 }
 
 // SetChallenge sets an ACME DNS-01 TXT value on _acme-challenge.<id>.<zone>.
@@ -188,6 +240,11 @@ func (c *Client) do(ctx context.Context, method, path string, in any, signed boo
 // send sends a request and returns the body of a successful (2xx) response;
 // any other status becomes an *Error.
 func (c *Client) send(ctx context.Context, method, path string, in any, signed bool) ([]byte, error) {
+	return c.sendVia(ctx, c.http, method, path, in, signed)
+}
+
+// sendVia is send over hc.
+func (c *Client) sendVia(ctx context.Context, hc *http.Client, method, path string, in any, signed bool) ([]byte, error) {
 	if c.err != nil {
 		return nil, c.err
 	}
@@ -218,7 +275,7 @@ func (c *Client) send(ctx context.Context, method, path string, in any, signed b
 		// baseURL); the service verifies against r.URL.Path.
 		req.Header.Set("Authorization", protocol.SignRequest(c.priv, c.ID, method, req.URL.Path, now(), body))
 	}
-	resp, err := c.http.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}

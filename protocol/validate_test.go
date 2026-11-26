@@ -3,6 +3,7 @@ package protocol
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -32,6 +33,22 @@ func TestValidSecretHash(t *testing.T) {
 		if ValidSecretHash(s) {
 			t.Errorf("ValidSecretHash(%q) = true", s)
 		}
+	}
+}
+
+func TestPublicIPv4(t *testing.T) {
+	for in, want := range map[string]bool{
+		"203.0.113.7": true, "8.8.8.8": true, "198.51.100.1": true,
+		"10.0.0.1": false, "172.16.0.1": false, "192.168.1.1": false, "127.0.0.1": false,
+		"100.64.0.1": false, "100.127.255.254": false, "169.254.1.1": false, "0.0.0.0": false,
+		"224.0.0.1": false, "255.255.255.255": false, "2001:db8::1": false, "::ffff:8.8.8.8": false,
+	} {
+		if got := PublicIPv4(netip.MustParseAddr(in)); got != want {
+			t.Errorf("PublicIPv4(%s) = %v, want %v", in, got, want)
+		}
+	}
+	if PublicIPv4(netip.Addr{}) {
+		t.Error("PublicIPv4(invalid) = true")
 	}
 }
 

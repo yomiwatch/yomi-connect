@@ -15,10 +15,28 @@ type RegisterResponse struct {
 }
 
 // AddressRequest sets the address: either LANIP+Port or CustomURL.
+//
+// With LANIP+Port, PublicPort > 0 turns internet access on: <id>.<zone>
+// then points at the public IPv4 address Connect sees the request come
+// from (send it over IPv4), and the server is reachable on PublicPort
+// there. PublicPort 0 points <id>.<zone> back at the LAN IP.
+// lan.<id>.<zone> always points at the LAN IP. PublicPort is not allowed
+// with CustomURL.
 type AddressRequest struct {
-	LANIP     string `json:"lanIP,omitempty"`
-	Port      int    `json:"port,omitempty"`
-	CustomURL string `json:"customURL,omitempty"`
+	LANIP      string `json:"lanIP,omitempty"`
+	Port       int    `json:"port,omitempty"`
+	CustomURL  string `json:"customURL,omitempty"`
+	PublicPort int    `json:"publicPort,omitempty"`
+}
+
+// AddressResponse is the response to a LAN address update (a custom URL is
+// answered with 204). PublicIP is the public IPv4 address <id>.<zone> now
+// points at, empty when internet access is off. Older versions of Yomi
+// Connect answered 204 without a body.
+type AddressResponse struct {
+	Hostname    string `json:"hostname"`
+	LANHostname string `json:"lanHostname,omitempty"`
+	PublicIP    string `json:"publicIP,omitempty"`
 }
 
 // ChallengeRequest sets an ACME DNS-01 challenge value.
@@ -100,14 +118,19 @@ const (
 	// CodePublicKeyTaken (409): a server with this public key is already
 	// registered; generate a new key pair to register again.
 	CodePublicKeyTaken = "public_key_taken"
-	// CodeInvalidAddressRequest (400): neither or both of LAN address and custom URL given.
+	// CodeInvalidAddressRequest (400): neither or both of LAN address and
+	// custom URL given, or a public port without a LAN address.
 	CodeInvalidAddressRequest = "invalid_address_request"
 	// CodeInvalidCustomURL (400): the custom URL is not acceptable (see NormalizeCustomURL).
 	CodeInvalidCustomURL = "invalid_custom_url"
 	// CodeInvalidLANIP (400): the LAN IP is not a private IPv4 address.
 	CodeInvalidLANIP = "invalid_lan_ip"
-	// CodeInvalidPort (400): the port is not between 1 and 65535.
+	// CodeInvalidPort (400): the port is not between 1 and 65535, or the
+	// public port is not 0 or between 1 and 65535.
 	CodeInvalidPort = "invalid_port"
+	// CodeNoPublicIP (400): internet access was asked for (publicPort), but
+	// the request did not come from a public IPv4 address (see PublicIPv4).
+	CodeNoPublicIP = "no_public_ip"
 	// CodeDNSFailed (502): the DNS provider could not set or delete the record.
 	CodeDNSFailed = "dns_failed"
 	// CodeInvalidChallenge (400): the ACME challenge value is not 1–255 base64url characters.

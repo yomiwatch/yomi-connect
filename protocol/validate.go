@@ -18,6 +18,39 @@ var privateRanges = []netip.Prefix{
 	netip.MustParsePrefix("192.168.0.0/16"),
 }
 
+// nonPublicRanges are IPv4 ranges that are not reachable from the internet
+// (besides privateRanges): "this network", loopback, CGNAT, link-local,
+// multicast and the reserved 240/4 (which includes the broadcast address).
+var nonPublicRanges = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+// PublicIPv4 reports whether a is an IPv4 address that can be reached from
+// the internet: not private, loopback, link-local, CGNAT (100.64/10),
+// unspecified, multicast, reserved or broadcast. IPv6 (also IPv4-mapped)
+// is not accepted.
+func PublicIPv4(a netip.Addr) bool {
+	if !a.Is4() {
+		return false
+	}
+	for _, p := range privateRanges {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	for _, p := range nonPublicRanges {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidSecretHash reports whether s is a pairing secret hash: base64url
 // without padding of a SHA-256 digest, i.e. exactly 43 characters of the
 // base64url alphabet that decode (strictly) to 32 bytes.

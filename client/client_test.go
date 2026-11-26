@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -160,5 +162,56 @@ func TestClaimPairingInvalidResponse(t *testing.T) {
 	})
 	if _, err := c.ClaimPairing(context.Background(), "K7P4QX"); err == nil || !strings.Contains(err.Error(), "invalid response") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// An older service answers an address update with 204 and no body.
+func TestPutAddressOldService204(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	res, err := c.PutAddress(context.Background(), protocol.AddressRequest{LANIP: "192.168.2.6", Port: 8098})
+	if err != nil || res != (protocol.AddressResponse{}) {
+		t.Fatalf("got %+v %v", res, err)
+	}
+}
+
+func TestPutAddressDecodesResponse(t *testing.T) {
+	var got protocol.AddressRequest
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PUT" || r.URL.Path != "/v1/servers/abc234defg/address" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		json.NewDecoder(r.Body).Decode(&got)
+		w.Write([]byte(`{"hostname":"abc234defg.s.yomi.watch","lanHostname":"lan.abc234defg.s.yomi.watch","publicIP":"203.0.113.7"}`))
+	})
+	req := protocol.AddressRequest{LANIP: "192.168.2.6", Port: 8098, PublicPort: 9443}
+	res, err := c.PutAddress(context.Background(), req)
+	want := protocol.AddressResponse{Hostname: "abc234defg.s.yomi.watch", LANHostname: "lan.abc234defg.s.yomi.watch", PublicIP: "203.0.113.7"}
+	if err != nil || res != want || got != req {
+		t.Fatalf("got %+v %v, sent %+v", res, err, got)
+	}
+}
+
+// With a public port the update goes over IPv4, so Connect sees the public
+// IPv4 address: a service reachable only over IPv6 cannot be dialed.
+func TestPutAddressPublicUsesIPv4(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skip("no IPv6 loopback:", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"hostname":"x"}`))
+	}))
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	c := client.New(srv.URL, priv, "abc234defg")
+	if _, err := c.PutAddress(context.Background(), protocol.AddressRequest{LANIP: "192.168.2.6", Port: 8098}); err != nil {
+		t.Fatalf("LAN-only update over IPv6: %v", err)
+	}
+	if _, err := c.PutAddress(context.Background(), protocol.AddressRequest{LANIP: "192.168.2.6", Port: 8098, PublicPort: 8098}); err == nil {
+		t.Fatal("public update reached an IPv6-only service")
 	}
 }

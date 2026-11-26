@@ -27,19 +27,47 @@ type Server struct {
 	LANIP     string
 	Port      int
 	CustomURL string
-	CreatedAt time.Time
+	// PublicIP and PublicPort are set while internet access is on: <id>.<zone>
+	// then points at PublicIP, and the server listens on PublicPort there.
+	PublicIP   string
+	PublicPort int
+	CreatedAt  time.Time
 }
 
-// URL returns the address of the server: CustomURL if set, else
-// https://<id>.<zone>:<port> when a LAN IP is set, else "".
+// Address is what SetAddress stores: a LAN address (optionally with a
+// public address), or a custom URL.
+type Address struct {
+	LANIP      string
+	Port       int
+	CustomURL  string
+	PublicIP   string
+	PublicPort int
+}
+
+// URL returns the address of the server: CustomURL if set; else, while
+// internet access is on, https://<id>.<zone>[:<public port>] (no port for
+// 443); else https://<id>.<zone>:<port> when a LAN IP is set; else "".
 func (srv Server) URL(zone string) string {
-	if srv.CustomURL != "" {
+	switch {
+	case srv.CustomURL != "":
 		return srv.CustomURL
-	}
-	if srv.LANIP != "" {
+	case srv.PublicPort == 443:
+		return fmt.Sprintf("https://%s.%s", srv.ID, zone)
+	case srv.PublicPort > 0:
+		return fmt.Sprintf("https://%s.%s:%d", srv.ID, zone, srv.PublicPort)
+	case srv.LANIP != "":
 		return fmt.Sprintf("https://%s.%s:%d", srv.ID, zone, srv.Port)
 	}
 	return ""
+}
+
+// LANURL returns https://lan.<id>.<zone>:<port>, which always points at the
+// LAN IP, when a LAN IP is set and there is no custom URL; else "".
+func (srv Server) LANURL(zone string) string {
+	if srv.LANIP == "" || srv.CustomURL != "" {
+		return ""
+	}
+	return fmt.Sprintf("https://lan.%s.%s:%d", srv.ID, zone, srv.Port)
 }
 
 type Store struct{ db *sql.DB }
@@ -50,8 +78,17 @@ const schema = `CREATE TABLE IF NOT EXISTS servers (
 	lan_ip     TEXT NOT NULL DEFAULT '',
 	port       INTEGER NOT NULL DEFAULT 0,
 	custom_url TEXT NOT NULL DEFAULT '',
-	created_at TEXT NOT NULL
+	created_at TEXT NOT NULL,
+	public_ip   TEXT NOT NULL DEFAULT '',
+	public_port INTEGER NOT NULL DEFAULT 0
 )`
+
+// addedColumns are columns added after the first release, with their
+// definitions. Open adds any that an existing database lacks.
+var addedColumns = []struct{ name, def string }{
+	{"public_ip", "TEXT NOT NULL DEFAULT ''"},
+	{"public_port", "INTEGER NOT NULL DEFAULT 0"},
+}
 
 // indexes are created on every Open (also on existing databases). The
 // public_key index is not UNIQUE, so an existing database that already holds
@@ -82,7 +119,40 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("store: %w", err)
 		}
 	}
+	if err := addColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// addColumns adds the addedColumns that the servers table lacks.
+func addColumns(db *sql.DB) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('servers')`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range addedColumns {
+		if !have[c.name] {
+			if _, err := db.Exec(`ALTER TABLE servers ADD COLUMN ` + c.name + ` ` + c.def); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -125,8 +195,8 @@ func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 		created string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, public_key, lan_ip, port, custom_url, created_at FROM servers WHERE id = ?`, id).
-		Scan(&srv.ID, &pub, &srv.LANIP, &srv.Port, &srv.CustomURL, &created)
+		`SELECT id, public_key, lan_ip, port, custom_url, public_ip, public_port, created_at FROM servers WHERE id = ?`, id).
+		Scan(&srv.ID, &pub, &srv.LANIP, &srv.Port, &srv.CustomURL, &srv.PublicIP, &srv.PublicPort, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Server{}, ErrNotFound
 	}
@@ -140,10 +210,11 @@ func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 	return srv, nil
 }
 
-func (s *Store) SetAddress(ctx context.Context, id, lanIP string, port int, customURL string) error {
+// SetAddress replaces the stored address of server id with a.
+func (s *Store) SetAddress(ctx context.Context, id string, a Address) error {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE servers SET lan_ip = ?, port = ?, custom_url = ? WHERE id = ?`,
-		lanIP, port, customURL, id)
+		`UPDATE servers SET lan_ip = ?, port = ?, custom_url = ?, public_ip = ?, public_port = ? WHERE id = ?`,
+		a.LANIP, a.Port, a.CustomURL, a.PublicIP, a.PublicPort, id)
 	if err != nil {
 		return err
 	}

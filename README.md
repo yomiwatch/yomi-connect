@@ -1,6 +1,6 @@
 # yomi-connect
 
-Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a code and gives every server its own address `<id>.s.yomi.watch` with a valid certificate. **No video ever passes through this service**: it only manages pairing codes, DNS records (A records pointing to private IPv4 addresses) and ACME DNS-01 challenges.
+Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a code and gives every server its own address `<id>.s.yomi.watch` with a valid certificate. **No video ever passes through this service**: it only manages pairing codes, DNS records (two A records per server: `lan.<id>.s.yomi.watch` always points to the server's private IPv4 address, and `<id>.s.yomi.watch` to its public IPv4 address while internet access is on, otherwise to the same private address) and ACME DNS-01 challenges. The public address is the source address of the server's own signed update, never a value the server names. Nothing is stored about viewers.
 
 - Design (central document): [yomi-server/docs/superpowers/specs/2026-11-21-yomi-design.md](https://github.com/yomiwatch/yomi-server/blob/main/docs/superpowers/specs/2026-11-21-yomi-design.md)
 - Server: [yomi-server](https://github.com/yomiwatch/yomi-server)
@@ -11,7 +11,7 @@ Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a
 | Route | Caller | Purpose |
 |---|---|---|
 | `POST /v1/servers` | server | Register (public key); returns `id` and hostname |
-| `PUT /v1/servers/{id}/address` | server (signed) | Set LAN IP and port, or a custom `https://` URL |
+| `PUT /v1/servers/{id}/address` | server (signed) | Set LAN IP and port (optionally with internet access: `publicPort`), or a custom `https://` URL |
 | `PUT /v1/servers/{id}/acme-challenge` | server (signed) | Set a DNS-01 challenge |
 | `DELETE /v1/servers/{id}/acme-challenge` | server (signed) | Clear a DNS-01 challenge |
 | `POST /v1/pair` | TV (CORS) | Request a pairing code (6 characters, valid for 10 minutes) |
@@ -52,10 +52,11 @@ Errors are returned as JSON:
 | `forbidden` | 403 | `CodeForbidden` | Validly signed, but for a different server's `{id}` |
 | `invalid_public_key` | 400 | `CodeInvalidPublicKey` | Public key is not a base64url (unpadded) Ed25519 key, or is a small-order (weak) key |
 | `public_key_taken` | 409 | `CodePublicKeyTaken` | A server with this public key is already registered; generate a new key pair |
-| `invalid_address_request` | 400 | `CodeInvalidAddressRequest` | Give either `lanIP` + `port` or `customURL`, not both or neither |
+| `invalid_address_request` | 400 | `CodeInvalidAddressRequest` | Give either `lanIP` + `port` or `customURL`, not both or neither; `publicPort` only with `lanIP` + `port` |
 | `invalid_custom_url` | 400 | `CodeInvalidCustomURL` | Custom URL is not `https://`, has userinfo/path/query/fragment, has a non-ASCII or otherwise invalid host name, a port outside 1–65535 (or an empty port), is `localhost`/`*.localhost`, a loopback or unspecified IP, a host whose last label is numeric (browsers read it as IPv4), or is inside the Yomi zone. Accepted URLs are stored normalized (`https://host[:port]`, lower case, no trailing dot) |
 | `invalid_lan_ip` | 400 | `CodeInvalidLANIP` | LAN IP is not a private IPv4 address (10/8, 172.16/12, 192.168/16) |
-| `invalid_port` | 400 | `CodeInvalidPort` | Port is not between 1 and 65535 |
+| `invalid_port` | 400 | `CodeInvalidPort` | Port is not between 1 and 65535, or `publicPort` is not 0 (off) or between 1 and 65535 |
+| `no_public_ip` | 400 | `CodeNoPublicIP` | `publicPort` was given, but the request did not come from a public IPv4 address (it came over IPv6, or from a private, loopback, link-local, CGNAT 100.64/10, unspecified, multicast, reserved or broadcast address) |
 | `dns_failed` | 502 | `CodeDNSFailed` | The DNS provider could not set or delete the record |
 | `invalid_secret_hash` | 400 | `CodeInvalidSecretHash` | `secretHash` when requesting a pairing code is not unpadded base64url of 32 bytes (43 characters; see `protocol.ValidSecretHash`) |
 | `invalid_challenge` | 400 | `CodeInvalidChallenge` | ACME challenge value is not 1–255 base64url characters |
@@ -68,6 +69,20 @@ Errors are returned as JSON:
 | `no_address` | 412 | `CodeNoAddress` | The server has no address yet; call `PUT /v1/servers/{id}/address` first |
 
 ### Status codes per endpoint
+
+`PUT /v1/servers/{id}/address` (set by the server):
+
+The body is `{"lanIP": "192.168.2.6", "port": 8098}` (`protocol.AddressRequest`), optionally with `"publicPort": 8098` to turn internet access on, or `{"customURL": "https://media.example.com"}`. With a LAN address, `lan.<id>.<zone>` points at `lanIP`; `<id>.<zone>` points at the source IPv4 address of this request when `publicPort` is set, otherwise at `lanIP`. The source address is the TCP peer, or the last `X-Forwarded-For` value only when the peer is a trusted proxy. Send the update over IPv4 (`client.PutAddress` does this when `publicPort` is set). Leaving `publicPort` out points `<id>.<zone>` back at the LAN IP. A custom URL deletes both A records. DNS is only called for a record whose IP changes. Updates without `publicPort` from older servers work as before.
+
+| Status | Meaning |
+|---|---|
+| 200 | LAN address set; `{"hostname": "<id>.<zone>", "lanHostname": "lan.<id>.<zone>", "publicIP": "<ip>"}` (`protocol.AddressResponse`; `publicIP` only while internet access is on). Older versions of Yomi Connect answered 204 without a body; `client.PutAddress` then returns the zero response |
+| 204 | Custom URL set |
+| 400 | `invalid_json`, `invalid_address_request`, `invalid_custom_url`, `invalid_lan_ip`, `invalid_port` or `no_public_ip` |
+| 401 | `invalid_signature` |
+| 403 | `forbidden`: signed for a different server's `{id}` |
+| 429 | Too many updates (40 per hour per server) |
+| 502 | `dns_failed`: nothing was stored; retry |
 
 `POST /v1/pair` (request a pairing code):
 
@@ -112,7 +127,7 @@ Per-IP limits count IPv4 addresses one by one and IPv6 per /64, unless they say 
 - Requesting a pairing code: 30 per hour per IP and 300 per hour per IPv6 /48; at most 20 pending codes per IPv4 address or IPv6 /48 (429) and 10,000 pending codes in total (503).
 - Claiming: 10 per minute per server and per IP. Failed claims (unknown or malformed code): 20 per hour per server and 20 per hour per IP (IPv6 per /48); after that 429 until the hour is up. On top of that there are two global pools of 3000 failed claims per hour: one shared by servers registered less than 24 hours ago, one shared by older servers. When a pool is used up, the servers of that class get 429 for every claim (also with a valid code) until the window ends; the other class is not affected.
 - Configuration (`GET /v1/config`): 30 per hour per server and 60 per hour per IP.
-- Changing the address (`PUT /v1/servers/{id}/address`): 20 per hour per server (429). If the LAN IP stays the same, DNS is not called (a new port is still stored). Switching to a custom URL deletes the server's A record. Updates for one server are serialized, so DNS and the database cannot diverge.
+- Changing the address (`PUT /v1/servers/{id}/address`): 40 per hour per server (429). DNS is only called for a record whose IP changes (a new port alone is still stored). Switching to a custom URL deletes both of the server's A records. Updates for one server are serialized, so DNS and the database cannot diverge.
 - ACME (`PUT`/`DELETE /v1/servers/{id}/acme-challenge`): 20 per hour per server; setting a challenge is also limited to 60 per hour per IP (IPv6 per /48) and 500 per hour in total, to protect the Let's Encrypt rate limit that all servers share until the zone is on the Public Suffix List. At most 4 distinct TXT values at a time on `_acme-challenge.<id>.<zone>`; a fifth returns 409 (clear old values first). Setting the same value again does not create a second record.
 - Every rate limiter tracks at most 100,000 keys; when it is full, new keys are refused until old windows expire (keys already tracked keep working).
 
@@ -327,7 +342,7 @@ Yomi Connect is the authoritative source for `s.yomi.watch` through PowerDNS Aut
 - PowerDNS Authoritative 4.8 or newer (Yomi Connect uses the API's rrset filtering); the VPS setup installs 4.9 from the official PowerDNS repository.
 - Set `YOMI_DNS=powerdns` and `POWERDNS_API_KEY`; `POWERDNS_URL` and `POWERDNS_SERVER_ID` default to `http://127.0.0.1:8081` and `localhost`.
 
-Yomi Connect only changes rrsets of the zone set in `YOMI_CONNECT_ZONE`: one A record per server (`REPLACE`, TTL 60; deleted when the server switches to a custom URL or is removed as stale) and TXT records on `_acme-challenge.<id>.<zone>` (values added and removed one by one, TTL 60; the rrset is deleted when the last value goes, or as a whole when a stale server is removed). After every TXT change Yomi Connect asks PowerDNS to send a NOTIFY to the secondaries immediately, so they pick up ACME challenges within seconds; a failed NOTIFY is logged as a warning and does not fail the request (secondaries then catch up at the SOA refresh). DNS provider errors are logged with the operation, the server id and PowerDNS's status and message (never the API key). The API client does not follow redirects, so the API key is never sent elsewhere.
+Yomi Connect only changes rrsets of the zone set in `YOMI_CONNECT_ZONE`: two A records per server, `<id>.<zone>` and `lan.<id>.<zone>` (`REPLACE`, TTL 60; deleted when the server switches to a custom URL; `<id>.<zone>` is deleted when the server is removed as stale) and TXT records on `_acme-challenge.<id>.<zone>` (values added and removed one by one, TTL 60; the rrset is deleted when the last value goes, or as a whole when a stale server is removed). After every TXT change Yomi Connect asks PowerDNS to send a NOTIFY to the secondaries immediately, so they pick up ACME challenges within seconds; a failed NOTIFY is logged as a warning and does not fail the request (secondaries then catch up at the SOA refresh). DNS provider errors are logged with the operation, the server id and PowerDNS's status and message (never the API key). The API client does not follow redirects, so the API key is never sent elsewhere.
 
 The unit tests use an in-memory fake of the API. To also test against a real PowerDNS:
 
@@ -352,4 +367,4 @@ Because all servers live under `s.yomi.watch`, request that `s.yomi.watch` be ad
 
 ## Client package
 
-`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `SetAddress`, `SetCustomURL`, `SetChallenge`, `ClearChallenge`, `ClaimPairing` and `Config`. `ClaimPairing` returns a `protocol.ClaimResponse` whose `SecretHash` is empty for unbound codes. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The base URL must be `https://` (plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`, for tests); otherwise every call returns the error that `Client.Err()` reports. The client does not follow redirects. The shared types and signing live in `protocol`.
+`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `PutAddress` (returns a `protocol.AddressResponse`; with `PublicPort` set it connects over IPv4 only, so Connect sees the public IPv4 address), `SetAddress` and `SetCustomURL` (wrappers around `PutAddress` that drop the response), `SetChallenge`, `ClearChallenge`, `ClaimPairing` and `Config`. `ClaimPairing` returns a `protocol.ClaimResponse` whose `SecretHash` is empty for unbound codes. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The base URL must be `https://` (plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`, for tests); otherwise every call returns the error that `Client.Err()` reports. The client does not follow redirects. The shared types and signing live in `protocol`.

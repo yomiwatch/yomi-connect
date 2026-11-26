@@ -662,7 +662,7 @@ type claimer struct {
 func (e *env) newClaimer(t *testing.T) claimer {
 	t.Helper()
 	c, priv := e.newServerKey(t)
-	if err := e.st.SetAddress(ctx, c.ID, "192.168.2.6", 8443, ""); err != nil {
+	if err := e.st.SetAddress(ctx, c.ID, store.Address{LANIP: "192.168.2.6", Port: 8443}); err != nil {
 		t.Fatal(err)
 	}
 	return claimer{e: e, id: c.ID, priv: priv}
@@ -863,8 +863,8 @@ func TestSetAddressSameIPSkipsDNS(t *testing.T) {
 	if err := c.SetAddress(ctx, "192.168.2.6", 9443); err != nil {
 		t.Fatal(err)
 	}
-	if d.setA != 1 {
-		t.Fatalf("SetA %d times, expected 1", d.setA)
+	if d.setA != 2 { // <id> and lan.<id>
+		t.Fatalf("SetA %d times, expected 2", d.setA)
 	}
 	srv, _ := e.st.GetServer(ctx, c.ID)
 	if srv.Port != 9443 {
@@ -873,22 +873,22 @@ func TestSetAddressSameIPSkipsDNS(t *testing.T) {
 	if err := c.SetAddress(ctx, "192.168.2.7", 9443); err != nil {
 		t.Fatal(err)
 	}
-	if d.setA != 2 || d.A(c.ID+"."+zone) != "192.168.2.7" {
+	if d.setA != 4 || d.A(c.ID+"."+zone) != "192.168.2.7" || d.A("lan."+c.ID+"."+zone) != "192.168.2.7" {
 		t.Fatalf("SetA %d times, A = %q", d.setA, d.A(c.ID+"."+zone))
 	}
 }
 
-func TestSetAddressRateLimit(t *testing.T) {
+func TestAddressLimit(t *testing.T) {
 	e := newEnv(t)
 	c := e.register(t)
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 40; i++ {
 		if err := c.SetAddress(ctx, "192.168.2."+strconv.Itoa(i+1), 8443); err != nil {
 			t.Fatalf("change %d: %v", i+1, err)
 		}
 	}
 	wantError(t, c.SetAddress(ctx, "192.168.3.1", 8443), 429, protocol.CodeRateLimited)
 	wantError(t, c.SetCustomURL(ctx, "https://media.mydomain.example"), 429, protocol.CodeRateLimited)
-	if got := e.mem.A(c.ID + "." + zone); got != "192.168.2.20" {
+	if got := e.mem.A(c.ID + "." + zone); got != "192.168.2.40" {
 		t.Fatalf("A = %q", got)
 	}
 	// Another server has its own budget.
@@ -1214,7 +1214,7 @@ func (e *env) newClaimerAt(t *testing.T, createdAt time.Time) claimer {
 	if err := e.st.CreateServer(ctx, id, priv.Public().(ed25519.PublicKey), createdAt); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.SetAddress(ctx, id, "192.168.2.6", 8443, ""); err != nil {
+	if err := e.st.SetAddress(ctx, id, store.Address{LANIP: "192.168.2.6", Port: 8443}); err != nil {
 		t.Fatal(err)
 	}
 	return claimer{e: e, id: id, priv: priv}
@@ -1504,7 +1504,7 @@ func TestReplayRejected(t *testing.T) {
 	body := []byte(`{"lanIP":"192.168.2.9","port":8443}`)
 	path := "/v1/servers/" + c.id + "/address"
 	hdr := map[string]string{"Authorization": protocol.SignRequest(c.priv, c.id, "PUT", path, e.clock.Now(), body)}
-	if rec := serve(e.h, "PUT", path, "", body, hdr); rec.Code != 204 {
+	if rec := serve(e.h, "PUT", path, "", body, hdr); rec.Code != 200 {
 		t.Fatalf("first: %d", rec.Code)
 	}
 	rec := serve(e.h, "PUT", path, "", body, hdr)
@@ -1518,7 +1518,7 @@ func TestReplayRejected(t *testing.T) {
 	}
 	// ... and a fresh signature of the same request works.
 	hdr["Authorization"] = protocol.SignRequest(c.priv, c.id, "PUT", path, e.clock.Now(), body)
-	if rec := serve(e.h, "PUT", path, "", body, hdr); rec.Code != 204 {
+	if rec := serve(e.h, "PUT", path, "", body, hdr); rec.Code != 200 {
 		t.Fatalf("fresh signature: %d", rec.Code)
 	}
 }
@@ -1657,8 +1657,8 @@ func TestJanitorRemovesStaleServers(t *testing.T) {
 		return id
 	}
 	stale, withLAN, withURL, fresh := mk(old), mk(old), mk(old), mk(e.clock.Now().Add(-6*24*time.Hour))
-	e.st.SetAddress(ctx, withLAN, "192.168.2.6", 8443, "")
-	e.st.SetAddress(ctx, withURL, "", 0, "https://media.mydomain.example")
+	e.st.SetAddress(ctx, withLAN, store.Address{LANIP: "192.168.2.6", Port: 8443})
+	e.st.SetAddress(ctx, withURL, store.Address{CustomURL: "https://media.mydomain.example"})
 	// Leftover records of the stale server (e.g. an A record whose database
 	// write failed, and ACME challenges).
 	e.mem.SetA(ctx, stale+"."+zone, "192.168.2.7")
@@ -1856,5 +1856,189 @@ func TestPairStartJSONCORS(t *testing.T) {
 	rec = serve(e.h, "POST", "/v1/pair", "203.0.113.7", []byte(`{"secretHash":"x"}`), map[string]string{"Origin": origin, "Content-Type": "application/json"})
 	if rec.Code != 400 || rec.Header().Get("Access-Control-Allow-Origin") != origin {
 		t.Fatalf("invalid hash: %d %v", rec.Code, rec.Header())
+	}
+}
+
+// addressRec sends a signed address update straight to the handler from
+// remote (RemoteAddr), with an optional X-Forwarded-For.
+func (e *env) addressRec(priv ed25519.PrivateKey, id, remote, xff, body string) *httptest.ResponseRecorder {
+	path := "/v1/servers/" + id + "/address"
+	req := httptest.NewRequest("PUT", path, strings.NewReader(body))
+	req.RemoteAddr = remote
+	if xff != "" {
+		req.Header.Set("X-Forwarded-For", xff)
+	}
+	req.Header.Set("Authorization", protocol.SignRequest(priv, id, "PUT", path, e.clock.Now(), []byte(body)))
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	return rec
+}
+
+func addressResponse(t *testing.T, rec *httptest.ResponseRecorder) protocol.AddressResponse {
+	t.Helper()
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	var res protocol.AddressResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+const publicBody = `{"lanIP":"192.168.2.6","port":8098,"publicPort":8098}`
+
+func TestSetAddressSetsLANName(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	res, err := c.PutAddress(ctx, protocol.AddressRequest{LANIP: "192.168.2.6", Port: 8443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "192.168.2.6" {
+		t.Fatalf("A = %q", got)
+	}
+	if got := e.mem.A("lan." + c.ID + "." + zone); got != "192.168.2.6" {
+		t.Fatalf("lan A = %q", got)
+	}
+	want := protocol.AddressResponse{Hostname: c.ID + "." + zone, LANHostname: "lan." + c.ID + "." + zone}
+	if res != want {
+		t.Fatalf("response %+v, want %+v", res, want)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if got := srv.LANURL(zone); got != "https://lan."+c.ID+"."+zone+":8443" {
+		t.Fatalf("LANURL = %q", got)
+	}
+}
+
+func TestPublicAddressFromSource(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicBody))
+	want := protocol.AddressResponse{Hostname: c.ID + "." + zone, LANHostname: "lan." + c.ID + "." + zone, PublicIP: "203.0.113.7"}
+	if res != want {
+		t.Fatalf("response %+v, want %+v", res, want)
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "203.0.113.7" {
+		t.Fatalf("A = %q", got)
+	}
+	if got := e.mem.A("lan." + c.ID + "." + zone); got != "192.168.2.6" {
+		t.Fatalf("lan A = %q", got)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.PublicIP != "203.0.113.7" || srv.PublicPort != 8098 || srv.LANIP != "192.168.2.6" || srv.Port != 8098 {
+		t.Fatalf("stored %+v", srv)
+	}
+	if got := srv.URL(zone); got != "https://"+c.ID+"."+zone+":8098" {
+		t.Fatalf("URL = %q", got)
+	}
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", `{"lanIP":"192.168.2.6","port":8098,"publicPort":443}`))
+	srv, _ = e.st.GetServer(ctx, c.ID)
+	if got := srv.URL(zone); got != "https://"+c.ID+"."+zone {
+		t.Fatalf("URL = %q", got)
+	}
+	if got := srv.LANURL(zone); got != "https://lan."+c.ID+"."+zone+":8098" {
+		t.Fatalf("LANURL = %q", got)
+	}
+}
+
+func TestPublicAddressSameIPSkipsDNS(t *testing.T) {
+	d := &countingDNS{Memory: dns.NewMemory()}
+	e := newEnvWith(t, d)
+	c, priv := e.newServerKey(t)
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicBody))
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", `{"lanIP":"192.168.2.6","port":8098,"publicPort":9443}`))
+	if d.setA != 2 {
+		t.Fatalf("SetA %d times, expected 2", d.setA)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.PublicPort != 9443 {
+		t.Fatalf("stored %+v", srv)
+	}
+}
+
+func TestPublicAddressRefusesNonPublicSource(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	for _, remote := range []string{"192.168.1.1:1", "100.64.0.1:1", "[2001:db8::1]:1"} {
+		rec := e.addressRec(priv, c.ID, remote, "", publicBody)
+		if rec.Code != 400 || errorCode(rec) != protocol.CodeNoPublicIP {
+			t.Errorf("%s: %d %s", remote, rec.Code, rec.Body)
+		}
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "" {
+		t.Fatalf("A = %q", got)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.LANIP != "" || srv.PublicIP != "" {
+		t.Fatalf("stored %+v", srv)
+	}
+}
+
+func TestPublicAddressValidation(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	for body, code := range map[string]string{
+		`{"lanIP":"192.168.2.6","port":8098,"publicPort":65536}`:          protocol.CodeInvalidPort,
+		`{"lanIP":"192.168.2.6","port":8098,"publicPort":-1}`:             protocol.CodeInvalidPort,
+		`{"customURL":"https://media.mydomain.example","publicPort":443}`: protocol.CodeInvalidAddressRequest,
+		`{"publicPort":443}`: protocol.CodeInvalidAddressRequest,
+	} {
+		rec := e.addressRec(priv, c.ID, "203.0.113.7:4000", "", body)
+		if rec.Code != 400 || errorCode(rec) != code {
+			t.Errorf("%s: %d %s, expected %s", body, rec.Code, rec.Body, code)
+		}
+	}
+}
+
+func TestPublicAddressIgnoresForgedForwardedFor(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "198.51.100.1", publicBody))
+	if res.PublicIP != "203.0.113.7" {
+		t.Fatalf("publicIP %q", res.PublicIP)
+	}
+	// From the trusted proxy, X-Forwarded-For counts.
+	res = addressResponse(t, e.addressRec(priv, c.ID, "127.0.0.1:5000", "198.51.100.1", publicBody))
+	if res.PublicIP != "198.51.100.1" || e.mem.A(c.ID+"."+zone) != "198.51.100.1" {
+		t.Fatalf("publicIP %q, A %q", res.PublicIP, e.mem.A(c.ID+"."+zone))
+	}
+}
+
+func TestPublicOffPointsBackToLAN(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicBody))
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", `{"lanIP":"192.168.2.6","port":8098}`))
+	if res.PublicIP != "" {
+		t.Fatalf("publicIP %q", res.PublicIP)
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "192.168.2.6" {
+		t.Fatalf("A = %q", got)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.PublicIP != "" || srv.PublicPort != 0 {
+		t.Fatalf("stored %+v", srv)
+	}
+	if got := srv.URL(zone); got != "https://"+c.ID+"."+zone+":8098" {
+		t.Fatalf("URL = %q", got)
+	}
+}
+
+func TestCustomURLDeletesBothRecords(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetCustomURL(ctx, "https://media.mydomain.example"); err != nil {
+		t.Fatal(err)
+	}
+	if a, lan := e.mem.A(c.ID+"."+zone), e.mem.A("lan."+c.ID+"."+zone); a != "" || lan != "" {
+		t.Fatalf("A = %q, lan A = %q", a, lan)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if got := srv.LANURL(zone); got != "" {
+		t.Fatalf("LANURL = %q", got)
 	}
 }

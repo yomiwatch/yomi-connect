@@ -61,7 +61,7 @@ func TestNotFound(t *testing.T) {
 	if _, err := s.GetServer(ctx, "nope"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}
-	if err := s.SetAddress(ctx, "nope", "10.0.0.1", 1, ""); !errors.Is(err, ErrNotFound) {
+	if err := s.SetAddress(ctx, "nope", Address{LANIP: "10.0.0.1", Port: 1}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}
 }
@@ -76,7 +76,7 @@ func TestSetAddressAndURL(t *testing.T) {
 	if u := srv.URL("s.yomi.watch"); u != "" {
 		t.Fatalf("want empty, got %q", u)
 	}
-	if err := s.SetAddress(ctx, "abc", "192.168.1.5", 8920, ""); err != nil {
+	if err := s.SetAddress(ctx, "abc", Address{LANIP: "192.168.1.5", Port: 8920}); err != nil {
 		t.Fatal(err)
 	}
 	srv, _ = s.GetServer(ctx, "abc")
@@ -86,12 +86,79 @@ func TestSetAddressAndURL(t *testing.T) {
 	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch:8920" {
 		t.Fatalf("got %q", u)
 	}
-	if err := s.SetAddress(ctx, "abc", "192.168.1.5", 8920, "https://media.example.com"); err != nil {
+	if err := s.SetAddress(ctx, "abc", Address{LANIP: "192.168.1.5", Port: 8920, CustomURL: "https://media.example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	srv, _ = s.GetServer(ctx, "abc")
 	if u := srv.URL("s.yomi.watch"); u != "https://media.example.com" {
 		t.Fatalf("got %q", u)
+	}
+	if u := srv.LANURL("s.yomi.watch"); u != "" {
+		t.Fatalf("LANURL with custom URL: %q", u)
+	}
+}
+
+func TestPublicAddressAndURLs(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if err := s.CreateServer(ctx, "abc", key(3), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := s.GetServer(ctx, "abc")
+	if u := srv.LANURL("s.yomi.watch"); u != "" {
+		t.Fatalf("LANURL without address: %q", u)
+	}
+	if err := s.SetAddress(ctx, "abc", Address{LANIP: "192.168.1.5", Port: 8098, PublicIP: "203.0.113.7", PublicPort: 9443}); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ = s.GetServer(ctx, "abc")
+	if srv.PublicIP != "203.0.113.7" || srv.PublicPort != 9443 {
+		t.Fatalf("got %+v", srv)
+	}
+	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch:9443" {
+		t.Fatalf("URL %q", u)
+	}
+	if u := srv.LANURL("s.yomi.watch"); u != "https://lan.abc.s.yomi.watch:8098" {
+		t.Fatalf("LANURL %q", u)
+	}
+	srv.PublicPort = 443
+	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch" {
+		t.Fatalf("URL %q", u)
+	}
+}
+
+// A database created before the public_* columns opens, and its rows read
+// as having no public address.
+func TestStoreMigratesPublicColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`CREATE TABLE servers (
+	id         TEXT PRIMARY KEY,
+	public_key BLOB NOT NULL,
+	lan_ip     TEXT NOT NULL DEFAULT '',
+	port       INTEGER NOT NULL DEFAULT 0,
+	custom_url TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+)`,
+		`INSERT INTO servers (id, public_key, lan_ip, port, created_at) VALUES ('a', x'0101', '192.168.1.5', 8098, '2026-01-01T00:00:00Z')`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	for range 2 { // the migration runs on every Open
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := s.GetServer(context.Background(), "a")
+		if err != nil || srv.LANIP != "192.168.1.5" || srv.PublicIP != "" || srv.PublicPort != 0 {
+			t.Fatalf("got %+v, %v", srv, err)
+		}
+		s.Close()
 	}
 }
 
@@ -171,8 +238,8 @@ func TestStaleServers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.SetAddress(ctx, "oldaddr", "192.168.1.5", 8443, "")
-	s.SetAddress(ctx, "oldurl", "", 0, "https://media.example.com")
+	s.SetAddress(ctx, "oldaddr", Address{LANIP: "192.168.1.5", Port: 8443})
+	s.SetAddress(ctx, "oldurl", Address{CustomURL: "https://media.example.com"})
 	before := now.Add(-7 * 24 * time.Hour)
 	ids, err := s.ListStale(ctx, before, 10)
 	if err != nil {

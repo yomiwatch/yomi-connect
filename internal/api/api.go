@@ -64,7 +64,7 @@ const (
 	defaultMaxFailedClaims                       = 3000       // per hour, per pool (new / established)
 	acmePerServer                                = 20         // set + clear, per hour
 	acmeSetPer48, acmeSetGlobal                  = 60, 500    // set only, per hour
-	addressPerServer                             = 20         // per hour
+	addressPerServer                             = 40         // per hour
 	configPerServer, configPer64                 = 30, 60     // per hour
 	signedPer64                                  = 600        // signed requests, per minute
 
@@ -327,7 +327,7 @@ func (s *Service) handleAddress(w http.ResponseWriter, r *http.Request, srv stor
 		return
 	}
 	switch {
-	case req.CustomURL != "" && (req.LANIP != "" || req.Port != 0):
+	case req.CustomURL != "" && (req.LANIP != "" || req.Port != 0 || req.PublicPort != 0):
 		writeError(w, http.StatusBadRequest, protocol.CodeInvalidAddressRequest, "provide either a LAN address with a port or a custom URL")
 	case req.CustomURL != "":
 		u, err := protocol.NormalizeCustomURL(req.CustomURL, s.cfg.Zone)
@@ -345,16 +345,33 @@ func (s *Service) handleAddress(w http.ResponseWriter, r *http.Request, srv stor
 			writeError(w, http.StatusBadRequest, protocol.CodeInvalidPort, "port must be between 1 and 65535")
 			return
 		}
-		s.setLANAddress(w, r, srv.ID, req.LANIP, req.Port)
+		if req.PublicPort < 0 || req.PublicPort > 65535 {
+			writeError(w, http.StatusBadRequest, protocol.CodeInvalidPort, "public port must be between 1 and 65535")
+			return
+		}
+		a := store.Address{LANIP: req.LANIP, Port: req.Port}
+		if req.PublicPort > 0 {
+			// The public address is where this request comes from; the
+			// server never names it, so it cannot point the name elsewhere.
+			ip := s.clientIP(r)
+			if !protocol.PublicIPv4(ip) {
+				writeError(w, http.StatusBadRequest, protocol.CodeNoPublicIP, "the request did not come from a public IPv4 address")
+				return
+			}
+			a.PublicIP, a.PublicPort = ip.String(), req.PublicPort
+		}
+		s.setLANAddress(w, r, srv.ID, a)
 	default:
 		writeError(w, http.StatusBadRequest, protocol.CodeInvalidAddressRequest, "provide either a LAN address with a port or a custom URL")
 	}
 }
 
-// setCustomURL stores the (normalized) custom URL and then removes the A
-// record, which would otherwise keep pointing at the old LAN address. The
+func (s *Service) lanHostname(id string) string { return "lan." + s.hostname(id) }
+
+// setCustomURL stores the (normalized) custom URL and then removes both A
+// records, which would otherwise keep pointing at the old address. The
 // database goes first so the stored LAN IP never claims a record that is
-// gone; the delete runs every time, so a retry after a DNS failure still
+// gone; the deletes run every time, so a retry after a DNS failure still
 // removes a leftover record.
 func (s *Service) setCustomURL(w http.ResponseWriter, r *http.Request, id, u string) {
 	_, unlock, ok := s.lockServer(w, r, id)
@@ -362,39 +379,60 @@ func (s *Service) setCustomURL(w http.ResponseWriter, r *http.Request, id, u str
 		return
 	}
 	defer unlock()
-	if err := s.st.SetAddress(r.Context(), id, "", 0, u); err != nil {
+	if err := s.st.SetAddress(r.Context(), id, store.Address{CustomURL: u}); err != nil {
 		writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
 		return
 	}
-	if err := s.dns.DeleteA(r.Context(), s.hostname(id)); err != nil {
-		s.dnsFailed("delete-a", id, err)
-		writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be deleted")
-		return
+	for _, name := range []string{s.hostname(id), s.lanHostname(id)} {
+		if err := s.dns.DeleteA(r.Context(), name); err != nil {
+			s.dnsFailed("delete-a", id, err)
+			writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be deleted")
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// setLANAddress sets the A record and stores the address. If the IP stays
-// the same (only the port changes) DNS is already correct: the stored state
-// never runs ahead of DNS, and the per-server lock keeps it that way.
-func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id, ip string, port int) {
+// setLANAddress points lan.<id> at the LAN IP and <id> at the public IP (if
+// any) or else the LAN IP, then stores the address. DNS is only called for
+// a record whose IP changes (a new port alone is only stored): the stored
+// state never runs ahead of DNS, and the per-server lock keeps it that way.
+func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id string, a store.Address) {
 	cur, unlock, ok := s.lockServer(w, r, id)
 	if !ok {
 		return
 	}
 	defer unlock()
-	if ip != cur.LANIP {
-		if err := s.dns.SetA(r.Context(), s.hostname(id), ip); err != nil {
+	if a.LANIP != cur.LANIP {
+		if err := s.dns.SetA(r.Context(), s.lanHostname(id), a.LANIP); err != nil {
 			s.dnsFailed("set-a", id, err)
 			writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
 			return
 		}
 	}
-	if err := s.st.SetAddress(r.Context(), id, ip, port, ""); err != nil {
+	if target := recordIP(a.PublicIP, a.LANIP); target != recordIP(cur.PublicIP, cur.LANIP) {
+		if err := s.dns.SetA(r.Context(), s.hostname(id), target); err != nil {
+			s.dnsFailed("set-a", id, err)
+			writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
+			return
+		}
+	}
+	if err := s.st.SetAddress(r.Context(), id, a); err != nil {
 		writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, protocol.AddressResponse{
+		Hostname: s.hostname(id), LANHostname: s.lanHostname(id), PublicIP: a.PublicIP,
+	})
+}
+
+// recordIP is the IP that <id>.<zone> points at: the public IP while
+// internet access is on, else the LAN IP ("" for a custom URL).
+func recordIP(publicIP, lanIP string) string {
+	if publicIP != "" {
+		return publicIP
+	}
+	return lanIP
 }
 
 // dnsFailed logs a DNS provider error, so a wrong API key or a missing zone
