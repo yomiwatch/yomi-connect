@@ -189,6 +189,9 @@ The pages store nothing on the server and Yomi Connect does not log page request
 
 Every page is sent with `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` (no inline scripts or styles, no third-party requests), `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
 
+**In the browser.** `pages.js` (an ES module with `servers.js`) keeps the list of servers this browser used in `localStorage` under `yomi.servers`: at most ten entries `{url, name, lastUsed}`, newest first, only on the visitor's own device. Yomi Connect never sees the list, makes no requests from the scripts, and never learns usernames, passwords or email addresses. The name of a server travels only in the URL fragment (`#naam=...`, never sent to any server). The pages' CSP (`default-src 'none'; script-src 'self'; style-src 'self'; ...`) forbids inline scripts and styles. Caddy does not log `/k/*` or `/onthoud*`.
+
+
 ## Configuration
 
 Everything is configured via environment variables.
@@ -216,6 +219,7 @@ The version is set at build time with `go build -ldflags "-X main.version=v1.2.3
 
 ```sh
 go test ./...
+node --test internal/web/static/*.test.mjs   # remembered-servers helpers of the pages
 YOMI_DNS=memory go run ./cmd/yomi-connect
 curl -s -X POST localhost:8080/v1/pair
 ```

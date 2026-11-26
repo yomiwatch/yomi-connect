@@ -30,6 +30,12 @@
 		not path /v1/pair/claim
 	}
 	log_skip @pair_token
+	# /k/<code> (the pairing code in the QR code) and /onthoud (the server
+	# address and the page to return to in the query) are never logged.
+	@pages {
+		path /k/* /onthoud*
+	}
+	log_skip @pages
 
 	# Health checks are local only (the watchdog and yomi-connect-activate
 	# use 127.0.0.1:8080 directly).
