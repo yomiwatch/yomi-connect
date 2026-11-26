@@ -1,0 +1,6 @@
+{{define "meta"}}<meta name="yomi-server" content="{{.Server}}">
+<meta name="yomi-back" content="{{.Back}}">
+{{end}}
+{{define "content"}}<p class="wait">{{.T.RememberTitle}}</p>
+<noscript><p><a class="button" href="{{.Back}}">{{.T.Continue}}</a></p></noscript>
+{{end}}

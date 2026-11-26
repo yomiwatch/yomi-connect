@@ -21,6 +21,11 @@ Abuse of a name under `s.yomi.watch` (phishing, malware): report it to **abuse@y
 | `GET /v1/pair/{token}` | TV (CORS) | Poll until the code is claimed; returns the server URL and its LAN URL |
 | `POST /v1/pair/claim` | server (signed) | Claim a pairing code (once) |
 | `GET /v1/config` | server (signed) | Configuration, including the TMDB key |
+| `GET /` | browser | 302 to `/naar-je-server` |
+| `GET /naar-je-server` | browser | Entry page: go to your own server ([Pages](#pages); **stable URL**) |
+| `GET /k/{code}` | browser (TV QR code) | Pair page for the code (lower case, spaces and one dash accepted); an invalid code gives a 404 page ([Pages](#pages); **stable URL**) |
+| `GET /onthoud?server=<origin>&terug=<url>` | browser (from a Yomi server) | Remember pass: remembers a known server in this browser and goes back to `terug`; anything else gives a 400 page ([Pages](#pages)) |
+| `GET /static/{file}` | browser | The pages' `yomi.css`, `servers.js`, `pages.js` and `mark.svg` (`Cache-Control: public, max-age=3600`) |
 | `GET /healthz` | deploy check, watchdog | `200 {"status":"ok","version":"<v>"}` when the database answers, else `503 {"status":"unavailable"}`; no rate limit, no CORS, no auth. On the VPS it is only reachable locally (Caddy answers 404) |
 
 Signed requests use Ed25519: `Authorization: Yomi-Sig id=<id>,ts=<unix seconds>,nonce=<nonce>,sig=<signature>`, maximum clock skew 300 s. The nonce is 16–64 base64url characters, random and unique per request (`protocol.SignRequest` makes a fresh one); the signature is base64url (unpadded) over
@@ -164,7 +169,25 @@ Per-IP limits count IPv4 addresses one by one and IPv6 per /64, unless they say 
 - Reachability checks (`POST /v1/servers/{id}/reachability`): 10 per hour per server (every request counts) and 1000 per hour in total (only valid requests from a public IPv4 address count).
 - Checks of a public address (with `publicPort`): 10 per hour per server and 1000 per hour in total, shared with the daily re-checks; beyond that the update answers `publicCheck: rate_limited` and the name stays on the LAN IP.
 - ACME (`PUT`/`DELETE /v1/servers/{id}/acme-challenge`): 20 per hour per server; setting a challenge is also limited to 60 per hour per IP (IPv6 per /48) and 500 per hour in total, to protect the Let's Encrypt rate limit that all servers share until the zone is on the Public Suffix List. At most 4 distinct TXT values at a time on `_acme-challenge.<id>.<zone>`; a fifth returns 409 (clear old values first). Setting the same value again does not create a second record.
+- Remember pass (`GET /onthoud`): 60 per minute per IP; beyond that a 429 page with `Retry-After: 60`. The other pages have no limit (they never touch the database).
 - Every rate limiter tracks at most 100,000 keys; when it is full, new keys are refused until old windows expire (keys already tracked keep working).
+
+## Pages
+
+Yomi Connect also serves three small HTML pages on `https://connect.yomi.watch` (package `internal/web`, Go `html/template`, Dutch or English by `Accept-Language`: the highest-weighted `nl*` or `en*` entry wins, otherwise English; `Content-Language` and `Vary: Accept-Language` are set). Two URLs are **stable and may never move**:
+
+- `https://connect.yomi.watch/naar-je-server` is linked from **Inloggen** on the yomi.watch website.
+- `https://connect.yomi.watch/k/<code>` is encoded in the QR code the TV shows while pairing.
+
+| Page | What it does |
+|---|---|
+| `/k/<code>` | "Tv koppelen": shows the code (two groups of three), the servers this browser used before and an address field; the browser then goes to `<server>/koppelen?code=<code>`, where you sign in and pair. The code is normalized with `protocol.NormalizeCode`; an invalid code gives a 404 page "Deze code klopt niet. Scan de QR-code op je tv opnieuw." |
+| `/naar-je-server` | "Naar je server": the servers this browser used before and an address field; the browser then goes to `<server>/inloggen`. |
+| `/onthoud?server=<origin>&terug=<url>` | Sent by a Yomi server after you sign in. `server` must be an `https` origin (normalized: lower-case host, no path, query or fragment, `:443` dropped) of a registered, unblocked server: its address (`https://<id>.<zone>[:<port>]`, the public port while internet access is on, the LAN port either way) or its custom URL, never `lan.<id>.<zone>`. `terug` must be an absolute `https` URL on that same origin with a path. Then the page adds the server to this browser's list and replaces itself with `terug` (a `<noscript>` link "Verder" without scripts). Anything else gives a 400 page "Dit adres kent Yomi Connect niet." without a link, so the page cannot send anyone to an arbitrary address. Only `server` and `terug` are read; other parameters are ignored and never echoed. |
+
+The pages store nothing on the server and Yomi Connect does not log page requests: the list of servers lives only in the browser. Connect never learns usernames, passwords or email addresses; a server's name travels to `/onthoud` in the URL fragment (`#naam=…`), which browsers never send.
+
+Every page is sent with `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` (no inline scripts or styles, no third-party requests), `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
 
 ## Configuration
 

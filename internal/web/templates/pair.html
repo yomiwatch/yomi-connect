@@ -1,0 +1,19 @@
+{{define "meta"}}<meta name="yomi-code" content="{{.Code}}">
+{{end}}
+{{define "content"}}<h1>{{.T.PairTitle}}</h1>
+<p class="lead">{{.T.PairLead}}</p>
+<p class="code" aria-label="{{.Code}}"><span class="code-group">{{.Code1}}</span> <span class="code-group">{{.Code2}}</span></p>
+<section id="servers-section" class="servers-section" hidden>
+<h2>{{.T.PairWhich}}</h2>
+<ul id="servers" class="servers" data-last-used="{{.T.LastUsed}}"></ul>
+</section>
+<form id="address-form" class="address" novalidate>
+<label for="address">{{.T.PairOther}}</label>
+<input id="address" type="text" inputmode="url" autocomplete="url" autocapitalize="none" spellcheck="false">
+<p id="address-error" class="error" role="alert" hidden>{{.T.InvalidAddress}}</p>
+<button type="submit">{{.T.Continue}}</button>
+</form>
+<p id="iphone-hint" class="hint" hidden>{{.T.HintBefore}}<strong>{{.T.HintStrong}}</strong>{{.T.HintAfter}}</p>
+{{end}}
+{{define "footer"}}<footer><p>{{.T.PairFooter}}</p></footer>
+{{end}}

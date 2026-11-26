@@ -1,0 +1,370 @@
+package web_test
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/yomiwatch/yomi-connect/internal/web"
+)
+
+const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+type known map[string]bool
+
+func newHandler(k known, limit bool) (http.Handler, *[]string) {
+	var asked []string
+	h := web.Handler(web.Config{
+		Known: func(_ context.Context, origin string) bool {
+			asked = append(asked, origin)
+			return k[origin]
+		},
+		Limit: func(*http.Request) bool { return limit },
+	})
+	return h, &asked
+}
+
+func get(t *testing.T, h http.Handler, target, lang string) (*http.Response, string) {
+	t.Helper()
+	req := httptest.NewRequest("GET", target, nil)
+	if lang != "" {
+		req.Header.Set("Accept-Language", lang)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	resp := rec.Result()
+	body, _ := io.ReadAll(resp.Body)
+	return resp, string(body)
+}
+
+func pageHeaders(t *testing.T, resp *http.Response) {
+	t.Helper()
+	h := resp.Header
+	for k, want := range map[string]string{
+		"Content-Security-Policy": csp,
+		"Referrer-Policy":         "no-referrer",
+		"X-Content-Type-Options":  "nosniff",
+		"Cache-Control":           "no-store",
+		"Content-Type":            "text/html; charset=utf-8",
+	} {
+		if got := h.Get(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+	if !strings.Contains(h.Get("Vary"), "Accept-Language") {
+		t.Errorf("Vary = %q", h.Get("Vary"))
+	}
+	if l := h.Get("Content-Language"); l != "nl" && l != "en" {
+		t.Errorf("Content-Language = %q", l)
+	}
+}
+
+// No inline scripts or styles: the CSP allows neither.
+func noInline(t *testing.T, body string) {
+	t.Helper()
+	for _, bad := range []string{"style=", "<style", "onclick", "onload", "onsubmit"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("body contains %q", bad)
+		}
+	}
+	for _, m := range regexp.MustCompile(`<script[^>]*>`).FindAllString(body, -1) {
+		if !strings.Contains(m, `src="/static/`) {
+			t.Errorf("inline script %s", m)
+		}
+	}
+}
+
+func meta(body, name string) (string, bool) {
+	m := regexp.MustCompile(`<meta name="` + name + `" content="([^"]*)">`).FindStringSubmatch(body)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+func TestRootRedirectsToEntry(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	resp, _ := get(t, h, "/", "")
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/naar-je-server" {
+		t.Fatalf("got %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+func TestEntryPage(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	resp, body := get(t, h, "/naar-je-server", "nl")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	pageHeaders(t, resp)
+	noInline(t, body)
+	for _, want := range []string{
+		"Naar je server",
+		"Yomi draait op een eigen server, thuis of bij iemand die je heeft uitgenodigd. Kies waar je wilt inloggen.",
+		"Eerder gebruikt op dit apparaat",
+		"Adres van een server",
+		"Staat in je uitnodiging, of vraag het aan de beheerder.",
+		"Verder",
+		"Yomi onthoudt alleen in deze browser welke servers je gebruikt. Je wachtwoord vul je in op je eigen server, niet hier.",
+		`href="/static/yomi.css"`, `src="/static/pages.js"`, `type="module"`, `src="/static/mark.svg"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body lacks %q", want)
+		}
+	}
+}
+
+func TestPairPageShowsCode(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	for _, path := range []string{"/k/k7mq2f", "/k/K7M-Q2F"} {
+		resp, body := get(t, h, path, "nl")
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: status %d", path, resp.StatusCode)
+		}
+		pageHeaders(t, resp)
+		noInline(t, body)
+		for _, want := range []string{"K7M", "Q2F", "Tv koppelen", "Je tv vraagt om te koppelen met code",
+			"Naar welke server?", "Of vul het adres van een andere server in", "Verder",
+			"Yomi Connect", "connect.yomi.watch",
+			"Yomi Connect onthoudt alleen in deze browser welke servers je gebruikt. Daarna log je in op je eigen server en kies je daar Koppelen.",
+			"<strong>QR-code scannen</strong>"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: body lacks %q", path, want)
+			}
+		}
+		if c, ok := meta(body, "yomi-code"); !ok || c != "K7MQ2F" {
+			t.Errorf("%s: meta yomi-code %q", path, c)
+		}
+		// The iPhone hint is there but hidden until the script shows it.
+		if !regexp.MustCompile(`<p id="iphone-hint"[^>]* hidden>`).MatchString(body) {
+			t.Errorf("%s: iPhone hint not hidden by default", path)
+		}
+	}
+}
+
+func TestPairPageBadCode(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	for _, path := range []string{"/k/K7MQ2", "/k/K7MQ2I", "/k/K7--MQ2F", "/k/K7MQ2FX"} {
+		resp, body := get(t, h, path, "nl")
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: status %d", path, resp.StatusCode)
+		}
+		pageHeaders(t, resp)
+		if !strings.Contains(body, "Deze code klopt niet. Scan de QR-code op je tv opnieuw.") {
+			t.Errorf("%s: body %s", path, body)
+		}
+	}
+}
+
+func TestLanguageFromHeader(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	for lang, want := range map[string]string{
+		"en-GB":                      "Pair a TV",
+		"nl-NL,nl;q=0.9":             "Tv koppelen",
+		"NL":                         "Tv koppelen",
+		"en;q=0.5,nl;q=0.8":          "Tv koppelen",
+		"nl;q=0,en":                  "Pair a TV",
+		"fr-FR,de;q=0.9":             "Pair a TV",
+		"":                           "Pair a TV",
+		"fr-FR,nl-BE;q=0.7,en;q=0.5": "Tv koppelen",
+	} {
+		resp, body := get(t, h, "/k/K7MQ2F", lang)
+		if !strings.Contains(body, want) {
+			t.Errorf("Accept-Language %q: want %q", lang, want)
+		}
+		wantLang := "en"
+		if want == "Tv koppelen" {
+			wantLang = "nl"
+		}
+		if resp.Header.Get("Content-Language") != wantLang || !strings.Contains(body, `<html lang="`+wantLang+`">`) {
+			t.Errorf("Accept-Language %q: Content-Language %q", lang, resp.Header.Get("Content-Language"))
+		}
+		if !strings.Contains(resp.Header.Get("Vary"), "Accept-Language") {
+			t.Errorf("Vary = %q", resp.Header.Get("Vary"))
+		}
+	}
+	_, body := get(t, h, "/k/K7MQ2", "en")
+	if !strings.Contains(body, "This code is not right. Scan the QR code on your TV again.") {
+		t.Errorf("English bad code page: %s", body)
+	}
+}
+
+func remember(server, back string) string {
+	q := url.Values{}
+	if server != "" {
+		q.Set("server", server)
+	}
+	if back != "" {
+		q.Set("terug", back)
+	}
+	return "/onthoud?" + q.Encode()
+}
+
+func TestRememberAccepts(t *testing.T) {
+	h, asked := newHandler(known{"https://abc.s.yomi.watch:8098": true, "https://media.example": true}, true)
+	resp, body := get(t, h, remember("https://ABC.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/profielen"), "nl")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	pageHeaders(t, resp)
+	noInline(t, body)
+	if s, _ := meta(body, "yomi-server"); s != "https://abc.s.yomi.watch:8098" {
+		t.Errorf("yomi-server %q", s)
+	}
+	if b, _ := meta(body, "yomi-back"); b != "https://abc.s.yomi.watch:8098/profielen" {
+		t.Errorf("yomi-back %q", b)
+	}
+	if !strings.Contains(body, "Even geduld…") || !strings.Contains(body, "<noscript>") ||
+		!strings.Contains(body, `href="https://abc.s.yomi.watch:8098/profielen"`) {
+		t.Errorf("body %s", body)
+	}
+	if (*asked)[0] != "https://abc.s.yomi.watch:8098" {
+		t.Errorf("Known asked %q", *asked)
+	}
+
+	for server, back := range map[string]string{
+		"https://media.example:443":  "https://media.example/",
+		"https://media.example":      "https://Media.Example:443/x?y=1&z=2",
+		"https://media.example/":     "https://media.example/a/b",
+		"https://Media.Example.:443": "https://media.example/",
+	} {
+		resp, body := get(t, h, remember(server, back), "en")
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s %s: status %d", server, back, resp.StatusCode)
+		}
+		if s, _ := meta(body, "yomi-server"); s != "https://media.example" {
+			t.Errorf("%s: yomi-server %q", server, s)
+		}
+		if b, _ := meta(body, "yomi-back"); !strings.HasPrefix(b, "https://media.example/") {
+			t.Errorf("%s: yomi-back %q", back, b)
+		}
+		if !strings.Contains(body, "One moment…") {
+			t.Errorf("English remember page: %s", body)
+		}
+	}
+	// The query of terug survives, escaped for HTML.
+	_, body = get(t, h, remember("https://media.example", "https://media.example/x?y=1&z=2"), "en")
+	if b, _ := meta(body, "yomi-back"); b != "https://media.example/x?y=1&amp;z=2" {
+		t.Errorf("yomi-back with query %q", b)
+	}
+}
+
+func TestRememberRefuses(t *testing.T) {
+	h, _ := newHandler(known{"https://abc.s.yomi.watch:8098": true, "https://media.example": true}, true)
+	good := "https://abc.s.yomi.watch:8098"
+	cases := []struct{ server, back string }{
+		{"https://unknown.example", "https://unknown.example/x"},
+		{"http://abc.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/profielen"},
+		{"http://abc.s.yomi.watch:8098", "http://abc.s.yomi.watch:8098/profielen"},
+		{good + "/profielen", good + "/profielen"},
+		{good + "?x=1", good + "/profielen"},
+		{good + "#x", good + "/profielen"},
+		{"https://user@abc.s.yomi.watch:8098", good + "/profielen"},
+		{good, "https://evil.example/x"},
+		{good, "//evil.example"},
+		{good, "//abc.s.yomi.watch:8098/x"},
+		{good, "/profielen"},
+		{good, "javascript:alert(1)"},
+		{good, "http://abc.s.yomi.watch:8098/profielen"},
+		{good, "https://abc.s.yomi.watch:8099/profielen"},
+		{good, "https://abc.s.yomi.watch/profielen"},
+		{good, "https://user@abc.s.yomi.watch:8098/profielen"},
+		{good, "https://abc.s.yomi.watch:8098"},
+		{good, "https://abc.s.yomi.watch:8098\\@evil.example/"},
+		{good, "https://abc.s.yomi.watch:8098/a\nb"},
+		{good, ""},
+		{"", good + "/profielen"},
+		{"", ""},
+		{"https://media.example", "https://media.example.evil.example/"},
+	}
+	for _, c := range cases {
+		resp, body := get(t, h, remember(c.server, c.back), "nl")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%q %q: status %d", c.server, c.back, resp.StatusCode)
+			continue
+		}
+		pageHeaders(t, resp)
+		if resp.Header.Get("Location") != "" {
+			t.Errorf("%q %q: Location %q", c.server, c.back, resp.Header.Get("Location"))
+		}
+		if !strings.Contains(body, "Dit adres kent Yomi Connect niet.") {
+			t.Errorf("%q %q: body %s", c.server, c.back, body)
+		}
+		if c.back != "" && strings.Contains(body, c.back) {
+			t.Errorf("%q %q: terug in the body", c.server, c.back)
+		}
+		if strings.Contains(body, "evil") || strings.Contains(body, "yomi-back") || strings.Contains(body, "abc.s.yomi.watch") {
+			t.Errorf("%q %q: body echoes the request: %s", c.server, c.back, body)
+		}
+	}
+	// A repeated parameter is refused rather than guessed at.
+	resp, _ := get(t, h, "/onthoud?server="+good+"&server=https://evil.example&terug="+good+"/x", "nl")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("repeated server: %d", resp.StatusCode)
+	}
+}
+
+func TestRememberLimited(t *testing.T) {
+	h, asked := newHandler(known{"https://abc.s.yomi.watch:8098": true}, false)
+	resp, body := get(t, h, remember("https://abc.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/x"), "nl")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	pageHeaders(t, resp)
+	if resp.Header.Get("Retry-After") != "60" || strings.Contains(body, "abc.s.yomi.watch") {
+		t.Errorf("Retry-After %q, body %s", resp.Header.Get("Retry-After"), body)
+	}
+	if len(*asked) != 0 {
+		t.Errorf("Known consulted while limited: %q", *asked)
+	}
+	// Only /onthoud is limited.
+	if resp, _ := get(t, h, "/k/K7MQ2F", "nl"); resp.StatusCode != 200 {
+		t.Errorf("pair page limited: %d", resp.StatusCode)
+	}
+}
+
+func TestNoViewerDataInRemember(t *testing.T) {
+	h, asked := newHandler(known{"https://abc.s.yomi.watch:8098": true}, true)
+	resp, body := get(t, h, remember("https://abc.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/x")+"&naam=Familie+Jansen&email=a%40b.example", "nl")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	for _, bad := range []string{"Jansen", "naam", "a@b.example", "email"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("body echoes %q", bad)
+		}
+	}
+	if len(*asked) != 1 || (*asked)[0] != "https://abc.s.yomi.watch:8098" {
+		t.Errorf("Known asked %q", *asked)
+	}
+}
+
+func TestStaticFiles(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	for file, ctype := range map[string]string{
+		"yomi.css":   "text/css; charset=utf-8",
+		"pages.js":   "text/javascript; charset=utf-8",
+		"servers.js": "text/javascript; charset=utf-8",
+		"mark.svg":   "image/svg+xml",
+	} {
+		resp, _ := get(t, h, "/static/"+file, "")
+		if resp.StatusCode != 200 {
+			t.Errorf("%s: status %d", file, resp.StatusCode)
+			continue
+		}
+		if resp.Header.Get("Content-Type") != ctype || resp.Header.Get("Cache-Control") != "public, max-age=3600" ||
+			resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: headers %v", file, resp.Header)
+		}
+	}
+	for _, file := range []string{"nope.js", "servers.test.mjs", "..%2Fweb.go", "web.go"} {
+		if resp, _ := get(t, h, "/static/"+file, ""); resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: status %d", file, resp.StatusCode)
+		}
+	}
+}

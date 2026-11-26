@@ -21,6 +21,7 @@ import (
 	"github.com/yomiwatch/yomi-connect/internal/pairing"
 	"github.com/yomiwatch/yomi-connect/internal/ratelimit"
 	"github.com/yomiwatch/yomi-connect/internal/store"
+	"github.com/yomiwatch/yomi-connect/internal/web"
 	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
@@ -80,6 +81,7 @@ const (
 	configPerServer, configPer64                 = 30, 60     // per hour
 	signedPer64                                  = 600        // signed requests, per minute
 	reachPerServer, reachGlobal                  = 10, 1000   // reachability checks, per hour
+	rememberPer64                                = 60         // GET /onthoud, per minute
 
 	// newServerAge is how long a server counts as new for the global pools
 	// of failed claims.
@@ -111,6 +113,7 @@ type Service struct {
 	signedIP                          *ratelimit.Limiter
 	reach, reachAll                   *ratelimit.Limiter
 	verify, verifyAll                 *ratelimit.Limiter // checks of public addresses
+	remember                          *ratelimit.Limiter // GET /onthoud
 }
 
 // New returns the API.
@@ -167,6 +170,7 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) *Servi
 	s.reachAll = lim(reachGlobal, time.Hour)
 	s.verify = lim(verifyPerServer, time.Hour)
 	s.verifyAll = lim(verifyGlobal, time.Hour)
+	s.remember = lim(rememberPer64, time.Minute)
 	s.routes()
 	return s
 }
@@ -194,6 +198,15 @@ func (s *Service) routes() {
 	})
 	mux.HandleFunc("POST /v1/pair/claim", s.signed(false, s.handleClaim))
 	mux.HandleFunc("GET /v1/config", s.signed(false, s.handleConfig))
+	// The pages (see package web). /onthoud is limited per IP (IPv6 per /64)
+	// because every request may look up the database.
+	pages := web.Handler(web.Config{
+		Known: s.KnownOrigin,
+		Limit: func(r *http.Request) bool { return s.remember.Allow(limitKey(s.clientIP(r))) },
+	})
+	for _, p := range []string{"GET /{$}", "GET /naar-je-server", "GET /k/{code}", "GET /onthoud", "GET /static/{file}"} {
+		mux.Handle(p, pages)
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, protocol.CodeNotFound, "not found")
 	})

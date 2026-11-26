@@ -293,6 +293,25 @@ func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 	return srv, nil
 }
 
+// ServerByCustomURL returns the server whose custom URL is origin (normalized
+// https://host[:port]); ErrNotFound if none. Should several servers share
+// the URL, an unblocked one is returned first.
+func (s *Store) ServerByCustomURL(ctx context.Context, origin string) (Server, error) {
+	if origin == "" {
+		return Server{}, ErrNotFound
+	}
+	var id string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM servers WHERE custom_url = ? ORDER BY blocked_at != '', created_at LIMIT 1`, origin).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Server{}, ErrNotFound
+	}
+	if err != nil {
+		return Server{}, err
+	}
+	return s.GetServer(ctx, id)
+}
+
 // formatTime stores t in timeFormat; the zero time is "".
 func formatTime(t time.Time) string {
 	if t.IsZero() {

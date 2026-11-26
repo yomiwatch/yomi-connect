@@ -224,9 +224,11 @@ func numericLabel(l string) bool {
 	return true
 }
 
-// NormalizeCode turns input into an upper-case pairing code without spaces.
+// NormalizeCode turns input into an upper-case pairing code without spaces
+// and without one dash ("k7m-q2f" is "K7MQ2F").
 func NormalizeCode(s string) (string, bool) {
 	c := strings.ToUpper(strings.Join(strings.Fields(s), ""))
+	c = strings.Replace(c, "-", "", 1)
 	if len(c) != 6 {
 		return "", false
 	}

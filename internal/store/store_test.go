@@ -477,3 +477,44 @@ func TestMigrationMarksPublicRowsForReverify(t *testing.T) {
 		s.Close()
 	}
 }
+
+func TestServerByCustomURL(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if err := s.CreateServer(ctx, "abc", key(7), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAddress(ctx, "abc", Address{CustomURL: "https://media.example"}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := s.ServerByCustomURL(ctx, "https://media.example")
+	if err != nil || srv.ID != "abc" {
+		t.Fatalf("got %+v, %v", srv, err)
+	}
+	if _, err := s.ServerByCustomURL(ctx, "https://other.example"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other: %v", err)
+	}
+	if _, err := s.ServerByCustomURL(ctx, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty origin matches servers without a custom URL: %v", err)
+	}
+}
+
+// Two servers may share a custom URL; the unblocked one wins.
+func TestServerByCustomURLPrefersUnblocked(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	for i, id := range []string{"old", "new"} {
+		if err := s.CreateServer(ctx, id, key(byte(10+i)), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAddress(ctx, id, Address{CustomURL: "https://media.example"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Block(ctx, "old", "abuse", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if srv, err := s.ServerByCustomURL(ctx, "https://media.example"); err != nil || srv.ID != "new" {
+		t.Fatalf("got %+v, %v", srv, err)
+	}
+}

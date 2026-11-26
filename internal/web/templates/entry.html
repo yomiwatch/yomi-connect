@@ -1,0 +1,16 @@
+{{define "content"}}<h1>{{.T.EntryTitle}}</h1>
+<p class="lead">{{.T.EntryLead}}</p>
+<section id="servers-section" class="servers-section" hidden>
+<h2>{{.T.EntryUsed}}</h2>
+<ul id="servers" class="servers" data-last-used="{{.T.LastUsed}}"></ul>
+</section>
+<form id="address-form" class="address" novalidate>
+<label for="address">{{.T.EntryAddress}}</label>
+<input id="address" type="text" inputmode="url" autocomplete="url" autocapitalize="none" spellcheck="false" aria-describedby="address-hint">
+<p id="address-hint" class="field-hint">{{.T.EntryAddressHint}}</p>
+<p id="address-error" class="error" role="alert" hidden>{{.T.InvalidAddress}}</p>
+<button type="submit">{{.T.Continue}}</button>
+</form>
+{{end}}
+{{define "footer"}}<footer><p>{{.T.EntryFooter}}</p></footer>
+{{end}}

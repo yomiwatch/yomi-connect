@@ -119,7 +119,12 @@ func TestNormalizeCode(t *testing.T) {
 	if c, ok := NormalizeCode(" k7p 4qx "); !ok || c != "K7P4QX" {
 		t.Errorf("got %q, %v", c, ok)
 	}
-	for _, in := range []string{"K7P4Q0", "K7P4Q", "K7P4QXX", "", "K7P4Q!"} {
+	for _, in := range []string{"k7m-q2f", " K7M - Q2F ", "K7MQ2F-"} {
+		if c, ok := NormalizeCode(in); !ok || c != "K7MQ2F" {
+			t.Errorf("NormalizeCode(%q) = %q, %v", in, c, ok)
+		}
+	}
+	for _, in := range []string{"K7P4Q0", "K7P4Q", "K7P4QXX", "", "K7P4Q!", "K7--MQ2F", "K7-M-Q2F", "-"} {
 		if _, ok := NormalizeCode(in); ok {
 			t.Errorf("NormalizeCode(%q) ok, want false", in)
 		}
