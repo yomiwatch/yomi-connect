@@ -63,7 +63,7 @@ type data struct {
 	Code         string // pair page: the normalized code
 	Code1, Code2 string // the code in two groups of three
 	Server, Back string // remember pass
-	GoBack       bool   // error page: offer the "Terug" button
+	GoBack       bool   // error page: offer the "Back" button
 }
 
 // Patterns are the routes Handler answers, for mounting it in a larger mux.
