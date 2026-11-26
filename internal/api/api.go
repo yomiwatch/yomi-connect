@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -51,6 +52,9 @@ type Config struct {
 	// Logger receives operational errors (e.g. DNS provider failures); nil
 	// means slog.Default().
 	Logger *slog.Logger
+	// DialReach dials the server for a reachability check (network is
+	// always "tcp4"); nil means a net.Dialer with a 5 s timeout.
+	DialReach func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Limits. Per-IP limits use limitKey (IPv4 address, IPv6 /64) unless they
@@ -67,6 +71,7 @@ const (
 	addressPerServer                             = 40         // per hour
 	configPerServer, configPer64                 = 30, 60     // per hour
 	signedPer64                                  = 600        // signed requests, per minute
+	reachPerServer, reachGlobal                  = 10, 1000   // reachability checks, per hour
 
 	// newServerAge is how long a server counts as new for the global pools
 	// of failed claims.
@@ -96,6 +101,7 @@ type Service struct {
 	acme, acmeSetIP, acmeSetAll       *ratelimit.Limiter
 	address, configServer, configIP   *ratelimit.Limiter
 	signedIP                          *ratelimit.Limiter
+	reach, reachAll                   *ratelimit.Limiter
 }
 
 // New returns the API.
@@ -108,6 +114,9 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) *Servi
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	if cfg.DialReach == nil {
+		cfg.DialReach = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
 	}
 	s := &Service{cfg: cfg, st: st, dns: d, pair: p, proxies: cfg.TrustedProxies,
 		locks: newServerLocks(), replay: newReplayCache(replayPerServer, replayEntries)}
@@ -142,6 +151,8 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) *Servi
 	s.configServer = lim(configPerServer, time.Hour)
 	s.configIP = lim(configPer64, time.Hour)
 	s.signedIP = lim(signedPer64, time.Minute)
+	s.reach = lim(reachPerServer, time.Hour)
+	s.reachAll = lim(reachGlobal, time.Hour)
 	s.routes()
 	return s
 }
@@ -153,6 +164,7 @@ func (s *Service) routes() {
 	mux.HandleFunc("PUT /v1/servers/{id}/address", s.signed(true, s.handleAddress))
 	mux.HandleFunc("PUT /v1/servers/{id}/acme-challenge", s.signed(true, s.handleSetChallenge))
 	mux.HandleFunc("DELETE /v1/servers/{id}/acme-challenge", s.signed(true, s.handleClearChallenge))
+	mux.HandleFunc("POST /v1/servers/{id}/reachability", s.signed(true, s.handleReachability))
 	mux.HandleFunc("POST /v1/pair", s.cors(s.handlePairStart))
 	mux.HandleFunc("GET /v1/pair/{token}", s.cors(s.handlePoll))
 	// GET patterns also match HEAD. A HEAD poll would start the poll window
@@ -563,10 +575,10 @@ func (s *Service) handlePoll(w http.ResponseWriter, r *http.Request) {
 		tooMany(w)
 		return
 	}
-	url, err := s.pair.Poll(r.PathValue("token"))
+	got, err := s.pair.Poll(r.PathValue("token"))
 	switch {
 	case err == nil:
-		writeJSON(w, http.StatusOK, protocol.PairPollResponse{ServerURL: url})
+		writeJSON(w, http.StatusOK, protocol.PairPollResponse{ServerURL: got.ServerURL, LANURL: got.LANURL})
 	case errors.Is(err, pairing.ErrPending):
 		writeJSON(w, http.StatusAccepted, struct{}{})
 	case errors.Is(err, pairing.ErrExpired):
@@ -634,7 +646,7 @@ func (s *Service) handleClaim(w http.ResponseWriter, r *http.Request, srv store.
 		writeError(w, http.StatusNotFound, protocol.CodePairingCodeUnknown, "unknown pairing code")
 		return
 	}
-	secretHash, err := s.pair.Claim(code, serverURL)
+	secretHash, err := s.pair.Claim(code, pairing.Claimed{ServerURL: serverURL, LANURL: srv.LANURL(s.cfg.Zone)})
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, protocol.ClaimResponse{SecretHash: secretHash})

@@ -205,6 +205,29 @@ func (c *Client) ClaimPairing(ctx context.Context, code string) (protocol.ClaimR
 	return res, nil
 }
 
+// CheckReachability asks the service to connect back to this server on
+// port, at the public IPv4 address the request comes from (so it is sent
+// over IPv4 only), and to do a TLS handshake there. The result is one of the
+// protocol.Reach* constants; with protocol.ReachOK, Fingerprint is the hex
+// SHA-256 of the certificate that answered, to compare with our own.
+// Errors (*Error) include 400 protocol.CodeNoPublicIP and
+// protocol.CodeInvalidPort, 429 protocol.CodeRateLimited, and 404
+// protocol.CodeNotFound from an older service without the check.
+func (c *Client) CheckReachability(ctx context.Context, port int) (protocol.ReachabilityResponse, error) {
+	if c.ID == "" {
+		return protocol.ReachabilityResponse{}, errors.New("yomi connect: not registered yet")
+	}
+	data, err := c.sendVia(ctx, c.http4, http.MethodPost, "/v1/servers/"+url.PathEscape(c.ID)+"/reachability", protocol.ReachabilityRequest{Port: port}, true)
+	if err != nil {
+		return protocol.ReachabilityResponse{}, err
+	}
+	var res protocol.ReachabilityResponse
+	if err := json.Unmarshal(data, &res); err != nil {
+		return protocol.ReachabilityResponse{}, fmt.Errorf("yomi connect: invalid response: %w", err)
+	}
+	return res, nil
+}
+
 // Config fetches the configuration for servers.
 func (c *Client) Config(ctx context.Context) (protocol.ConfigResponse, error) {
 	var res protocol.ConfigResponse

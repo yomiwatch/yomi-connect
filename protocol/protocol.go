@@ -59,10 +59,45 @@ type PairStartResponse struct {
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
-// PairPollResponse is the response to polling; ServerURL is set once paired.
+// PairPollResponse is the response to polling, once paired. ServerURL is
+// the server's address (the public address while internet access is on).
+// LANURL is https://lan.<id>.<zone>:<port>, which always points at the LAN
+// IP; a TV tries it first. It is empty for a custom URL and from older
+// versions of Yomi Connect.
 type PairPollResponse struct {
 	ServerURL string `json:"serverURL"`
+	LANURL    string `json:"lanURL,omitempty"`
 }
+
+// ReachabilityRequest asks Connect to connect back to the server: to the
+// public IPv4 address the request comes from (send it over IPv4), on Port.
+type ReachabilityRequest struct {
+	Port int `json:"port"`
+}
+
+// ReachabilityResponse is the result of connecting back. IP is the address
+// Connect dialed (the request's source). Result is one of the Reach*
+// constants. With ReachOK, Fingerprint is the lowercase hex SHA-256 of the
+// leaf certificate (DER) that answered; the server compares it with its own.
+type ReachabilityResponse struct {
+	IP          string `json:"ip"`
+	Result      string `json:"result"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
+// Reachability results.
+const (
+	// ReachOK: a TLS handshake succeeded (see Fingerprint).
+	ReachOK = "ok"
+	// ReachRefused: the connection was refused (the port is closed).
+	ReachRefused = "refused"
+	// ReachTimeout: nothing answered in time (a filtered port, or a line
+	// without its own public IPv4 address).
+	ReachTimeout = "timeout"
+	// ReachNoTLS: something accepted the connection but did not complete a
+	// TLS handshake.
+	ReachNoTLS = "no_tls"
+)
 
 // ClaimRequest claims a pairing code.
 type ClaimRequest struct {
@@ -126,10 +161,12 @@ const (
 	// CodeInvalidLANIP (400): the LAN IP is not a private IPv4 address.
 	CodeInvalidLANIP = "invalid_lan_ip"
 	// CodeInvalidPort (400): the port is not between 1 and 65535, or the
-	// public port is not 0 or between 1 and 65535.
+	// public port is not 0 or between 1 and 65535, or the reachability
+	// port is not between 1 and 65535.
 	CodeInvalidPort = "invalid_port"
-	// CodeNoPublicIP (400): internet access was asked for (publicPort), but
-	// the request did not come from a public IPv4 address (see PublicIPv4).
+	// CodeNoPublicIP (400): internet access was asked for (publicPort), or a
+	// reachability check, but the request did not come from a public IPv4
+	// address (see PublicIPv4).
 	CodeNoPublicIP = "no_public_ip"
 	// CodeDNSFailed (502): the DNS provider could not set or delete the record.
 	CodeDNSFailed = "dns_failed"

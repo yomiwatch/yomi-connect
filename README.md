@@ -14,8 +14,9 @@ Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a
 | `PUT /v1/servers/{id}/address` | server (signed) | Set LAN IP and port (optionally with internet access: `publicPort`), or a custom `https://` URL |
 | `PUT /v1/servers/{id}/acme-challenge` | server (signed) | Set a DNS-01 challenge |
 | `DELETE /v1/servers/{id}/acme-challenge` | server (signed) | Clear a DNS-01 challenge |
+| `POST /v1/servers/{id}/reachability` | server (signed) | Connect back to the server's public IPv4 address on a port and report what answered |
 | `POST /v1/pair` | TV (CORS) | Request a pairing code (6 characters, valid for 10 minutes) |
-| `GET /v1/pair/{token}` | TV (CORS) | Poll until the code is claimed; returns the server URL |
+| `GET /v1/pair/{token}` | TV (CORS) | Poll until the code is claimed; returns the server URL and its LAN URL |
 | `POST /v1/pair/claim` | server (signed) | Claim a pairing code (once) |
 | `GET /v1/config` | server (signed) | Configuration, including the TMDB key |
 | `GET /healthz` | deploy check, watchdog | `200 {"status":"ok","version":"<v>"}` when the database answers, else `503 {"status":"unavailable"}`; no rate limit, no CORS, no auth. On the VPS it is only reachable locally (Caddy answers 404) |
@@ -55,8 +56,8 @@ Errors are returned as JSON:
 | `invalid_address_request` | 400 | `CodeInvalidAddressRequest` | Give either `lanIP` + `port` or `customURL`, not both or neither; `publicPort` only with `lanIP` + `port` |
 | `invalid_custom_url` | 400 | `CodeInvalidCustomURL` | Custom URL is not `https://`, has userinfo/path/query/fragment, has a non-ASCII or otherwise invalid host name, a port outside 1–65535 (or an empty port), is `localhost`/`*.localhost`, a loopback or unspecified IP, a host whose last label is numeric (browsers read it as IPv4), or is inside the Yomi zone. Accepted URLs are stored normalized (`https://host[:port]`, lower case, no trailing dot) |
 | `invalid_lan_ip` | 400 | `CodeInvalidLANIP` | LAN IP is not a private IPv4 address (10/8, 172.16/12, 192.168/16) |
-| `invalid_port` | 400 | `CodeInvalidPort` | Port is not between 1 and 65535, or `publicPort` is not 0 (off) or between 1 and 65535 |
-| `no_public_ip` | 400 | `CodeNoPublicIP` | `publicPort` was given, but the request did not come from a public IPv4 address (it came over IPv6, or from a private, loopback, link-local, CGNAT 100.64/10, unspecified, multicast, reserved or broadcast address) |
+| `invalid_port` | 400 | `CodeInvalidPort` | Port (of an address or a reachability check) is not between 1 and 65535, or `publicPort` is not 0 (off) or between 1 and 65535 |
+| `no_public_ip` | 400 | `CodeNoPublicIP` | `publicPort` was given, or a reachability check asked for, but the request did not come from a public IPv4 address (it came over IPv6, or from a private, loopback, link-local, CGNAT 100.64/10, unspecified, multicast, reserved or broadcast address) |
 | `dns_failed` | 502 | `CodeDNSFailed` | The DNS provider could not set or delete the record |
 | `invalid_secret_hash` | 400 | `CodeInvalidSecretHash` | `secretHash` when requesting a pairing code is not unpadded base64url of 32 bytes (43 characters; see `protocol.ValidSecretHash`) |
 | `invalid_challenge` | 400 | `CodeInvalidChallenge` | ACME challenge value is not 1–255 base64url characters |
@@ -84,6 +85,20 @@ The body is `{"lanIP": "192.168.2.6", "port": 8098}` (`protocol.AddressRequest`)
 | 429 | Too many updates (40 per hour per server) |
 | 502 | `dns_failed`: nothing was stored; retry |
 
+`POST /v1/servers/{id}/reachability` (asked by the server):
+
+The body is `{"port": 8098}` (`protocol.ReachabilityRequest`). Yomi Connect connects to the source IPv4 address of this request (determined as for the address update; the body cannot name an address) on that port, over IPv4, and does a TLS handshake with SNI `<id>.<zone>`, without verifying the certificate, within 10 seconds in total (5 seconds for the connection). It sends nothing else, reads no response and stores nothing. Send the request over IPv4 (`client.CheckReachability` does this).
+
+| Status | Meaning |
+|---|---|
+| 200 | `{"ip": "<source IPv4>", "result": ..., "fingerprint": ...}` (`protocol.ReachabilityResponse`). `result` is `ok` (TLS handshake done; `fingerprint` is the lowercase hex SHA-256 of the leaf certificate's DER, for the server to compare with its own), `refused` (connection refused: the port is closed), `timeout` (nothing answered: filtered, or the line has no public IPv4 address of its own) or `no_tls` (something accepted the connection but no TLS handshake followed) |
+| 400 | `invalid_json`, `invalid_port` (not between 1 and 65535) or `no_public_ip` (the request did not come from a public IPv4 address) |
+| 401 | `invalid_signature` |
+| 403 | `forbidden`: signed for a different server's `{id}` |
+| 429 | Too many checks (10 per hour per server, 1000 per hour in total) |
+
+Older versions of Yomi Connect answer 404 `not_found`.
+
 `POST /v1/pair` (request a pairing code):
 
 The body is optional. A TV that binds the code to itself generates a random secret and sends only its hash, `{"secretHash": "<base64url without padding of SHA-256(secret)>"}` (`protocol.PairStartRequest`). Yomi Connect stores the hash with the code and hands it to the server that claims the code; the server then requires the secret itself when the TV exchanges the code, so a code read off the screen by someone else is useless to them. Yomi Connect never sees the secret. Without a body (or with `{}`) the code is not bound, as for older TVs. A non-empty body must be JSON whatever its `Content-Type` (`text/plain` avoids a CORS preflight; `application/json` is allowed by the preflight).
@@ -101,7 +116,7 @@ The body is optional. A TV that binds the code to itself generates a random secr
 | Status | Meaning |
 |---|---|
 | 202 | Not claimed yet (`{}`) |
-| 200 | Claimed; `{"serverURL": ...}` with the server's address at the time of the claim. After the first successful poll this stays retrievable for about a minute, then 404 |
+| 200 | Claimed; `{"serverURL": ..., "lanURL": ...}` (`protocol.PairPollResponse`) with the server's addresses at the time of the claim. `serverURL` is the custom URL, or `https://<id>.<zone>:<port>` (the public port while internet access is on, no port for 443). `lanURL` is `https://lan.<id>.<zone>:<port>`, which always points at the LAN IP; a TV tries it first. `lanURL` is left out for a custom URL (and by older versions of Yomi Connect). After the first successful poll this stays retrievable for about a minute, then 404 |
 | 410 | Code expired (10 minutes) without a claim |
 | 404 | Unknown token (or already fetched and past that minute) |
 | 429 | Too many polls from this IP (120 per minute) |
@@ -128,6 +143,7 @@ Per-IP limits count IPv4 addresses one by one and IPv6 per /64, unless they say 
 - Claiming: 10 per minute per server and per IP. Failed claims (unknown or malformed code): 20 per hour per server and 20 per hour per IP (IPv6 per /48); after that 429 until the hour is up. On top of that there are two global pools of 3000 failed claims per hour: one shared by servers registered less than 24 hours ago, one shared by older servers. When a pool is used up, the servers of that class get 429 for every claim (also with a valid code) until the window ends; the other class is not affected.
 - Configuration (`GET /v1/config`): 30 per hour per server and 60 per hour per IP.
 - Changing the address (`PUT /v1/servers/{id}/address`): 40 per hour per server (429). DNS is only called for a record whose IP changes (a new port alone is still stored). Switching to a custom URL deletes both of the server's A records. Updates for one server are serialized, so DNS and the database cannot diverge.
+- Reachability checks (`POST /v1/servers/{id}/reachability`): 10 per hour per server (every request counts) and 1000 per hour in total (only valid requests from a public IPv4 address count).
 - ACME (`PUT`/`DELETE /v1/servers/{id}/acme-challenge`): 20 per hour per server; setting a challenge is also limited to 60 per hour per IP (IPv6 per /48) and 500 per hour in total, to protect the Let's Encrypt rate limit that all servers share until the zone is on the Public Suffix List. At most 4 distinct TXT values at a time on `_acme-challenge.<id>.<zone>`; a fifth returns 409 (clear old values first). Setting the same value again does not create a second record.
 - Every rate limiter tracks at most 100,000 keys; when it is full, new keys are refused until old windows expire (keys already tracked keep working).
 
@@ -367,4 +383,4 @@ Because all servers live under `s.yomi.watch`, request that `s.yomi.watch` be ad
 
 ## Client package
 
-`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `PutAddress` (returns a `protocol.AddressResponse`; with `PublicPort` set it connects over IPv4 only, so Connect sees the public IPv4 address), `SetAddress` and `SetCustomURL` (wrappers around `PutAddress` that drop the response), `SetChallenge`, `ClearChallenge`, `ClaimPairing` and `Config`. `ClaimPairing` returns a `protocol.ClaimResponse` whose `SecretHash` is empty for unbound codes. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The base URL must be `https://` (plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`, for tests); otherwise every call returns the error that `Client.Err()` reports. The client does not follow redirects. The shared types and signing live in `protocol`.
+`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `PutAddress` (returns a `protocol.AddressResponse`; with `PublicPort` set it connects over IPv4 only, so Connect sees the public IPv4 address), `SetAddress` and `SetCustomURL` (wrappers around `PutAddress` that drop the response), `SetChallenge`, `ClearChallenge`, `CheckReachability` (over IPv4 only, like `PutAddress` with `PublicPort`; returns a `protocol.ReachabilityResponse`), `ClaimPairing` and `Config`. `ClaimPairing` returns a `protocol.ClaimResponse` whose `SecretHash` is empty for unbound codes. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The base URL must be `https://` (plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`, for tests); otherwise every call returns the error that `Client.Err()` reports. The client does not follow redirects. The shared types and signing live in `protocol`.

@@ -37,10 +37,16 @@ type item struct {
 	prefix      string
 	secretHash  string // from the TV at Start; handed to the claiming server
 	expires     time.Time
-	serverURL   string
+	to          Claimed
 	claimed     bool
 	pending     bool      // counted in pendingN and perPrefix
 	polledAt    time.Time // zero until the first successful poll
+}
+
+// Claimed is what a claim attaches to a code and a poll returns: the
+// server's URL and its LAN URL (may be empty).
+type Claimed struct {
+	ServerURL, LANURL string
 }
 
 // Manager manages pairing codes; safe for concurrent use.
@@ -171,9 +177,9 @@ func (m *Manager) Start(prefix, secretHash string) (code, pollToken string, expi
 	return code, pollToken, expires, nil
 }
 
-// Claim attaches serverURL to a (normalized) code and returns the secret
-// hash given to Start ("" if none).
-func (m *Manager) Claim(code, serverURL string) (secretHash string, err error) {
+// Claim attaches the server's URLs to a (normalized) code and returns the
+// secret hash given to Start ("" if none).
+func (m *Manager) Claim(code string, to Claimed) (secretHash string, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
@@ -193,13 +199,13 @@ func (m *Manager) Claim(code, serverURL string) (secretHash string, err error) {
 		return "", ErrExpired
 	}
 	it.claimed = true
-	it.serverURL = serverURL
+	it.to = to
 	m.unpend(it)
 	return it.secretHash, nil
 }
 
-// Poll returns the server URL once the code has been claimed.
-func (m *Manager) Poll(pollToken string) (string, error) {
+// Poll returns the server's URLs once the code has been claimed.
+func (m *Manager) Poll(pollToken string) (Claimed, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
@@ -210,16 +216,16 @@ func (m *Manager) Poll(pollToken string) (string, error) {
 		ok = false
 	}
 	if !ok {
-		return "", ErrUnknown
+		return Claimed{}, ErrUnknown
 	}
 	if !it.claimed {
 		if now.After(it.expires) {
-			return "", ErrExpired
+			return Claimed{}, ErrExpired
 		}
-		return "", ErrPending
+		return Claimed{}, ErrPending
 	}
 	if it.polledAt.IsZero() {
 		it.polledAt = now
 	}
-	return it.serverURL, nil
+	return it.to, nil
 }

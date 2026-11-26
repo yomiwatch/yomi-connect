@@ -2071,3 +2071,50 @@ func TestLANRecordWrittenForOldServer(t *testing.T) {
 		t.Fatalf("flag not stored: %+v", srv)
 	}
 }
+
+// pairWith claims a new pairing code with c and returns the poll result.
+func pairWith(t *testing.T, e *env, c *client.Client) protocol.PairPollResponse {
+	t.Helper()
+	ps := startPair(t, e)
+	if _, err := c.ClaimPairing(ctx, ps.Code); err != nil {
+		t.Fatal(err)
+	}
+	st, body := poll(t, e, ps.PollToken)
+	if st != 200 {
+		t.Fatalf("poll: %d %s", st, body)
+	}
+	var pr protocol.PairPollResponse
+	if err := json.Unmarshal(body, &pr); err != nil {
+		t.Fatal(err)
+	}
+	return pr
+}
+
+func TestPollGivesLANURL(t *testing.T) {
+	e := newEnv(t)
+	c := e.register(t)
+	if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+		t.Fatal(err)
+	}
+	want := protocol.PairPollResponse{
+		ServerURL: "https://" + c.ID + "." + zone + ":8443",
+		LANURL:    "https://lan." + c.ID + "." + zone + ":8443",
+	}
+	if got := pairWith(t, e, c); got != want {
+		t.Fatalf("poll %+v, want %+v", got, want)
+	}
+	if err := c.SetCustomURL(ctx, "https://media.mydomain.example"); err != nil {
+		t.Fatal(err)
+	}
+	want = protocol.PairPollResponse{ServerURL: "https://media.mydomain.example"}
+	if got := pairWith(t, e, c); got != want {
+		t.Fatalf("poll with custom URL %+v, want %+v", got, want)
+	}
+}
+
+func TestPollOmitsEmptyLANURL(t *testing.T) {
+	b, _ := json.Marshal(protocol.PairPollResponse{ServerURL: "https://x"})
+	if string(b) != `{"serverURL":"https://x"}` {
+		t.Fatalf("%s", b)
+	}
+}

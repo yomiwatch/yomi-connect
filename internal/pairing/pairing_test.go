@@ -40,13 +40,13 @@ func TestStartPending(t *testing.T) {
 func TestClaimThenPoll(t *testing.T) {
 	m, _ := newM()
 	code, tok, _, _ := m.Start("p", "")
-	if _, err := m.Claim(code, "https://a.s.yomi.watch"); err != nil {
+	if _, err := m.Claim(code, Claimed{ServerURL: "https://a.s.yomi.watch"}); err != nil {
 		t.Fatal(err)
 	}
-	if u, err := m.Poll(tok); err != nil || u != "https://a.s.yomi.watch" {
-		t.Fatalf("got %q %v", u, err)
+	if u, err := m.Poll(tok); err != nil || u.ServerURL != "https://a.s.yomi.watch" {
+		t.Fatalf("got %+v %v", u, err)
 	}
-	if _, err := m.Claim(code, "https://b"); err != ErrClaimed {
+	if _, err := m.Claim(code, Claimed{ServerURL: "https://b"}); err != ErrClaimed {
 		t.Fatalf("want ErrClaimed, got %v", err)
 	}
 }
@@ -55,25 +55,25 @@ func TestClaimReturnsSecretHash(t *testing.T) {
 	m, _ := newM()
 	code, _, _, _ := m.Start("p", "hash-a")
 	plain, _, _, _ := m.Start("p", "")
-	if h, err := m.Claim(code, "https://a"); err != nil || h != "hash-a" {
+	if h, err := m.Claim(code, Claimed{ServerURL: "https://a"}); err != nil || h != "hash-a" {
 		t.Fatalf("got %q %v", h, err)
 	}
-	if h, err := m.Claim(plain, "https://a"); err != nil || h != "" {
+	if h, err := m.Claim(plain, Claimed{ServerURL: "https://a"}); err != nil || h != "" {
 		t.Fatalf("unbound: got %q %v", h, err)
 	}
-	if h, err := m.Claim(code, "https://b"); err != ErrClaimed || h != "" {
+	if h, err := m.Claim(code, Claimed{ServerURL: "https://b"}); err != ErrClaimed || h != "" {
 		t.Fatalf("second claim: got %q %v", h, err)
 	}
 }
 
 func TestClaimUnknownAndExpired(t *testing.T) {
 	m, c := newM()
-	if _, err := m.Claim("ZZZZZZ", "x"); err != ErrUnknown {
+	if _, err := m.Claim("ZZZZZZ", Claimed{ServerURL: "x"}); err != ErrUnknown {
 		t.Fatalf("got %v", err)
 	}
 	code, tok, _, _ := m.Start("p", "")
 	c.add(10*time.Minute + time.Second)
-	if _, err := m.Claim(code, "x"); err != ErrExpired {
+	if _, err := m.Claim(code, Claimed{ServerURL: "x"}); err != ErrExpired {
 		t.Fatalf("got %v", err)
 	}
 	if _, err := m.Poll(tok); err != ErrExpired {
@@ -95,11 +95,11 @@ func TestPollUnknown(t *testing.T) {
 func TestPollWindowAfterSuccess(t *testing.T) {
 	m, c := newM()
 	code, tok, _, _ := m.Start("p", "")
-	m.Claim(code, "https://a")
+	m.Claim(code, Claimed{ServerURL: "https://a"})
 	c.add(5 * time.Minute)
 	m.Poll(tok)
 	c.add(59 * time.Second)
-	if u, err := m.Poll(tok); err != nil || u != "https://a" {
+	if u, err := m.Poll(tok); err != nil || u.ServerURL != "https://a" {
 		t.Fatalf("within window: %q %v", u, err)
 	}
 	c.add(2 * time.Second)
@@ -111,10 +111,10 @@ func TestPollWindowAfterSuccess(t *testing.T) {
 func TestClaimedPastExpiryStillPolls(t *testing.T) {
 	m, c := newM()
 	code, tok, _, _ := m.Start("p", "")
-	m.Claim(code, "https://a")
+	m.Claim(code, Claimed{ServerURL: "https://a"})
 	c.add(15 * time.Minute)
-	if u, err := m.Poll(tok); err != nil || u != "https://a" {
-		t.Fatalf("got %q %v", u, err)
+	if u, err := m.Poll(tok); err != nil || u.ServerURL != "https://a" {
+		t.Fatalf("got %+v %v", u, err)
 	}
 }
 
@@ -157,7 +157,7 @@ func TestStartFull(t *testing.T) {
 		t.Fatalf("third start: %v, expected ErrFull", err)
 	}
 	// A claimed code is no longer pending.
-	if _, err := m.Claim(code, "https://a"); err != nil {
+	if _, err := m.Claim(code, Claimed{ServerURL: "https://a"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := m.Start("p", ""); err != nil {
@@ -214,7 +214,7 @@ func TestStartPrefixFull(t *testing.T) {
 		t.Fatalf("start for b: %v", err)
 	}
 	// Claiming frees a slot for the prefix.
-	if _, err := m.Claim(code, "https://a"); err != nil {
+	if _, err := m.Claim(code, Claimed{ServerURL: "https://a"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := m.Start("a", ""); err != nil {
@@ -253,7 +253,7 @@ func TestRunningCountsMatch(t *testing.T) {
 		}
 		codes = append(codes, code)
 		if i%5 == 0 {
-			m.Claim(codes[i/2], "https://x")
+			m.Claim(codes[i/2], Claimed{ServerURL: "https://x"})
 		}
 		c.add(30 * time.Second)
 		m.mu.Lock()
@@ -268,5 +268,17 @@ func TestRunningCountsMatch(t *testing.T) {
 			}
 		}
 		m.mu.Unlock()
+	}
+}
+
+func TestPollGivesBothURLs(t *testing.T) {
+	m, _ := newM()
+	code, tok, _, _ := m.Start("p", "")
+	want := Claimed{ServerURL: "https://a.s.yomi.watch:8098", LANURL: "https://lan.a.s.yomi.watch:8098"}
+	if _, err := m.Claim(code, want); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.Poll(tok); err != nil || got != want {
+		t.Fatalf("got %+v %v, want %+v", got, err, want)
 	}
 }
