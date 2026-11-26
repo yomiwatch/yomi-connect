@@ -14,7 +14,9 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/yomiwatch/yomi-connect/client"
 	"github.com/yomiwatch/yomi-connect/internal/api"
 	"github.com/yomiwatch/yomi-connect/internal/dns"
 	"github.com/yomiwatch/yomi-connect/protocol"
@@ -226,5 +228,62 @@ func TestReachabilityLimit(t *testing.T) {
 	o, privO := e.newServerKey(t)
 	if rec := e.reachRec(privO, o.ID, "203.0.113.8:4000", `{"port":8098}`); rec.Code != 200 {
 		t.Fatalf("other server: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A port that accepts but never speaks TLS runs the check to its deadline;
+// the client must still get the no_tls result, not a timeout of its own.
+func TestReachabilitySilentTargetGivesNoTLS(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	var (
+		mu    sync.Mutex
+		conns []net.Conn
+	)
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+	}()
+	go func() {
+		for {
+			conn, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn) // keep it open, say nothing
+			mu.Unlock()
+		}
+	}()
+	d := &dialRecorder{dial: dialTo(silent.Addr().String())}
+	e := newEnvCfg(t, dns.NewMemory(), func(c *api.Config) {
+		c.DialReach = d.DialReach
+		c.ReachTimeout = 300 * time.Millisecond
+	})
+	// The client talks to Connect as if from a public IPv4 address.
+	public := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.RemoteAddr = "203.0.113.7:4000"
+		e.h.ServeHTTP(w, r)
+	}))
+	defer public.Close()
+	c, priv := e.newServerKey(t)
+	pc := client.New(public.URL, priv, c.ID)
+	pc.Now = e.clock.Now
+	start := time.Now()
+	res, err := pc.CheckReachability(ctx, 8098)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (protocol.ReachabilityResponse{IP: "203.0.113.7", Result: protocol.ReachNoTLS}); res != want {
+		t.Fatalf("response %+v, want %+v", res, want)
+	}
+	if el := time.Since(start); el < 300*time.Millisecond || el > 5*time.Second {
+		t.Fatalf("took %v; the handshake deadline should end the check", el)
 	}
 }

@@ -55,6 +55,9 @@ type Config struct {
 	// DialReach dials the server for a reachability check (network is
 	// always "tcp4"); nil means a net.Dialer with a 5 s timeout.
 	DialReach func(ctx context.Context, network, addr string) (net.Conn, error)
+	// ReachTimeout bounds a whole reachability check (dial and TLS
+	// handshake); 0 means protocol.ReachabilityTimeout. Tests shorten it.
+	ReachTimeout time.Duration
 }
 
 // Limits. Per-IP limits use limitKey (IPv4 address, IPv6 /64) unless they
@@ -117,6 +120,9 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) *Servi
 	}
 	if cfg.DialReach == nil {
 		cfg.DialReach = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	}
+	if cfg.ReachTimeout <= 0 {
+		cfg.ReachTimeout = protocol.ReachabilityTimeout
 	}
 	s := &Service{cfg: cfg, st: st, dns: d, pair: p, proxies: cfg.TrustedProxies,
 		locks: newServerLocks(), replay: newReplayCache(replayPerServer, replayEntries)}

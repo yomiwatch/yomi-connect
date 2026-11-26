@@ -87,7 +87,7 @@ The body is `{"lanIP": "192.168.2.6", "port": 8098}` (`protocol.AddressRequest`)
 
 `POST /v1/servers/{id}/reachability` (asked by the server):
 
-The body is `{"port": 8098}` (`protocol.ReachabilityRequest`). Yomi Connect connects to the source IPv4 address of this request (determined as for the address update; the body cannot name an address) on that port, over IPv4, and does a TLS handshake with SNI `<id>.<zone>`, without verifying the certificate, within 10 seconds in total (5 seconds for the connection). It sends nothing else, reads no response and stores nothing. Send the request over IPv4 (`client.CheckReachability` does this).
+The body is `{"port": 8098}` (`protocol.ReachabilityRequest`). Yomi Connect connects to the source IPv4 address of this request (determined as for the address update; the body cannot name an address) on that port, over IPv4, and does a TLS handshake with SNI `<id>.<zone>`, without verifying the certificate, within 8 seconds in total (`protocol.ReachabilityTimeout`; 5 seconds for the connection), so a client should wait longer than that (`client.CheckReachability` waits 15 seconds). It sends nothing else, reads no response and stores nothing. Send the request over IPv4 (`client.CheckReachability` does this).
 
 | Status | Meaning |
 |---|---|

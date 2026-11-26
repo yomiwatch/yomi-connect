@@ -85,6 +85,12 @@ type ReachabilityResponse struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
+// ReachabilityTimeout is the longest Connect spends on one reachability
+// check (dial and TLS handshake). A client must wait clearly longer for the
+// answer, or a slow result (a port that accepts but never speaks TLS) is
+// lost while still counting against the server's hourly checks.
+const ReachabilityTimeout = 8 * time.Second
+
 // Reachability results.
 const (
 	// ReachOK: a TLS handshake succeeded (see Fingerprint).

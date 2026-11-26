@@ -52,6 +52,8 @@ type Client struct {
 	// http4 only dials IPv4, for updates whose source address Connect
 	// takes as the server's public IPv4 address.
 	http4 *http.Client
+	// reach4 is http4 with a longer timeout for CheckReachability.
+	reach4 *http.Client
 }
 
 // New creates a Client. id is "" before registration. baseURL must be an
@@ -59,21 +61,31 @@ type Client struct {
 // (tests and local development). For any other URL the Client is unusable:
 // every call returns an error.
 func New(baseURL string, priv ed25519.PrivateKey, id string) *Client {
+	t4 := ipv4Transport()
 	return &Client{
-		ID:    id,
-		Now:   time.Now,
-		base:  strings.TrimRight(baseURL, "/"),
-		err:   checkBaseURL(baseURL),
-		priv:  priv,
-		http:  newHTTPClient(nil),
-		http4: newHTTPClient(ipv4Transport()),
+		ID:     id,
+		Now:    time.Now,
+		base:   strings.TrimRight(baseURL, "/"),
+		err:    checkBaseURL(baseURL),
+		priv:   priv,
+		http:   newHTTPClient(nil, requestTimeout),
+		http4:  newHTTPClient(t4, requestTimeout),
+		reach4: newHTTPClient(t4, reachWait),
 	}
 }
 
-func newHTTPClient(t http.RoundTripper) *http.Client {
+const (
+	// requestTimeout bounds every call except CheckReachability.
+	requestTimeout = 10 * time.Second
+	// reachWait bounds CheckReachability: Connect's own budget plus a
+	// margin for the connection to Connect and the round trip.
+	reachWait = protocol.ReachabilityTimeout + 7*time.Second
+)
+
+func newHTTPClient(t http.RoundTripper, timeout time.Duration) *http.Client {
 	return &http.Client{
 		Transport: t,
-		Timeout:   10 * time.Second,
+		Timeout:   timeout,
 		// A redirect could move a signed request to plain http or to
 		// another host; the service never redirects.
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -209,7 +221,9 @@ func (c *Client) ClaimPairing(ctx context.Context, code string) (protocol.ClaimR
 // port, at the public IPv4 address the request comes from (so it is sent
 // over IPv4 only), and to do a TLS handshake there. The result is one of the
 // protocol.Reach* constants; with protocol.ReachOK, Fingerprint is the hex
-// SHA-256 of the certificate that answered, to compare with our own.
+// SHA-256 of the certificate that answered, to compare with our own. The
+// call waits up to protocol.ReachabilityTimeout plus a margin (15 s), so
+// Connect's answer arrives even when the check runs to its deadline.
 // Errors (*Error) include 400 protocol.CodeNoPublicIP and
 // protocol.CodeInvalidPort, 429 protocol.CodeRateLimited, and 404
 // protocol.CodeNotFound from an older service without the check.
@@ -217,7 +231,7 @@ func (c *Client) CheckReachability(ctx context.Context, port int) (protocol.Reac
 	if c.ID == "" {
 		return protocol.ReachabilityResponse{}, errors.New("yomi connect: not registered yet")
 	}
-	data, err := c.sendVia(ctx, c.http4, http.MethodPost, "/v1/servers/"+url.PathEscape(c.ID)+"/reachability", protocol.ReachabilityRequest{Port: port}, true)
+	data, err := c.sendVia(ctx, c.reach4, http.MethodPost, "/v1/servers/"+url.PathEscape(c.ID)+"/reachability", protocol.ReachabilityRequest{Port: port}, true)
 	if err != nil {
 		return protocol.ReachabilityResponse{}, err
 	}

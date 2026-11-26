@@ -9,15 +9,10 @@ import (
 	"net/http"
 	"net/netip"
 	"syscall"
-	"time"
 
 	"github.com/yomiwatch/yomi-connect/internal/store"
 	"github.com/yomiwatch/yomi-connect/protocol"
 )
-
-// reachTimeout bounds a whole reachability check (dial and TLS handshake);
-// the default dialer gives up on the dial alone after 5 s.
-const reachTimeout = 10 * time.Second
 
 // handleReachability connects back to the server, so the owner learns
 // whether the router forwards the port. This makes Connect dial out, so it
@@ -48,7 +43,7 @@ func (s *Service) handleReachability(w http.ResponseWriter, r *http.Request, srv
 		tooMany(w)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), reachTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.ReachTimeout)
 	defer cancel()
 	addr := netip.AddrPortFrom(ip, uint16(req.Port)).String()
 	result, fingerprint := s.probe(ctx, addr, s.hostname(srv.ID))
@@ -65,7 +60,9 @@ func (s *Service) probe(ctx context.Context, addr, serverName string) (result, f
 		if errors.Is(err, syscall.ECONNREFUSED) {
 			return protocol.ReachRefused, ""
 		}
-		// A timeout, or an unreachable network or host: nothing answered.
+		// A timeout, or EHOSTUNREACH, ENETUNREACH, ECONNRESET and the like:
+		// nothing usable answered. The result set is fixed by the protocol,
+		// so these deliberately map to timeout rather than a new value.
 		return protocol.ReachTimeout, ""
 	}
 	tc := tls.Client(conn, &tls.Config{ServerName: serverName, InsecureSkipVerify: true})
