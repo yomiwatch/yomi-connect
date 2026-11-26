@@ -106,7 +106,7 @@ check "release signed by an unknown key is refused" bash -c "! { printf 'v1.1.0 
 check "the version probe ran in a sandboxed transient unit" bash -c "journalctl --no-pager -o cat | grep -q 'yomi-connect-probe-'"
 check "Caddy's admin API is a unix socket, port 2019 is closed" bash -c "[[ -S /run/caddy/admin.sock ]] && ! curl -s -o /dev/null --max-time 2 http://127.0.0.1:2019/config/"
 check "caddy reload works with the admin socket" systemctl reload caddy
-check "yomi-connect cannot reach other addresses" bash -c "systemctl show -p IPAddressDeny --value yomi-connect | grep -q ."
+check "yomi-connect cannot reach private networks" bash -c "systemctl show -p IPAddressDeny --value yomi-connect | grep -q 192.168.0.0/16"
 check "admin can switch back" "${SSH[@]}" -i /root/admin alice@127.0.0.1 sudo yomi-connect-activate --switch v1.0.0
 check "healthz reports v1.0.0 again" bash -c 'curl -fsS 127.0.0.1:8080/healthz | grep -q "\"version\":\"v1.0.0\""'
 check "service runs as yomi-connect" bash -c '[[ $(systemctl show -p User --value yomi-connect) == yomi-connect ]]'

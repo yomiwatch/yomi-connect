@@ -450,7 +450,11 @@ derive_values() {
 	SSH_ALLOW_USERS=$ADMIN_USER
 	((${#DEPLOY_KEYS[@]} == 0)) || SSH_ALLOW_USERS+=" $DEPLOY_USER"
 	if [[ $DNS_PROVIDER == powerdns ]]; then
-		IP_ACCESS=$'# Loopback only: Caddy connects in, yomi-connect calls PowerDNS on 127.0.0.1.\nIPAddressDeny=any\nIPAddressAllow=localhost'
+		# Loopback (Caddy connects in, yomi-connect calls PowerDNS on 127.0.0.1) and
+		# public addresses (the reachability check and the check of a server's
+		# public address dial the server); never private, link-local (cloud
+		# metadata), CGNAT or multicast networks.
+		IP_ACCESS=$'# Loopback and public addresses only: Caddy connects in, PowerDNS on 127.0.0.1,\n# and the checks of servers on their public addresses dial out.\nIPAddressAllow=localhost\nIPAddressDeny=link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7'
 	else
 		IP_ACCESS="# No IP restriction: the DNS provider's API ($DNS_PROVIDER) is remote."
 	fi

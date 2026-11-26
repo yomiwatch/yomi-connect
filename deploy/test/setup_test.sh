@@ -268,10 +268,12 @@ for line in YOMI_CONNECT_ADDR=127.0.0.1:8080 YOMI_CONNECT_DB=/var/lib/yomi-conne
 	grep -qxF "$line" <<<"$env" || fail_test "env file lacks the line $line"
 done
 
-test_case "yomi-connect unit: listen port only, loopback only with PowerDNS"
+test_case "yomi-connect unit: listen port only, no private networks with PowerDNS"
 unit=$(rendered render_service)
 assert_contains "$unit" "SocketBindAllow=tcp:8080"$'\n'"SocketBindDeny=any"
-assert_contains "$unit" "IPAddressDeny=any"$'\n'"IPAddressAllow=localhost"
+assert_contains "$unit" "IPAddressAllow=localhost"$'\n'"IPAddressDeny=link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7"
+# The public-address checks dial servers on the internet.
+assert_not_contains "$unit" "IPAddressDeny=any" "yomi-connect.service with PowerDNS"
 for d in PrivateUsers=yes PrivateIPC=yes "SystemCallFilter=@system-service" "SystemCallFilter=~@privileged @resources" SystemCallErrorNumber=EPERM; do
 	assert_contains "$unit" "$d"$'\n' "yomi-connect.service"
 done
