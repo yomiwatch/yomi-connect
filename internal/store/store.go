@@ -18,6 +18,8 @@ var (
 	ErrExists   = errors.New("store: server already exists")
 	ErrKeyTaken = errors.New("store: public key already registered")
 	ErrNotFound = errors.New("store: server not found")
+	// ErrBlocked: the operator blocked the server; its address is frozen.
+	ErrBlocked = errors.New("store: server is blocked")
 )
 
 // Server is a registered media server.
@@ -34,7 +36,46 @@ type Server struct {
 	// LANRecordSet reports whether lan.<id>.<zone> has been written for
 	// LANIP. Rows from before the LAN name have false.
 	LANRecordSet bool
-	CreatedAt    time.Time
+	// PublicVerifiedAt is when Connect last verified that PublicIP:PublicPort
+	// is this server; zero while not verified. Only a verified public
+	// address is published: until then <id>.<zone> points at the LAN IP.
+	PublicVerifiedAt time.Time
+	// PublicCheckedAt and PublicCheck are the time and result
+	// (protocol.PublicCheck*) of the last check of PublicIP:PublicPort.
+	PublicCheckedAt time.Time
+	PublicCheck     string
+	// BlockedAt is when the operator blocked the server (zero: not
+	// blocked), with the operator's reason.
+	BlockedAt     time.Time
+	BlockedReason string
+	CreatedAt     time.Time
+}
+
+// Address returns the stored address of srv.
+func (srv Server) Address() Address {
+	return Address{
+		LANIP: srv.LANIP, Port: srv.Port, CustomURL: srv.CustomURL, PublicIP: srv.PublicIP, PublicPort: srv.PublicPort,
+		LANRecordSet: srv.LANRecordSet, PublicVerifiedAt: srv.PublicVerifiedAt, PublicCheckedAt: srv.PublicCheckedAt,
+		PublicCheck: srv.PublicCheck,
+	}
+}
+
+// PublicVerified reports whether <id>.<zone> points at PublicIP.
+func (srv Server) PublicVerified() bool { return srv.PublicIP != "" && !srv.PublicVerifiedAt.IsZero() }
+
+// Blocked reports whether the operator blocked the server.
+func (srv Server) Blocked() bool { return !srv.BlockedAt.IsZero() }
+
+// RecordIP is the IP <id>.<zone> points at: the public IP once verified,
+// else the LAN IP ("" for a custom URL or no address).
+func (srv Server) RecordIP() string {
+	if srv.PublicVerified() {
+		return srv.PublicIP
+	}
+	if srv.CustomURL != "" {
+		return ""
+	}
+	return srv.LANIP
 }
 
 // Address is what SetAddress stores: a LAN address (optionally with a
@@ -47,18 +88,22 @@ type Address struct {
 	PublicPort int
 	// LANRecordSet: lan.<id>.<zone> points at LANIP.
 	LANRecordSet bool
+	// The verification of PublicIP:PublicPort (see Server).
+	PublicVerifiedAt, PublicCheckedAt time.Time
+	PublicCheck                       string
 }
 
 // URL returns the address of the server: CustomURL if set; else, while
-// internet access is on, https://<id>.<zone>[:<public port>] (no port for
-// 443); else https://<id>.<zone>:<port> when a LAN IP is set; else "".
+// internet access is on and verified, https://<id>.<zone>[:<public port>]
+// (no port for 443); else https://<id>.<zone>:<port> when a LAN IP is set;
+// else "".
 func (srv Server) URL(zone string) string {
 	switch {
 	case srv.CustomURL != "":
 		return srv.CustomURL
-	case srv.PublicPort == 443:
+	case srv.PublicVerified() && srv.PublicPort == 443:
 		return fmt.Sprintf("https://%s.%s", srv.ID, zone)
-	case srv.PublicPort > 0:
+	case srv.PublicVerified() && srv.PublicPort > 0:
 		return fmt.Sprintf("https://%s.%s:%d", srv.ID, zone, srv.PublicPort)
 	case srv.LANIP != "":
 		return fmt.Sprintf("https://%s.%s:%d", srv.ID, zone, srv.Port)
@@ -86,15 +131,30 @@ const schema = `CREATE TABLE IF NOT EXISTS servers (
 	created_at TEXT NOT NULL,
 	public_ip   TEXT NOT NULL DEFAULT '',
 	public_port INTEGER NOT NULL DEFAULT 0,
-	lan_dns_set INTEGER NOT NULL DEFAULT 0
+	lan_dns_set INTEGER NOT NULL DEFAULT 0,
+	public_verified_at TEXT NOT NULL DEFAULT '',
+	public_checked_at  TEXT NOT NULL DEFAULT '',
+	public_check       TEXT NOT NULL DEFAULT '',
+	blocked_at         TEXT NOT NULL DEFAULT '',
+	blocked_reason     TEXT NOT NULL DEFAULT ''
 )`
 
 // addedColumns are columns added after the first release, with their
-// definitions. Open adds any that an existing database lacks.
-var addedColumns = []struct{ name, def string }{
-	{"public_ip", "TEXT NOT NULL DEFAULT ''"},
-	{"public_port", "INTEGER NOT NULL DEFAULT 0"},
-	{"lan_dns_set", "INTEGER NOT NULL DEFAULT 0"},
+// definitions. Open adds any that an existing database lacks, and then runs
+// the column's then statement (if any) once.
+var addedColumns = []struct{ name, def, then string }{
+	{"public_ip", "TEXT NOT NULL DEFAULT ''", ""},
+	{"public_port", "INTEGER NOT NULL DEFAULT 0", ""},
+	{"lan_dns_set", "INTEGER NOT NULL DEFAULT 0", ""},
+	// Rows from before verification that publish a public address count
+	// as verified long ago: that matches DNS, and the daily re-verification
+	// checks them first.
+	{"public_verified_at", "TEXT NOT NULL DEFAULT ''",
+		`UPDATE servers SET public_verified_at = '1970-01-01T00:00:00Z' WHERE public_ip != ''`},
+	{"public_checked_at", "TEXT NOT NULL DEFAULT ''", ""},
+	{"public_check", "TEXT NOT NULL DEFAULT ''", ""},
+	{"blocked_at", "TEXT NOT NULL DEFAULT ''", ""},
+	{"blocked_reason", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // indexes are created on every Open (also on existing databases). The
@@ -157,6 +217,11 @@ func addColumns(db *sql.DB) error {
 			if _, err := db.Exec(`ALTER TABLE servers ADD COLUMN ` + c.name + ` ` + c.def); err != nil {
 				return err
 			}
+			if c.then != "" {
+				if _, err := db.Exec(c.then); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -197,13 +262,16 @@ func (s *Store) CreateServer(ctx context.Context, id string, pub ed25519.PublicK
 
 func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 	var (
-		srv     Server
-		pub     []byte
-		created string
+		srv                                   Server
+		pub                                   []byte
+		created, verified, checked, blockedAt string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, public_key, lan_ip, port, custom_url, public_ip, public_port, lan_dns_set, created_at FROM servers WHERE id = ?`, id).
-		Scan(&srv.ID, &pub, &srv.LANIP, &srv.Port, &srv.CustomURL, &srv.PublicIP, &srv.PublicPort, &srv.LANRecordSet, &created)
+		`SELECT id, public_key, lan_ip, port, custom_url, public_ip, public_port, lan_dns_set,
+		        public_verified_at, public_checked_at, public_check, blocked_at, blocked_reason, created_at
+		 FROM servers WHERE id = ?`, id).
+		Scan(&srv.ID, &pub, &srv.LANIP, &srv.Port, &srv.CustomURL, &srv.PublicIP, &srv.PublicPort, &srv.LANRecordSet,
+			&verified, &checked, &srv.PublicCheck, &blockedAt, &srv.BlockedReason, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Server{}, ErrNotFound
 	}
@@ -214,14 +282,75 @@ func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 	if srv.CreatedAt, err = time.Parse(time.RFC3339, created); err != nil {
 		return Server{}, err
 	}
+	for _, f := range []struct {
+		raw string
+		t   *time.Time
+	}{{verified, &srv.PublicVerifiedAt}, {checked, &srv.PublicCheckedAt}, {blockedAt, &srv.BlockedAt}} {
+		if *f.t, err = parseTime(f.raw); err != nil {
+			return Server{}, err
+		}
+	}
 	return srv, nil
 }
 
-// SetAddress replaces the stored address of server id with a.
+// formatTime stores t in timeFormat; the zero time is "".
+func formatTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(timeFormat)
+}
+
+// parseTime reads formatTime's value.
+func parseTime(v string) (time.Time, error) {
+	if v == "" {
+		return time.Time{}, nil
+	}
+	return time.Parse(time.RFC3339, v)
+}
+
+// SetAddress replaces the stored address of server id with a. It returns
+// ErrBlocked, and changes nothing, for a blocked server.
 func (s *Store) SetAddress(ctx context.Context, id string, a Address) error {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE servers SET lan_ip = ?, port = ?, custom_url = ?, public_ip = ?, public_port = ?, lan_dns_set = ? WHERE id = ?`,
-		a.LANIP, a.Port, a.CustomURL, a.PublicIP, a.PublicPort, a.LANRecordSet, id)
+		`UPDATE servers SET lan_ip = ?, port = ?, custom_url = ?, public_ip = ?, public_port = ?, lan_dns_set = ?,
+		        public_verified_at = ?, public_checked_at = ?, public_check = ?
+		 WHERE id = ? AND blocked_at = ''`,
+		a.LANIP, a.Port, a.CustomURL, a.PublicIP, a.PublicPort, a.LANRecordSet,
+		formatTime(a.PublicVerifiedAt), formatTime(a.PublicCheckedAt), a.PublicCheck, id)
+	if err != nil {
+		return err
+	}
+	return s.changed(ctx, res, id)
+}
+
+// changed maps an UPDATE of server id (with blocked_at = ” in its WHERE)
+// that changed no row to ErrNotFound or ErrBlocked.
+func (s *Store) changed(ctx context.Context, res sql.Result, id string) error {
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n > 0 {
+		return nil
+	}
+	srv, err := s.GetServer(ctx, id)
+	if err != nil {
+		return err
+	}
+	if srv.Blocked() {
+		return ErrBlocked
+	}
+	return ErrNotFound
+}
+
+// Block marks server id as blocked at at, with the operator's reason. The
+// address stays (so Unblock can restore its names) but its verification and
+// lan_dns_set are cleared: the caller removes the records. Blocking a
+// blocked server updates the reason and time.
+func (s *Store) Block(ctx context.Context, id, reason string, at time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE servers SET blocked_at = ?, blocked_reason = ?, public_verified_at = '', public_checked_at = '', public_check = '', lan_dns_set = 0
+		 WHERE id = ?`,
+		formatTime(at), reason, id)
 	if err != nil {
 		return err
 	}
@@ -233,12 +362,30 @@ func (s *Store) SetAddress(ctx context.Context, id string, a Address) error {
 	return nil
 }
 
-// ListStale returns up to limit ids of servers that never set an address
-// (no LAN IP and no custom URL) and were registered before before.
-func (s *Store) ListStale(ctx context.Context, before time.Time, limit int) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id FROM servers WHERE lan_ip = '' AND custom_url = '' AND created_at < ? ORDER BY created_at LIMIT ?`,
-		before.UTC().Format(timeFormat), limit)
+// Unblock clears the block of server id (a no-op when it is not blocked).
+func (s *Store) Unblock(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE servers SET blocked_at = '', blocked_reason = '' WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListReverify returns up to limit ids of servers that are not blocked and
+// publish a public address verified before before, oldest first.
+func (s *Store) ListReverify(ctx context.Context, before time.Time, limit int) ([]string, error) {
+	return s.ids(ctx,
+		`SELECT id FROM servers WHERE public_ip != '' AND public_verified_at != '' AND public_verified_at < ? AND blocked_at = ''
+		 ORDER BY public_verified_at LIMIT ?`, formatTime(before), limit)
+}
+
+func (s *Store) ids(ctx context.Context, q string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -254,11 +401,20 @@ func (s *Store) ListStale(ctx context.Context, before time.Time, limit int) ([]s
 	return out, rows.Err()
 }
 
+// ListStale returns up to limit ids of servers that never set an address
+// (no LAN IP and no custom URL), are not blocked and were registered before
+// before.
+func (s *Store) ListStale(ctx context.Context, before time.Time, limit int) ([]string, error) {
+	return s.ids(ctx,
+		`SELECT id FROM servers WHERE lan_ip = '' AND custom_url = '' AND blocked_at = '' AND created_at < ? ORDER BY created_at LIMIT ?`,
+		before.UTC().Format(timeFormat), limit)
+}
+
 // DeleteStale deletes server id if it is still stale (see ListStale) and
 // reports whether it did.
 func (s *Store) DeleteStale(ctx context.Context, id string, before time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM servers WHERE id = ? AND lan_ip = '' AND custom_url = '' AND created_at < ?`,
+		`DELETE FROM servers WHERE id = ? AND lan_ip = '' AND custom_url = '' AND blocked_at = '' AND created_at < ?`,
 		id, before.UTC().Format(timeFormat))
 	if err != nil {
 		return false, err

@@ -1,6 +1,8 @@
 # yomi-connect
 
-Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a code and gives every server its own address `<id>.s.yomi.watch` with a valid certificate. **No video ever passes through this service**: it only manages pairing codes, DNS records (two A records per server: `lan.<id>.s.yomi.watch` always points to the server's private IPv4 address, and `<id>.s.yomi.watch` to its public IPv4 address while internet access is on, otherwise to the same private address) and ACME DNS-01 challenges. The public address is the source address of the server's own signed update, never a value the server names. Nothing is stored about viewers.
+Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a code and gives every server its own address `<id>.s.yomi.watch` with a valid certificate. **No video ever passes through this service**: it only manages pairing codes, DNS records (two A records per server: `lan.<id>.s.yomi.watch` always points to the server's private IPv4 address, and `<id>.s.yomi.watch` to its public IPv4 address while internet access is on and verified, otherwise to the same private address) and ACME DNS-01 challenges. The public address is the source address of the server's own signed update, never a value the server names, and it is only published after Yomi Connect has checked that this Yomi server answers there ([Public addresses and abuse](#public-addresses-and-abuse)). Nothing is stored about viewers.
+
+Abuse of a name under `s.yomi.watch` (phishing, malware): report it to **abuse@yomi.watch**. The operator can block a server at once ([Operations](#operations)).
 
 - Design (central document): [yomi-server/docs/superpowers/specs/2026-11-21-yomi-design.md](https://github.com/yomiwatch/yomi-server/blob/main/docs/superpowers/specs/2026-11-21-yomi-design.md)
 - Server: [yomi-server](https://github.com/yomiwatch/yomi-server)
@@ -68,23 +70,39 @@ Errors are returned as JSON:
 | `pairing_code_expired` | 410 | `CodePairingCodeExpired` | Pairing code expired (returned by both claim and poll) |
 | `pairing_code_claimed` | 409 | `CodePairingCodeClaimed` | Pairing code has already been used |
 | `no_address` | 412 | `CodeNoAddress` | The server has no address yet; call `PUT /v1/servers/{id}/address` first |
+| `server_blocked` | 403 | `CodeServerBlocked` | The operator blocked this server for abuse (`yomi-connect block`); every signed request, pairing claims included, is refused and its names are gone. Only a request with a valid signature gets this code. Contact abuse@yomi.watch |
 
 ### Status codes per endpoint
 
 `PUT /v1/servers/{id}/address` (set by the server):
 
-The body is `{"lanIP": "192.168.2.6", "port": 8098}` (`protocol.AddressRequest`), optionally with `"publicPort": 8098` to turn internet access on, or `{"customURL": "https://media.example.com"}`. With a LAN address, `lan.<id>.<zone>` points at `lanIP`; `<id>.<zone>` points at the source IPv4 address of this request when `publicPort` is set, otherwise at `lanIP`. The source address is the TCP peer, or the last `X-Forwarded-For` value only when the peer is a trusted proxy. Send the update over IPv4 (`client.PutAddress` does this when `publicPort` is set). Leaving `publicPort` out points `<id>.<zone>` back at the LAN IP. A custom URL deletes both A records. DNS is only called for a record whose IP changes, and for `lan.<id>.<zone>` when it was never written (servers registered before the LAN name get it on their first update). Updates without `publicPort` from older servers work as before.
+The body is `{"lanIP": "192.168.2.6", "port": 8098}` (`protocol.AddressRequest`), optionally with `"publicPort": 8098` to turn internet access on, or `{"customURL": "https://media.example.com"}`. With a LAN address, `lan.<id>.<zone>` points at `lanIP`; `<id>.<zone>` points at the source IPv4 address of this request when `publicPort` is set and that address is verified (see below), otherwise at `lanIP`. The source address is the TCP peer, or the last `X-Forwarded-For` value only when the peer is a trusted proxy. Send the update over IPv4 (`client.PutAddress` does this when `publicPort` is set). Leaving `publicPort` out points `<id>.<zone>` back at the LAN IP. A custom URL deletes both A records. DNS is only called for a record whose IP changes, and for `lan.<id>.<zone>` when it was never written (servers registered before the LAN name get it on their first update). Updates without `publicPort` from older servers work as before.
 
 | Status | Meaning |
 |---|---|
-| 200 | LAN address set; `{"hostname": "<id>.<zone>", "lanHostname": "lan.<id>.<zone>", "publicIP": "<ip>"}` (`protocol.AddressResponse`; `publicIP` only while internet access is on). Older versions of Yomi Connect answered 204 without a body; `client.PutAddress` then returns the zero response |
+| 200 | LAN address set; `{"hostname": "<id>.<zone>", "lanHostname": "lan.<id>.<zone>", "publicIP": "<ip>", "publicCheck": "ok"}` (`protocol.AddressResponse`; `publicIP` only while internet access is on and verified, `publicCheck` whenever `publicPort` is set). Older versions of Yomi Connect answered 204 without a body; `client.PutAddress` then returns the zero response |
 | 204 | Custom URL set |
 | 400 | `invalid_json`, `invalid_address_request`, `invalid_custom_url`, `invalid_lan_ip`, `invalid_port` or `no_public_ip` |
 | 401 | `invalid_signature` |
-| 403 | `forbidden`: signed for a different server's `{id}` |
+| 403 | `forbidden`: signed for a different server's `{id}`, or `server_blocked` |
 | 429 | Too many updates (40 per hour per server) |
 | 502 | `dns_failed`: nothing was stored; retry |
 
+**Verifying the public address.** A name under the zone with a valid certificate on any public IP would be free dynamic DNS for phishing, so with `publicPort` Yomi Connect first checks that the public endpoint is this Yomi server: it connects to the request's source IPv4 address (as for the reachability check: never an address from the body, public IPv4 only, `protocol.ReachabilityTimeout` in total) on `publicPort`, requires a TLS certificate valid for `<id>.<zone>` (system roots), and sends `GET /api/v1/connect-proof?nonce=<random>` (`protocol.ProofPath`). The server answers `{"signature": "<base64url>"}` (`protocol.ProofResponse`): Ed25519 with the key it registered over `Yomi-Connect-Proof-v1\n<id>\n<nonce>` (`protocol.SignProof`; a prefix of its own, so it can never pass as a request signature). Until that succeeds, `<id>.<zone>` keeps pointing at the LAN IP and pairing gives the LAN port. `publicCheck` says how it went:
+
+| `publicCheck` | Meaning |
+|---|---|
+| `ok` | Verified; `<id>.<zone>` points at `publicIP` |
+| `refused` | The port is closed |
+| `timeout` | Nothing answered (a filtered port, no public IPv4 address of its own, a VPN exit) |
+| `no_tls` | Something answered, but no TLS handshake followed |
+| `wrong_certificate` | The certificate is not valid for `<id>.<zone>` |
+| `no_proof` | No proof, or a wrong signature: another device, or an older Yomi server without the proof route |
+| `rate_limited` | Too many checks; checked again on a later update |
+
+A verified address is kept on later updates; a new public IP or port is checked again, and a failure points the name back at the LAN IP. After a failed check of the same address, Yomi Connect waits 10 minutes before checking again (updates meanwhile report the last result). Once a day (checked hourly) every published public address is checked again, also for servers that stopped sending updates; a failure points the name back at the LAN IP until the server's next update passes. `client.PutAddress` waits as long as `CheckReachability` for such an update.
+
+Compatibility: an older yomi-server has no proof route, so on this version of Yomi Connect it stays reachable on the home network only (`no_proof`; it sees no `publicIP`). A newer yomi-server on an older Yomi Connect gets its public address without a check and without `publicCheck`, as before. Rows from before this check that already published a public address are checked on the first daily run.
 `POST /v1/servers/{id}/reachability` (asked by the server):
 
 The body is `{"port": 8098}` (`protocol.ReachabilityRequest`). Yomi Connect connects to the source IPv4 address of this request (determined as for the address update; the body cannot name an address) on that port, over IPv4, and does a TLS handshake with SNI `<id>.<zone>`, without verifying the certificate, within 8 seconds in total (`protocol.ReachabilityTimeout`; 5 seconds for the connection), so a client should wait longer than that (`client.CheckReachability` waits 15 seconds). It sends nothing else, reads no response and stores nothing. Send the request over IPv4 (`client.CheckReachability` does this).
@@ -144,6 +162,7 @@ Per-IP limits count IPv4 addresses one by one and IPv6 per /64, unless they say 
 - Configuration (`GET /v1/config`): 30 per hour per server and 60 per hour per IP.
 - Changing the address (`PUT /v1/servers/{id}/address`): 40 per hour per server (429). DNS is only called for a record whose IP changes (a new port alone is still stored). Switching to a custom URL deletes both of the server's A records. Updates for one server are serialized, so DNS and the database cannot diverge.
 - Reachability checks (`POST /v1/servers/{id}/reachability`): 10 per hour per server (every request counts) and 1000 per hour in total (only valid requests from a public IPv4 address count).
+- Checks of a public address (with `publicPort`): 10 per hour per server and 1000 per hour in total, shared with the daily re-checks; beyond that the update answers `publicCheck: rate_limited` and the name stays on the LAN IP.
 - ACME (`PUT`/`DELETE /v1/servers/{id}/acme-challenge`): 20 per hour per server; setting a challenge is also limited to 60 per hour per IP (IPv6 per /48) and 500 per hour in total, to protect the Let's Encrypt rate limit that all servers share until the zone is on the Public Suffix List. At most 4 distinct TXT values at a time on `_acme-challenge.<id>.<zone>`; a fifth returns 409 (clear old values first). Setting the same value again does not create a second record.
 - Every rate limiter tracks at most 100,000 keys; when it is full, new keys are refused until old windows expire (keys already tracked keep working).
 
@@ -253,7 +272,7 @@ sshd allows 4 authentication attempts (`MaxAuthTries 4`). If your SSH agent hold
 - SSH hardening (`/etc/ssh/sshd_config.d/10-yomi-hardening.conf`: keys only, no root login, `AllowUsers` the admin and the deploy user): only after checking that your key is installed and the admin can sudo, and after you confirm in a second terminal that `ssh <admin>@<ip> sudo -n true && echo OK` works (with `ADMIN_SUDO=password`: `ssh -t <admin>@<ip> 'sudo -v && echo OK'`). The new config is checked with `sshd -t` (and rolled back if it fails) before sshd is reloaded; the current session stays open. Answering anything but `yes` skips this step; re-run later.
 - PowerDNS: SQLite database `/var/lib/powerdns/pdns.sqlite3`, config `/etc/powerdns/pdns.d/yomi.conf`, API key generated once, zone `s.yomi.watch` (kind primary, `SOA-EDIT-API=DEFAULT`, NS records for this VPS and the secondaries, `_psl` TXT if `PSL_TXT` is set). PowerDNS only gets scrypt hashes of the API key and of a generated `webserver-password`; the plain API key lives only in `/etc/yomi-connect/env`. Zone transfers (AXFR) always require the TSIG key, from any address (`allow-axfr-ips` stays empty); only addresses listed in `AXFR_ALLOW_UNSIGNED_IPS`, meant for a secondary provider without TSIG support, may transfer without it. NOTIFY goes to the NS names and `SECONDARY_NOTIFY_IPS` (default: the plain addresses in `SECONDARY_AXFR_IPS`). TCP is limited to 512 connections, 4 per client and 20 s per connection (PowerDNS cannot exempt the secondaries from this; 4 still leaves room for AXFR). Beyond the firewall limit above PowerDNS has no response rate limiting; put dnsdist in front if abuse ever becomes a problem.
 - Caddy with `/etc/caddy/Caddyfile` (compression, security headers, JSON access log in the journal: `journalctl -u caddy`; requests to `/v1/pair/{token}` are not logged, whatever the method, since the token gives access to the pairing result; `/healthz` answers 404 from outside). Caddy's admin API listens on the unix socket `/run/caddy/admin.sock` (directory 0750, via the drop-in `/etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf`) instead of `localhost:2019`.
-- The `yomi-connect` system user, `/etc/yomi-connect/env` (root only, read by systemd), the systemd unit (sandboxed; it may only bind its listen port and, with PowerDNS, only talk to localhost), and the backup and watchdog timers (their units are sandboxed too).
+- The `yomi-connect` system user, `/etc/yomi-connect/env` (root only, read by systemd), the systemd unit (sandboxed; it may only bind its listen port and, with PowerDNS, only talk to localhost and public addresses, never to private, link-local, CGNAT or multicast networks: the reachability check and the check of a public address dial servers on the internet), and the backup and watchdog timers (their units are sandboxed too).
 - `/etc/yomi-connect/release-signers` (root, 0644): the `RELEASE_SIGNING_PUBKEYS` in `allowed_signers` format, namespace `yomi-connect-release`; each key's comment names the signer in the logs.
 - A `deploy` user whose keys (one `restrict,command=` line per key in `DEPLOY_PUBKEYS`) may only run `sudo /usr/local/sbin/yomi-connect-activate` (sudoers allows exactly that command without arguments). Deploy keys can only activate signed releases.
 
@@ -335,6 +354,16 @@ Then pair a TV from yomi-server with the "Automatic" address option.
 - Deploys and the watchdog share the lock `/run/yomi-connect-activate.lock`.
 - Revoking a key: remove it from `RELEASE_SIGNING_PUBKEYS` or `DEPLOY_PUBKEYS` and re-run setup.
 - Changing settings: edit `vps.env` and re-run `setup-vps.sh` as the admin (see step 1) (TMDB key, secondaries, PSL record, backups).
+- Abuse (reports to abuse@yomi.watch; see [Public addresses and abuse](#public-addresses-and-abuse)): block a server by its id, the first label of `<id>.s.yomi.watch`, with the service's configuration:
+
+  ```sh
+  sudo systemd-run --pipe --wait --quiet -p User=yomi-connect -p UMask=0077 -p EnvironmentFile=/etc/yomi-connect/env \
+      /opt/yomi-connect/current/yomi-connect block <id> phishing, report of 2026-11-26
+  sudo systemd-run --pipe --wait --quiet -p User=yomi-connect -p UMask=0077 -p EnvironmentFile=/etc/yomi-connect/env \
+      /opt/yomi-connect/current/yomi-connect unblock <id>
+  ```
+
+  `block` stores the block with the reason (all further words), then deletes both A records and the ACME TXT values; from then on every signed request of that server, pairing claims included, gets 403 `server_blocked`, and the janitor never removes it (so its key cannot register again). It takes effect in the running service at once (the block is in the database). If DNS fails, it says so: run it again. `unblock` points both names at the stored LAN IP again and lifts the block; a public address needs a new check, which the server's next update brings. Both are logged (`server blocked` / `server unblocked`, JSON on stdout, in the journal of the transient unit).
 
 ### Upgrading to the hardened release
 
@@ -376,6 +405,15 @@ Note that Cloudflare limits the number of records per zone (200 on the free plan
 ### Other providers
 
 Implement `dns.Provider` (`SetA`, `DeleteA`, `SetTXT`, `DeleteTXT`, `ClearTXT`) in a new file in `internal/dns` and add its name to `loadConfig` and `newProvider` in `cmd/yomi-connect`.
+
+## Public addresses and abuse
+
+Every server that turns on internet access gets a public name under `yomi.watch` with a valid certificate. To keep that from becoming free hosting for phishing (which could get `s.yomi.watch`, or `yomi.watch` itself, onto blocklists):
+
+- Only servers that really run Yomi are published: the public A record is written after the check described under the address update, and checked again daily.
+- Abuse contact: **abuse@yomi.watch** (the operator must create this mailbox and watch it). Yomi Connect has no human-facing pages; this README and the `server_blocked` error message name the address.
+- Kill switch: `yomi-connect block <id> [reason]` ([Operations](#operations)).
+- The Public Suffix List entry below keeps action against one server from spreading to the others; it is a priority before launch.
 
 ## Public Suffix List
 

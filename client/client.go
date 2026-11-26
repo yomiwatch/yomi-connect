@@ -49,10 +49,10 @@ type Client struct {
 	err  error // set by New for an unacceptable baseURL; returned by every call
 	priv ed25519.PrivateKey
 	http *http.Client
-	// http4 only dials IPv4, for updates whose source address Connect
-	// takes as the server's public IPv4 address.
-	http4 *http.Client
-	// reach4 is http4 with a longer timeout for CheckReachability.
+	// reach4 only dials IPv4, for requests whose source address Connect
+	// takes as the server's public IPv4 address and then connects back to
+	// (CheckReachability, an address update with internet access), with a
+	// timeout that outwaits Connect's check.
 	reach4 *http.Client
 }
 
@@ -69,7 +69,6 @@ func New(baseURL string, priv ed25519.PrivateKey, id string) *Client {
 		err:    checkBaseURL(baseURL),
 		priv:   priv,
 		http:   newHTTPClient(nil, requestTimeout),
-		http4:  newHTTPClient(t4, requestTimeout),
 		reach4: newHTTPClient(t4, reachWait),
 	}
 }
@@ -77,7 +76,8 @@ func New(baseURL string, priv ed25519.PrivateKey, id string) *Client {
 const (
 	// requestTimeout bounds every call except CheckReachability.
 	requestTimeout = 10 * time.Second
-	// reachWait bounds CheckReachability: Connect's own budget plus a
+	// reachWait bounds CheckReachability and address updates with
+	// internet access: Connect's own budget plus a
 	// margin for the connection to Connect and the round trip.
 	reachWait = protocol.ReachabilityTimeout + 7*time.Second
 )
@@ -144,8 +144,12 @@ func (c *Client) Register(ctx context.Context) (protocol.RegisterResponse, error
 // PutAddress sets the address. With a LAN address the service points
 // lan.<id>.<zone> at the LAN IP, and <id>.<zone> at the LAN IP or, with
 // req.PublicPort > 0, at the public IPv4 address the request comes from;
-// such a request is therefore sent over IPv4 only. Errors (*Error) include
-// 400 protocol.CodeNoPublicIP when that source address is not public.
+// such a request is therefore sent over IPv4 only. Connect only publishes
+// that public address after checking that this server answers there (see
+// protocol.ProofPath); the response's PublicCheck says how that went, and
+// the call waits as long as CheckReachability. Errors (*Error) include 400
+// protocol.CodeNoPublicIP when that source address is not public, and 403
+// protocol.CodeServerBlocked.
 //
 // A custom URL, or an older service, answers without a body: the result is
 // then the zero AddressResponse and nil.
@@ -153,11 +157,7 @@ func (c *Client) PutAddress(ctx context.Context, req protocol.AddressRequest) (p
 	if c.ID == "" {
 		return protocol.AddressResponse{}, errors.New("yomi connect: not registered yet")
 	}
-	hc := c.http
-	if req.PublicPort > 0 {
-		hc = c.http4
-	}
-	data, err := c.sendVia(ctx, hc, http.MethodPut, "/v1/servers/"+url.PathEscape(c.ID)+"/address", req, true)
+	data, err := c.sendVia(ctx, c.addressClient(req), http.MethodPut, "/v1/servers/"+url.PathEscape(c.ID)+"/address", req, true)
 	if err != nil {
 		return protocol.AddressResponse{}, err
 	}
@@ -169,6 +169,17 @@ func (c *Client) PutAddress(ctx context.Context, req protocol.AddressRequest) (p
 		return protocol.AddressResponse{}, fmt.Errorf("yomi connect: invalid response: %w", err)
 	}
 	return res, nil
+}
+
+// addressClient is the HTTP client for an address update: with internet
+// access IPv4 only (Connect takes the source as the public address), and
+// as long as a reachability check, since Connect first checks the public
+// address (protocol.AddressResponse.PublicCheck).
+func (c *Client) addressClient(req protocol.AddressRequest) *http.Client {
+	if req.PublicPort > 0 {
+		return c.reach4
+	}
+	return c.http
 }
 
 // SetAddress sets the LAN address (internet access off); see PutAddress.

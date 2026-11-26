@@ -108,7 +108,7 @@ func TestPublicAddressAndURLs(t *testing.T) {
 	if u := srv.LANURL("s.yomi.watch"); u != "" {
 		t.Fatalf("LANURL without address: %q", u)
 	}
-	if err := s.SetAddress(ctx, "abc", Address{LANIP: "192.168.1.5", Port: 8098, PublicIP: "203.0.113.7", PublicPort: 9443}); err != nil {
+	if err := s.SetAddress(ctx, "abc", Address{LANIP: "192.168.1.5", Port: 8098, PublicIP: "203.0.113.7", PublicPort: 9443, PublicVerifiedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	srv, _ = s.GetServer(ctx, "abc")
@@ -289,5 +289,191 @@ func TestOpenMigratesExistingDatabase(t *testing.T) {
 	srv, err := s.GetServer(context.Background(), "b")
 	if err != nil || srv.CreatedAt.Year() != 2026 {
 		t.Fatalf("got %+v, %v", srv, err)
+	}
+}
+
+// The public URL is only given once the public endpoint is verified: until
+// then <id>.<zone> points at the LAN IP, so the URL uses the LAN port.
+func TestPublicURLNeedsVerification(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if err := s.CreateServer(ctx, "abc", key(3), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	a := Address{LANIP: "192.168.1.5", Port: 8098, PublicIP: "203.0.113.7", PublicPort: 9443,
+		PublicCheck: "no_proof", PublicCheckedAt: at}
+	if err := s.SetAddress(ctx, "abc", a); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := s.GetServer(ctx, "abc")
+	if srv.PublicVerified() || srv.PublicCheck != "no_proof" || !srv.PublicCheckedAt.Equal(at) || !srv.PublicVerifiedAt.IsZero() {
+		t.Fatalf("got %+v", srv)
+	}
+	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch:8098" {
+		t.Fatalf("URL %q", u)
+	}
+	if ip := srv.RecordIP(); ip != "192.168.1.5" {
+		t.Fatalf("RecordIP %q", ip)
+	}
+	a.PublicCheck, a.PublicVerifiedAt = "ok", at
+	if err := s.SetAddress(ctx, "abc", a); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ = s.GetServer(ctx, "abc")
+	if !srv.PublicVerified() || !srv.PublicVerifiedAt.Equal(at) {
+		t.Fatalf("got %+v", srv)
+	}
+	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch:9443" {
+		t.Fatalf("URL %q", u)
+	}
+	if ip := srv.RecordIP(); ip != "203.0.113.7" {
+		t.Fatalf("RecordIP %q", ip)
+	}
+}
+
+func TestBlockAndUnblock(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	if err := s.CreateServer(ctx, "abc", key(3), now); err != nil {
+		t.Fatal(err)
+	}
+	verified := Address{LANIP: "192.168.1.5", Port: 8098, PublicIP: "203.0.113.7", PublicPort: 9443,
+		PublicCheck: "ok", PublicCheckedAt: now, PublicVerifiedAt: now, LANRecordSet: true}
+	if err := s.SetAddress(ctx, "abc", verified); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Block(ctx, "abc", "phishing report #12", now); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := s.GetServer(ctx, "abc")
+	if !srv.Blocked() || srv.BlockedReason != "phishing report #12" || !srv.BlockedAt.Equal(now) {
+		t.Fatalf("got %+v", srv)
+	}
+	// Blocking forgets the verification and the records, keeps the address.
+	if srv.PublicVerified() || srv.PublicCheck != "" || !srv.PublicCheckedAt.IsZero() || srv.LANRecordSet ||
+		srv.LANIP != "192.168.1.5" || srv.PublicIP != "203.0.113.7" {
+		t.Fatalf("got %+v", srv)
+	}
+	if err := s.SetAddress(ctx, "abc", verified); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("SetAddress on a blocked server: %v", err)
+	}
+	if err := s.Block(ctx, "nope", "", now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Block unknown: %v", err)
+	}
+	if err := s.Unblock(ctx, "abc"); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ = s.GetServer(ctx, "abc")
+	if srv.Blocked() || srv.BlockedReason != "" || !srv.BlockedAt.IsZero() {
+		t.Fatalf("got %+v", srv)
+	}
+	if got := srv.Address(); got.LANIP != "192.168.1.5" || got.Port != 8098 || got.PublicIP != "203.0.113.7" || got.PublicPort != 9443 {
+		t.Fatalf("got %+v", srv)
+	}
+	if err := s.SetAddress(ctx, "abc", verified); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Unblock(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Unblock unknown: %v", err)
+	}
+}
+
+// A blocked server is never removed as stale: removing it would let its key
+// register again.
+func TestStaleSkipsBlocked(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-8 * 24 * time.Hour)
+	if err := s.CreateServer(ctx, "blk", key(1), old); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Block(ctx, "blk", "", now); err != nil {
+		t.Fatal(err)
+	}
+	before := now.Add(-7 * 24 * time.Hour)
+	if ids, _ := s.ListStale(ctx, before, 10); len(ids) != 0 {
+		t.Fatalf("stale = %v", ids)
+	}
+	if ok, err := s.DeleteStale(ctx, "blk", before); ok || err != nil {
+		t.Fatalf("DeleteStale = %v, %v", ok, err)
+	}
+}
+
+func TestListReverify(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	day := now.Add(-24 * time.Hour)
+	for i, c := range []struct {
+		id string
+		a  Address
+	}{
+		{"due", Address{LANIP: "192.168.1.5", Port: 1, PublicIP: "203.0.113.7", PublicPort: 1, PublicVerifiedAt: day.Add(-time.Minute)}},
+		{"fresh", Address{LANIP: "192.168.1.5", Port: 1, PublicIP: "203.0.113.7", PublicPort: 1, PublicVerifiedAt: day.Add(time.Minute)}},
+		{"unverified", Address{LANIP: "192.168.1.5", Port: 1, PublicIP: "203.0.113.7", PublicPort: 1}},
+		{"lanonly", Address{LANIP: "192.168.1.5", Port: 1}},
+		{"blocked", Address{LANIP: "192.168.1.5", Port: 1, PublicIP: "203.0.113.7", PublicPort: 1, PublicVerifiedAt: day.Add(-time.Hour)}},
+	} {
+		if err := s.CreateServer(ctx, c.id, key(byte(i+1)), now); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAddress(ctx, c.id, c.a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Block(ctx, "blocked", "", now); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.ListReverify(ctx, day, 10)
+	if err != nil || len(ids) != 1 || ids[0] != "due" {
+		t.Fatalf("ListReverify = %v, %v", ids, err)
+	}
+}
+
+// Rows from before verification existed that point <id>.<zone> at a public
+// address read as verified long ago: consistent with DNS, and the daily
+// re-verification checks them first.
+func TestMigrationMarksPublicRowsForReverify(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`CREATE TABLE servers (
+	id         TEXT PRIMARY KEY,
+	public_key BLOB NOT NULL,
+	lan_ip     TEXT NOT NULL DEFAULT '',
+	port       INTEGER NOT NULL DEFAULT 0,
+	custom_url TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	public_ip   TEXT NOT NULL DEFAULT '',
+	public_port INTEGER NOT NULL DEFAULT 0,
+	lan_dns_set INTEGER NOT NULL DEFAULT 0
+)`,
+		`INSERT INTO servers (id, public_key, lan_ip, port, public_ip, public_port, created_at) VALUES
+		 ('pub', x'0101', '192.168.1.5', 8098, '203.0.113.7', 8098, '2026-01-01T00:00:00Z'),
+		 ('lan', x'0202', '192.168.1.5', 8098, '', 0, '2026-01-01T00:00:00Z')`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	for range 2 {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, _ := s.GetServer(context.Background(), "pub")
+		lan, _ := s.GetServer(context.Background(), "lan")
+		if !pub.PublicVerified() || pub.RecordIP() != "203.0.113.7" || lan.PublicVerified() || lan.Blocked() {
+			t.Fatalf("pub %+v, lan %+v", pub, lan)
+		}
+		if ids, _ := s.ListReverify(context.Background(), time.Now().Add(-24*time.Hour), 10); len(ids) != 1 || ids[0] != "pub" {
+			t.Fatalf("ListReverify = %v", ids)
+		}
+		s.Close()
 	}
 }

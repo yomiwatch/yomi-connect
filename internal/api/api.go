@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -56,8 +57,12 @@ type Config struct {
 	// always "tcp4"); nil means a net.Dialer with a 5 s timeout.
 	DialReach func(ctx context.Context, network, addr string) (net.Conn, error)
 	// ReachTimeout bounds a whole reachability check (dial and TLS
-	// handshake); 0 means protocol.ReachabilityTimeout. Tests shorten it.
+	// handshake), and a whole check of a public address (also the proof
+	// request); 0 means protocol.ReachabilityTimeout. Tests shorten it.
 	ReachTimeout time.Duration
+	// VerifyRoots are the CAs a server's certificate must chain to before
+	// its public address is published; nil means the system roots.
+	VerifyRoots *x509.CertPool
 }
 
 // Limits. Per-IP limits use limitKey (IPv4 address, IPv6 /64) unless they
@@ -105,6 +110,7 @@ type Service struct {
 	address, configServer, configIP   *ratelimit.Limiter
 	signedIP                          *ratelimit.Limiter
 	reach, reachAll                   *ratelimit.Limiter
+	verify, verifyAll                 *ratelimit.Limiter // checks of public addresses
 }
 
 // New returns the API.
@@ -159,6 +165,8 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) *Servi
 	s.signedIP = lim(signedPer64, time.Minute)
 	s.reach = lim(reachPerServer, time.Hour)
 	s.reachAll = lim(reachGlobal, time.Hour)
+	s.verify = lim(verifyPerServer, time.Hour)
+	s.verifyAll = lim(verifyGlobal, time.Hour)
 	s.routes()
 	return s
 }
@@ -318,11 +326,17 @@ func (s *Service) challengeName(id string) string { return "_acme-challenge." + 
 
 // lockServer takes the per-server lock and re-reads the server, so DNS and
 // database changes for one server never interleave and decisions use the
-// current state. On failure the response has been written and ok is false;
-// otherwise the caller must call unlock.
+// current state. A server blocked in the meantime gets 403
+// server_blocked. On failure the response has been written and ok is
+// false; otherwise the caller must call unlock.
 func (s *Service) lockServer(w http.ResponseWriter, r *http.Request, id string) (cur store.Server, unlock func(), ok bool) {
 	unlock = s.locks.lock(id)
 	cur, err := s.st.GetServer(r.Context(), id)
+	if err == nil && cur.Blocked() { // blocked in the meantime
+		unlock()
+		serverBlocked(w)
+		return store.Server{}, nil, false
+	}
 	if err == nil {
 		return cur, unlock, true
 	}
@@ -397,7 +411,10 @@ func (s *Service) setCustomURL(w http.ResponseWriter, r *http.Request, id, u str
 		return
 	}
 	defer unlock()
-	if err := s.st.SetAddress(r.Context(), id, store.Address{CustomURL: u}); err != nil {
+	if err := s.st.SetAddress(r.Context(), id, store.Address{CustomURL: u}); errors.Is(err, store.ErrBlocked) {
+		serverBlocked(w)
+		return
+	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
 		return
 	}
@@ -411,17 +428,21 @@ func (s *Service) setCustomURL(w http.ResponseWriter, r *http.Request, id, u str
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// setLANAddress points lan.<id> at the LAN IP and <id> at the public IP (if
-// any) or else the LAN IP, then stores the address. DNS is only called for
-// a record whose IP changes, or for a lan.<id> record never written (a new
-// port alone is only stored): the stored
-// state never runs ahead of DNS, and the per-server lock keeps it that way.
+// setLANAddress points lan.<id> at the LAN IP and <id> at the public IP
+// once verified (see verifyAddress), or else the LAN IP, then stores the
+// address. DNS is only called for a record whose IP changes, or for a
+// lan.<id> record never written (a new port alone is only stored): the
+// stored state never runs ahead of DNS, and the per-server lock keeps it
+// that way.
 func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id string, a store.Address) {
 	cur, unlock, ok := s.lockServer(w, r, id)
 	if !ok {
 		return
 	}
 	defer unlock()
+	if a.PublicIP != "" {
+		a = s.verifyAddress(r.Context(), cur, a)
+	}
 	// Servers registered before the LAN name have no lan.<id> record yet:
 	// write it on their first update, even with an unchanged LAN IP.
 	if a.LANIP != cur.LANIP || !cur.LANRecordSet {
@@ -432,29 +453,28 @@ func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id strin
 		}
 	}
 	a.LANRecordSet = true
-	if target := recordIP(a.PublicIP, a.LANIP); target != recordIP(cur.PublicIP, cur.LANIP) {
+	if target := addressRecordIP(a); target != cur.RecordIP() {
 		if err := s.dns.SetA(r.Context(), s.hostname(id), target); err != nil {
 			s.dnsFailed("set-a", id, err)
 			writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
 			return
 		}
 	}
-	if err := s.st.SetAddress(r.Context(), id, a); err != nil {
+	if err := s.storeAddress(r.Context(), id, a); errors.Is(err, store.ErrBlocked) {
+		serverBlocked(w)
+		return
+	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusOK, protocol.AddressResponse{
-		Hostname: s.hostname(id), LANHostname: s.lanHostname(id), PublicIP: a.PublicIP,
-	})
-}
-
-// recordIP is the IP that <id>.<zone> points at: the public IP while
-// internet access is on, else the LAN IP ("" for a custom URL).
-func recordIP(publicIP, lanIP string) string {
-	if publicIP != "" {
-		return publicIP
+	res := protocol.AddressResponse{Hostname: s.hostname(id), LANHostname: s.lanHostname(id)}
+	if a.PublicPort > 0 {
+		res.PublicCheck = a.PublicCheck
+		if !a.PublicVerifiedAt.IsZero() {
+			res.PublicIP = a.PublicIP
+		}
 	}
-	return lanIP
+	writeJSON(w, http.StatusOK, res)
 }
 
 // dnsFailed logs a DNS provider error, so a wrong API key or a missing zone
@@ -516,6 +536,12 @@ func (s *Service) handleSetChallenge(w http.ResponseWriter, r *http.Request, srv
 	if err != nil {
 		s.dnsFailed("set-txt", srv.ID, err)
 		writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
+		return
+	}
+	// Blocked from another process meanwhile: take the value away again.
+	if now, err := s.st.GetServer(r.Context(), srv.ID); err == nil && now.Blocked() {
+		s.removeNames(r.Context(), srv.ID)
+		serverBlocked(w)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

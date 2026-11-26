@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	mrand "math/rand/v2"
 	"net/http"
@@ -55,6 +56,10 @@ type env struct {
 	st    *store.Store
 	mem   *dns.Memory
 	clock *clock
+	// yomi answers the public-address check for servers made by register
+	// and newServerKey; dials records where Connect connected to.
+	yomi  *fakeYomi
+	dials *dialRecorder
 }
 
 func newEnvWith(t *testing.T, d dns.Provider) *env { return newEnvCfg(t, d, nil) }
@@ -72,11 +77,16 @@ func newEnvFull(t *testing.T, d dns.Provider, mod func(*api.Config), pmod func(*
 	}
 	t.Cleanup(func() { st.Close() })
 	clk := &clock{t: time.Now()}
+	yomi := newFakeYomi(t)
+	dials := &dialRecorder{dial: dialTo(yomi.addr())}
 	cfg := api.Config{
 		Zone:           zone,
 		TMDBKey:        "tmdb-secret",
 		AllowedOrigins: []string{"https://yomiwatch.github.io"},
 		Now:            clk.Now,
+		DialReach:      dials.DialReach,
+		VerifyRoots:    yomi.roots,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	if mod != nil {
 		mod(&cfg)
@@ -88,7 +98,7 @@ func newEnvFull(t *testing.T, d dns.Provider, mod func(*api.Config), pmod func(*
 	h := api.New(cfg, st, d, pm)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	e := &env{srv: srv, h: h, svc: h, st: st, clock: clk}
+	e := &env{srv: srv, h: h, svc: h, st: st, clock: clk, yomi: yomi, dials: dials}
 	if m, ok := d.(*dns.Memory); ok {
 		e.mem = m
 	}
@@ -109,12 +119,14 @@ func newKey(t *testing.T) ed25519.PrivateKey {
 // register returns a registered client that uses the fake clock.
 func (e *env) register(t *testing.T) *client.Client {
 	t.Helper()
-	c := client.New(e.srv.URL, newKey(t), "")
+	priv := newKey(t)
+	c := client.New(e.srv.URL, priv, "")
 	c.Now = e.clock.Now
 	res, err := c.Register(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	e.yomi.add(c.ID, priv)
 	if c.ID == "" || res.ID != c.ID || res.Hostname != c.ID+"."+zone {
 		t.Fatalf("register: %+v, c.ID=%q", res, c.ID)
 	}
@@ -648,6 +660,7 @@ func (e *env) newServerKey(t *testing.T) (*client.Client, ed25519.PrivateKey) {
 	}
 	c := client.New(e.srv.URL, priv, id)
 	c.Now = e.clock.Now
+	e.yomi.add(id, priv)
 	return c, priv
 }
 
@@ -1915,7 +1928,7 @@ func TestPublicAddressFromSource(t *testing.T) {
 	e := newEnv(t)
 	c, priv := e.newServerKey(t)
 	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicBody))
-	want := protocol.AddressResponse{Hostname: c.ID + "." + zone, LANHostname: "lan." + c.ID + "." + zone, PublicIP: "203.0.113.7"}
+	want := protocol.AddressResponse{Hostname: c.ID + "." + zone, LANHostname: "lan." + c.ID + "." + zone, PublicIP: "203.0.113.7", PublicCheck: protocol.PublicCheckOK}
 	if res != want {
 		t.Fatalf("response %+v, want %+v", res, want)
 	}

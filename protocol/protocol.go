@@ -31,13 +31,44 @@ type AddressRequest struct {
 
 // AddressResponse is the response to a LAN address update (a custom URL is
 // answered with 204). PublicIP is the public IPv4 address <id>.<zone> now
-// points at, empty when internet access is off. Older versions of Yomi
-// Connect answered 204 without a body.
+// points at, empty when internet access is off or not verified yet.
+// PublicCheck is set when internet access was asked for (publicPort): one
+// of the PublicCheck* values, PublicCheckOK when Connect verified that the
+// public endpoint is this Yomi server (and PublicIP is set). Until then
+// <id>.<zone> points at the LAN IP. Older versions of Yomi Connect answered
+// 204 without a body, or published the public address without a check and
+// without PublicCheck.
 type AddressResponse struct {
 	Hostname    string `json:"hostname"`
 	LANHostname string `json:"lanHostname,omitempty"`
 	PublicIP    string `json:"publicIP,omitempty"`
+	PublicCheck string `json:"publicCheck,omitempty"`
 }
+
+// Results of verifying the public endpoint (AddressResponse.PublicCheck).
+// Connect connects to the request's public IPv4 source on publicPort,
+// requires a certificate valid for <id>.<zone> and asks ProofPath for a
+// signature with the server's registered key.
+const (
+	// PublicCheckOK: verified; <id>.<zone> points at the public address.
+	PublicCheckOK = "ok"
+	// PublicCheckRefused: the connection was refused (the port is closed).
+	PublicCheckRefused = ReachRefused
+	// PublicCheckTimeout: nothing answered in time (a filtered port, a
+	// line without its own public IPv4 address, or a VPN exit).
+	PublicCheckTimeout = ReachTimeout
+	// PublicCheckNoTLS: something answered but no TLS handshake followed.
+	PublicCheckNoTLS = ReachNoTLS
+	// PublicCheckWrongCertificate: the certificate that answered is not a
+	// valid certificate for <id>.<zone>.
+	PublicCheckWrongCertificate = "wrong_certificate"
+	// PublicCheckNoProof: the endpoint did not prove it is this server (no
+	// proof route, an older server, or a wrong signature).
+	PublicCheckNoProof = "no_proof"
+	// PublicCheckRateLimited: too many checks; Connect checks again on a
+	// later update.
+	PublicCheckRateLimited = "rate_limited"
+)
 
 // ChallengeRequest sets an ACME DNS-01 challenge value.
 type ChallengeRequest struct {
@@ -195,4 +226,8 @@ const (
 	CodePairingCodeClaimed = "pairing_code_claimed"
 	// CodeNoAddress (412): the server has no address yet; set one first.
 	CodeNoAddress = "no_address"
+	// CodeServerBlocked (403): the operator of Yomi Connect blocked this
+	// server (abuse); its names are removed and every signed request,
+	// including pairing claims, is refused.
+	CodeServerBlocked = "server_blocked"
 )

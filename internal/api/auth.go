@@ -42,7 +42,8 @@ type signedHandler func(w http.ResponseWriter, r *http.Request, srv store.Server
 // The cheap checks come first: a per-IP limit and the shape of the header
 // and id, before the body is read or the database is queried. A request
 // that was already accepted once (same id, timestamp and nonce) is
-// rejected as a replay.
+// rejected as a replay. A server the operator blocked gets 403
+// server_blocked.
 func (s *Service) signed(pathID bool, next signedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.signedIP.Allow(limitKey(s.clientIP(r))) {
@@ -76,6 +77,11 @@ func (s *Service) signed(pathID bool, next signedHandler) http.HandlerFunc {
 		}
 		if !s.replay.add(auth.ID, strconv.FormatInt(auth.TS, 10)+"\x00"+auth.Nonce, auth.TS, now.Unix()) {
 			unauthorized(w)
+			return
+		}
+		// Only a valid signature learns of the block.
+		if srv.Blocked() {
+			serverBlocked(w)
 			return
 		}
 		if pathID && r.PathValue("id") != srv.ID {

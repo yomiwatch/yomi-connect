@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,8 +25,10 @@ import (
 // version is set at build time with -ldflags "-X main.version=<v>".
 var version = "dev"
 
-// janitorEvery is how often stale registrations are removed.
-const janitorEvery = time.Hour
+// janitorEvery is how often stale registrations are removed, and
+// reverifyEvery how often published public addresses due for their daily
+// check are checked again.
+const janitorEvery, reverifyEvery = time.Hour, time.Hour
 
 // redactURL returns raw without userinfo (credentials), for logging.
 func redactURL(raw string) string {
@@ -72,6 +75,9 @@ func run(args []string, stdout io.Writer, getenv func(string) string, log *slog.
 		_, err := fmt.Fprintln(stdout, version)
 		return err
 	}
+	if fs.NArg() > 0 {
+		return runCommand(fs.Args(), stdout, getenv, log)
+	}
 	cfg, err := loadConfig(getenv)
 	if err != nil {
 		return err
@@ -104,16 +110,15 @@ func run(args []string, stdout io.Writer, getenv func(string) string, log *slog.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// The janitor stops (and is waited for) before the store is closed.
+	// The janitor and the re-verification stop (and are waited for) before
+	// the store is closed.
 	jctx, jcancel := context.WithCancel(ctx)
-	janitorDone := make(chan struct{})
-	go func() {
-		defer close(janitorDone)
-		svc.RunJanitor(jctx, janitorEvery)
-	}()
+	var background sync.WaitGroup
+	background.Go(func() { svc.RunJanitor(jctx, janitorEvery) })
+	background.Go(func() { svc.RunReverify(jctx, reverifyEvery) })
 	defer func() {
 		jcancel()
-		<-janitorDone
+		background.Wait()
 	}()
 
 	// Do not log secrets: only whether a token/TMDB key is set.
