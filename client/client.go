@@ -28,6 +28,13 @@ type Error struct {
 	Status  int    // HTTP status
 	Code    string // machine-readable code (protocol.Code*); "" if the response had none
 	Message string // English error message from the service
+	// ClockOffset is how far this machine's clock (Client.Now) was ahead of
+	// the service's when the response arrived: positive = ahead, negative =
+	// behind, measured against the response's Date header (whole seconds).
+	// Only meaningful when ClockKnown. Connect rejects signatures whose time
+	// is more than protocol.MaxClockSkew off, with invalid_signature.
+	ClockOffset time.Duration
+	ClockKnown  bool // the response had a valid Date header
 }
 
 func (e *Error) Error() string {
@@ -314,11 +321,11 @@ func (c *Client) sendVia(ctx context.Context, hc *http.Client, method, path stri
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	now := time.Now
+	if c.Now != nil {
+		now = c.Now
+	}
 	if signed {
-		now := time.Now
-		if c.Now != nil {
-			now = c.Now
-		}
 		// Sign exactly the path being requested (including any path in
 		// baseURL); the service verifies against r.URL.Path.
 		req.Header.Set("Authorization", protocol.SignRequest(c.priv, c.ID, method, req.URL.Path, now(), body))
@@ -340,7 +347,13 @@ func (c *Client) sendVia(ctx context.Context, hc *http.Client, method, path stri
 		if er.Message == "" {
 			er.Message = http.StatusText(resp.StatusCode)
 		}
-		return nil, &Error{Status: resp.StatusCode, Code: er.Code, Message: er.Message}
+		e := &Error{Status: resp.StatusCode, Code: er.Code, Message: er.Message}
+		if d, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+			// Date has whole seconds; compare at that precision.
+			e.ClockOffset = now().Truncate(time.Second).Sub(d)
+			e.ClockKnown = true
+		}
+		return nil, e
 	}
 	return data, nil
 }

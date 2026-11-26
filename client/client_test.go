@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yomiwatch/yomi-connect/client"
 	"github.com/yomiwatch/yomi-connect/protocol"
@@ -213,5 +214,42 @@ func TestPutAddressPublicUsesIPv4(t *testing.T) {
 	}
 	if _, err := c.PutAddress(context.Background(), protocol.AddressRequest{LANIP: "192.168.2.6", Port: 8098, PublicPort: 8098}); err == nil {
 		t.Fatal("public update reached an IPv6-only service")
+	}
+}
+
+func TestErrorReportsClockOffset(t *testing.T) {
+	connectNow := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", connectNow.Format(http.TimeFormat))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"error":"unauthorized","code":"invalid_signature"}`))
+	})
+	c.Now = func() time.Time { return connectNow.Add(7 * time.Minute) }
+	_, err := c.Config(context.Background())
+	var ce *client.Error
+	if !errors.As(err, &ce) {
+		t.Fatalf("expected *client.Error, got %v", err)
+	}
+	if !ce.ClockKnown || ce.ClockOffset != 7*time.Minute {
+		t.Fatalf("clock: known %v, offset %v; want 7m0s", ce.ClockKnown, ce.ClockOffset)
+	}
+
+	c.Now = func() time.Time { return connectNow.Add(-90 * time.Second) }
+	_, err = c.Config(context.Background())
+	if !errors.As(err, &ce) || !ce.ClockKnown || ce.ClockOffset != -90*time.Second {
+		t.Fatalf("behind: got %+v", ce)
+	}
+}
+
+func TestErrorWithoutDateHeader(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Date"] = nil // net/http adds one otherwise
+		http.Error(w, "nope", http.StatusUnauthorized)
+	})
+	_, err := c.Config(context.Background())
+	var ce *client.Error
+	if !errors.As(err, &ce) || ce.ClockKnown || ce.ClockOffset != 0 {
+		t.Fatalf("got %+v", ce)
 	}
 }
