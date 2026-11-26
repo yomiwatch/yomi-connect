@@ -13,8 +13,10 @@
 # localhost, AXFR/NOTIFY with TSIG to the secondaries, the zone), Caddy
 # (Caddy's repo, TLS + reverse proxy; optionally the static TV app at
 # TV_APP_HOST), the yomi-connect service user, env
-# file, systemd unit, activate/backup/watchdog scripts and timers, and a
-# restricted `deploy` user for GitHub Actions. At the end it prints the DNS
+# file, systemd unit, activate/backup/watchdog scripts and timers, a
+# restricted `deploy` user for GitHub Actions and, with TV_APP_HOST, a
+# restricted `deploy-tv` user for the TV app's releases (yomi-tv-activate,
+# signed releases only). At the end it prints the DNS
 # records for the registrar, the GitHub settings and a verification checklist.
 #
 # --yes skips the "test your admin login first" prompt before sshd is hardened.
@@ -43,8 +45,15 @@ BACKUP_RECIPIENTS_FILE=$ETC_DIR/backup-recipients
 SIGNING_NAMESPACE=yomi-connect-release
 CADDY_ADMIN_SOCKET=/run/caddy/admin.sock
 CADDY_DROPIN=/etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf
-# The TV app's releases (deploy/deploy-tv.sh), served by Caddy at TV_APP_HOST.
+# The TV app's releases (installed by yomi-tv-activate), served by Caddy at
+# TV_APP_HOST. A separate deploy user and signers file: a yomi-tv deploy key
+# cannot activate Connect and a Connect key cannot activate the TV app.
 TV_APP_ROOT=/var/www/yomi-tv
+TV_DEPLOY_USER=deploy-tv
+TV_RELEASE_SIGNERS_FILE=$ETC_DIR/tv-release-signers
+TV_SIGNING_NAMESPACE=yomi-tv-release
+TV_APP_CONF=$ETC_DIR/tv-app.conf
+TV_DEPLOY_SUDOERS=/etc/sudoers.d/yomi-tv-deploy
 JOURNALD_DROPIN=/etc/systemd/journald.conf.d/50-yomi-retention.conf
 UFW_BEGIN="# BEGIN yomi-connect DNS rate limit (managed by setup-vps.sh)"
 UFW_END="# END yomi-connect DNS rate limit"
@@ -62,6 +71,8 @@ ENV_CHANGED=0
 SSH_PORTS=22
 DEPLOY_KEYS=()
 SIGNING_KEYS=()
+TV_DEPLOY_KEYS=()
+TV_SIGNING_KEYS=()
 
 # ---------------------------------------------------------------------------
 # Output helpers
@@ -214,6 +225,7 @@ AGE_RECIPIENT_RE='^age1[02-9ac-hj-np-z]{58}$'
 apply_defaults() {
 	: "${ADMIN_USER:=}" "${ADMIN_SSH_KEY:=}" "${DEPLOY_SSH_KEY:=}" "${DEPLOY_PUBKEYS:=}"
 	: "${RELEASE_SIGNING_PUBKEYS:=}" "${BACKUP_AGE_RECIPIENTS:=}"
+	: "${TV_DEPLOY_PUBKEYS:=}" "${TV_RELEASE_SIGNING_PUBKEYS:=}"
 	: "${DNS_RATELIMIT_QPS:=50}"
 	: "${VPS_IPV4:=}" "${VPS_IPV6:=}" "${ACME_EMAIL:=}" "${PSL_TXT:=}" "${TMDB_KEY:=}"
 	: "${ADMIN_SUDO:=nopasswd}"
@@ -239,6 +251,10 @@ apply_defaults() {
 	while IFS= read -r k; do DEPLOY_KEYS+=("$k"); done < <(key_lines "$DEPLOY_SSH_KEY"$'\n'"$DEPLOY_PUBKEYS")
 	SIGNING_KEYS=()
 	while IFS= read -r k; do SIGNING_KEYS+=("$k"); done < <(key_lines "$RELEASE_SIGNING_PUBKEYS")
+	TV_DEPLOY_KEYS=()
+	while IFS= read -r k; do TV_DEPLOY_KEYS+=("$k"); done < <(key_lines "$TV_DEPLOY_PUBKEYS")
+	TV_SIGNING_KEYS=()
+	while IFS= read -r k; do TV_SIGNING_KEYS+=("$k"); done < <(key_lines "$TV_RELEASE_SIGNING_PUBKEYS")
 	ZONE=${ZONE%.}
 	NS_HOST=${NS_HOST%.}
 	API_HOST=${API_HOST%.}
@@ -259,7 +275,7 @@ validate_config() {
 
 	if [[ ! $ADMIN_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
 		errors+=("ADMIN_USER must be a lowercase user name (got '$ADMIN_USER')")
-	elif [[ $ADMIN_USER == root || $ADMIN_USER == "$DEPLOY_USER" || $ADMIN_USER == yomi-connect || $ADMIN_USER == pdns || $ADMIN_USER == caddy ]]; then
+	elif [[ $ADMIN_USER == root || $ADMIN_USER == "$DEPLOY_USER" || $ADMIN_USER == "$TV_DEPLOY_USER" || $ADMIN_USER == yomi-connect || $ADMIN_USER == pdns || $ADMIN_USER == caddy ]]; then
 		errors+=("ADMIN_USER cannot be '$ADMIN_USER' (reserved)")
 	fi
 	is_ssh_pubkey "$ADMIN_SSH_KEY" || errors+=("ADMIN_SSH_KEY must be one OpenSSH public key line (e.g. the contents of ~/.ssh/id_ed25519.pub)")
@@ -331,6 +347,7 @@ validate_config() {
 		elif [[ $TV_APP_HOST == *".$ZONE" || $TV_APP_HOST == "$ZONE" ]]; then
 			errors+=("TV_APP_HOST must be outside ZONE")
 		fi
+		validate_tv_keys
 	fi
 	if [[ ! $HOSTMASTER_EMAIL =~ ^[a-z0-9_+-]+@([a-z0-9-]+\.)+[a-z]{2,63}$ ]]; then
 		errors+=("HOSTMASTER_EMAIL must be an address like hostmaster@yomi.watch (no dots before the @)")
@@ -379,6 +396,9 @@ validate_config() {
 	if [[ -z $BACKUP_AGE_RECIPIENTS ]]; then
 		warn_backup_encryption
 	fi
+	if [[ -z $TV_APP_HOST ]] && ((${#TV_DEPLOY_KEYS[@]} + ${#TV_SIGNING_KEYS[@]})); then
+		warn "TV_DEPLOY_PUBKEYS/TV_RELEASE_SIGNING_PUBKEYS are ignored: TV_APP_HOST is empty"
+	fi
 	if [[ $DNS_RATELIMIT_QPS == 0 ]]; then
 		warn "DNS_RATELIMIT_QPS=0: no per-source rate limit on port 53"
 	fi
@@ -388,6 +408,64 @@ validate_config() {
 	if [[ -n $AUTO_REBOOT_TIME && -z $SECONDARY_NS ]]; then
 		warn "AUTO_REBOOT_TIME=$AUTO_REBOOT_TIME without a secondary: every reboot takes DNS for all servers offline for a few minutes"
 	fi
+}
+
+# The TV app's keys (only with TV_APP_HOST); appends to validate_config's
+# errors array. TV deploy keys are separate from every other key, so a
+# yomi-tv deploy key cannot log in as `deploy` and vice versa. TV signing
+# keys may be the same as RELEASE_SIGNING_PUBKEYS (the namespaces differ, so
+# a signature for one never validates the other), but not a login key.
+validate_tv_keys() {
+	local admin_material="" logins=" " tv_logins=" " signers=" " principals=" " principal material k i=0
+	[[ -z $ADMIN_SSH_KEY ]] || admin_material=$(key_material "$ADMIN_SSH_KEY")
+	for k in "${DEPLOY_KEYS[@]}"; do logins+="$(key_material "$k" | cut -d' ' -f2) "; done
+	if ((${#TV_DEPLOY_KEYS[@]} == 0)); then
+		errors+=("TV_DEPLOY_PUBKEYS is required with TV_APP_HOST: the public key(s) that may deploy TV app releases (one per line; see vps.env.example)")
+	fi
+	for k in "${TV_DEPLOY_KEYS[@]}"; do
+		if ! is_ssh_pubkey "$k"; then
+			errors+=("TV_DEPLOY_PUBKEYS: '${k:0:40}...' is not an OpenSSH public key line (one per line, without options)")
+			continue
+		fi
+		material=$(key_material "$k")
+		if [[ $material == "$admin_material" ]]; then
+			errors+=("TV_DEPLOY_PUBKEYS must be separate keys, not ADMIN_SSH_KEY")
+		elif [[ $logins == *" ${material#* } "* ]]; then
+			errors+=("TV_DEPLOY_PUBKEYS: '${k:0:40}...' is also a Connect deploy key (DEPLOY_PUBKEYS); use separate keys")
+		elif [[ $tv_logins == *" ${material#* } "* ]]; then
+			errors+=("TV_DEPLOY_PUBKEYS: the key '${k:0:40}...' is listed twice")
+		fi
+		tv_logins+="${material#* } "
+	done
+	for k in "${SIGNING_KEYS[@]}"; do
+		is_ssh_pubkey "$k" || continue
+		material=$(key_material "$k")
+		[[ $tv_logins != *" ${material#* } "* ]] || errors+=("TV_DEPLOY_PUBKEYS: '${k:0:40}...' is also a release signing key; use separate keys")
+	done
+	if ((${#TV_SIGNING_KEYS[@]} == 0)); then
+		errors+=("TV_RELEASE_SIGNING_PUBKEYS is required with TV_APP_HOST: the public key(s) allowed to sign TV app releases (one per line); without it every TV deploy is refused (see vps.env.example)")
+	fi
+	for k in "${TV_SIGNING_KEYS[@]}"; do
+		i=$((i + 1))
+		if ! is_ssh_pubkey "$k"; then
+			errors+=("TV_RELEASE_SIGNING_PUBKEYS: '${k:0:40}...' is not an OpenSSH public key line (one per line)")
+			continue
+		fi
+		material=$(key_material "$k")
+		if [[ $material == "$admin_material" ]]; then
+			errors+=("TV_RELEASE_SIGNING_PUBKEYS must not contain ADMIN_SSH_KEY: use a separate signing key")
+		elif [[ $logins$tv_logins == *" ${material#* } "* ]]; then
+			errors+=("TV_RELEASE_SIGNING_PUBKEYS: '${k:0:40}...' is also a deploy key; signing keys must be separate keys")
+		elif [[ $signers == *" ${material#* } "* ]]; then
+			errors+=("TV_RELEASE_SIGNING_PUBKEYS: the key '${k:0:40}...' is listed twice")
+		fi
+		signers+="${material#* } "
+		principal=$(signer_principal "$k" "$i")
+		if [[ $principals == *" $principal "* ]]; then
+			errors+=("TV_RELEASE_SIGNING_PUBKEYS: two keys have the comment '$principal'; give each key its own comment (it names the signer in the logs)")
+		fi
+		principals+="$principal "
+	done
 }
 
 warn_backup_encryption() {
@@ -462,6 +540,7 @@ derive_values() {
 	for ns in $SECONDARY_NS; do NS_RECORDS+=" ${ns%.}."; done
 	SSH_ALLOW_USERS=$ADMIN_USER
 	((${#DEPLOY_KEYS[@]} == 0)) || SSH_ALLOW_USERS+=" $DEPLOY_USER"
+	[[ -z $TV_APP_HOST ]] || SSH_ALLOW_USERS+=" $TV_DEPLOY_USER"
 	if [[ $DNS_PROVIDER == powerdns ]]; then
 		# Loopback (Caddy connects in, yomi-connect calls PowerDNS on 127.0.0.1) and
 		# public addresses (the reachability check and the check of a server's
@@ -508,14 +587,29 @@ render_service() { render_template "$FILES/yomi-connect.service.tmpl" LISTEN_POR
 
 render_backup_service() { render_template "$FILES/yomi-connect-backup.service.tmpl" BACKUP_DIR; }
 
-render_release_signers() {
-	local k i=0
-	printf '# Managed by yomi-connect setup-vps.sh (RELEASE_SIGNING_PUBKEYS): keys that may\n'
-	printf '# sign releases (ssh-keygen -Y sign -n %s), checked by yomi-connect-activate.\n' "$SIGNING_NAMESPACE"
-	for k in "${SIGNING_KEYS[@]}"; do
+# render_signers <setting> <namespace> <checked by> <key>...: an
+# allowed_signers file whose keys are only valid for <namespace>.
+render_signers() {
+	local setting=$1 namespace=$2 checker=$3 k i=0
+	shift 3
+	printf '# Managed by yomi-connect setup-vps.sh (%s): keys that may\n' "$setting"
+	printf '# sign releases (ssh-keygen -Y sign -n %s), checked by %s.\n' "$namespace" "$checker"
+	for k in "$@"; do
 		i=$((i + 1))
-		printf '%s namespaces="%s" %s\n' "$(signer_principal "$k" "$i")" "$SIGNING_NAMESPACE" "$(key_material "$k")"
+		printf '%s namespaces="%s" %s\n' "$(signer_principal "$k" "$i")" "$namespace" "$(key_material "$k")"
 	done
+}
+
+render_release_signers() {
+	render_signers RELEASE_SIGNING_PUBKEYS "$SIGNING_NAMESPACE" yomi-connect-activate "${SIGNING_KEYS[@]}"
+}
+
+render_tv_release_signers() {
+	render_signers TV_RELEASE_SIGNING_PUBKEYS "$TV_SIGNING_NAMESPACE" yomi-tv-activate "${TV_SIGNING_KEYS[@]}"
+}
+
+render_tv_app_conf() {
+	printf '# Managed by yomi-connect setup-vps.sh: read by yomi-tv-activate.\nTV_APP_HOST=%s\n' "$TV_APP_HOST"
 }
 
 render_backup_recipients() {
@@ -602,6 +696,19 @@ render_admin_sudoers() { printf '# Managed by yomi-connect setup-vps.sh\n%s ALL=
 render_deploy_sudoers() {
 	# The trailing "" allows the command only without arguments.
 	printf '# Managed by yomi-connect setup-vps.sh\n%s ALL=(root) NOPASSWD: /usr/local/sbin/yomi-connect-activate ""\n' "$DEPLOY_USER"
+}
+
+render_tv_deploy_sudoers() {
+	# The trailing "" allows the command only without arguments.
+	printf '# Managed by yomi-connect setup-vps.sh\n%s ALL=(root) NOPASSWD: /usr/local/sbin/yomi-tv-activate ""\n' "$TV_DEPLOY_USER"
+}
+
+render_tv_deploy_authorized_keys() {
+	local k
+	printf '# Managed by yomi-connect setup-vps.sh: these keys can only activate a signed TV app release.\n'
+	for k in "${TV_DEPLOY_KEYS[@]}"; do
+		printf 'restrict,command="sudo -n /usr/local/sbin/yomi-tv-activate" %s\n' "$k"
+	done
 }
 
 render_deploy_authorized_keys() {
@@ -1162,10 +1269,10 @@ setup_caddy() {
 	step "Caddy ($API_HOST${TV_APP_HOST:+, $TV_APP_HOST})"
 	local tmp
 	if [[ -n $TV_APP_HOST ]]; then
-		# deploy-tv.sh unpacks releases here; until the first one there is
-		# no `current` and Caddy answers 404.
+		# yomi-tv-activate installs releases here; until the first one there
+		# is no `current` and Caddy answers 404.
 		install -d -m 0755 -o root -g root "$TV_APP_ROOT" "$TV_APP_ROOT/releases"
-		info "TV app: $TV_APP_ROOT/releases (deploy with deploy/deploy-tv.sh)"
+		info "TV app: $TV_APP_ROOT/releases (releases via yomi-tv-activate)"
 	fi
 	tmp=$(mktemp)
 	render_caddyfile >"$tmp"
@@ -1256,20 +1363,58 @@ setup_deploy_user() {
 		info "skipped: DEPLOY_SSH_KEY and DEPLOY_PUBKEYS are empty"
 		return 0
 	fi
-	if ! id "$DEPLOY_USER" >/dev/null 2>&1; then
-		useradd --create-home --shell /bin/sh "$DEPLOY_USER"
-		info "created $DEPLOY_USER (no password, key login only)"
-	fi
-	if id -nG "$DEPLOY_USER" | tr ' ' '\n' | grep -qxE 'sudo|adm|root'; then
-		die "$DEPLOY_USER is in a privileged group; remove it (gpasswd -d $DEPLOY_USER <group>) and re-run"
-	fi
 	local home
-	home=$(getent passwd "$DEPLOY_USER" | cut -d: -f6)
-	# Owned by root so the deploy user cannot change its own key options.
-	install -d -m 0755 -o root -g root "$home/.ssh"
+	home=$(restricted_user_home "$DEPLOY_USER")
 	write_rendered render_deploy_authorized_keys "$home/.ssh/authorized_keys" 0644 root:root
 	install_sudoers /etc/sudoers.d/yomi-connect-deploy "$(render_deploy_sudoers)"
 	info "${#DEPLOY_KEYS[@]} deploy key(s); they can only run: sudo /usr/local/sbin/yomi-connect-activate (signed releases only)"
+}
+
+# restricted_user_home <user>: creates the user (no password, not in a
+# privileged group) and a root-owned ~/.ssh, so the user cannot change its
+# own key options; prints the home directory.
+restricted_user_home() {
+	local user=$1 home
+	if ! id "$user" >/dev/null 2>&1; then
+		useradd --create-home --shell /bin/sh "$user"
+		info "created $user (no password, key login only)" >&2
+	fi
+	if id -nG "$user" | tr ' ' '\n' | grep -qxE 'sudo|adm|root'; then
+		die "$user is in a privileged group; remove it (gpasswd -d $user <group>) and re-run"
+	fi
+	home=$(getent passwd "$user" | cut -d: -f6)
+	install -d -m 0755 -o root -g root "$home/.ssh"
+	printf '%s\n' "$home"
+}
+
+# The TV app's releases: yomi-tv-activate, its signers and config, and the
+# deploy-tv user. Without TV_APP_HOST a deploy-tv user of an earlier run
+# loses its keys and its sudo rule.
+setup_tv_deploy() {
+	step "TV app deploys ($TV_DEPLOY_USER)"
+	if [[ -z $TV_APP_HOST ]]; then
+		if [[ -f $TV_DEPLOY_SUDOERS ]]; then
+			rm -f "$TV_DEPLOY_SUDOERS"
+			local old_home
+			old_home=$(getent passwd "$TV_DEPLOY_USER" | cut -d: -f6 || true)
+			[[ -z $old_home ]] || rm -f "$old_home/.ssh/authorized_keys"
+			info "TV_APP_HOST is empty: removed the sudo rule and keys of $TV_DEPLOY_USER"
+		else
+			info "skipped: TV_APP_HOST is empty"
+		fi
+		return 0
+	fi
+	install -d -m 0700 -o root -g root "$ETC_DIR"
+	write_rendered render_tv_app_conf "$TV_APP_CONF" 0644 root:root
+	# Read by yomi-tv-activate before anything is installed.
+	write_rendered render_tv_release_signers "$TV_RELEASE_SIGNERS_FILE" 0644 root:root
+	info "TV release signers: ${#TV_SIGNING_KEYS[@]} key(s) in $TV_RELEASE_SIGNERS_FILE"
+	write_file /usr/local/sbin/yomi-tv-activate 0755 root:root <"$SCRIPT_DIR/tv-activate.sh"
+	local home
+	home=$(restricted_user_home "$TV_DEPLOY_USER")
+	write_rendered render_tv_deploy_authorized_keys "$home/.ssh/authorized_keys" 0644 root:root
+	install_sudoers "$TV_DEPLOY_SUDOERS" "$(render_tv_deploy_sudoers)"
+	info "${#TV_DEPLOY_KEYS[@]} TV deploy key(s); they can only run: sudo /usr/local/sbin/yomi-tv-activate (signed TV releases only)"
 }
 
 known_hosts_lines() {
@@ -1354,10 +1499,26 @@ EOF
    host key lines above as ~/.ssh/yomi-connect-known_hosts, then
      deploy/deploy.sh --host $VPS_IPV4
 EOF
-	[[ -z $TV_APP_HOST ]] || cat <<EOF
-   TV app (build it first: npm run build in the yomi-tv checkout):
-     deploy/deploy-tv.sh --host $VPS_IPV4 --user $ADMIN_USER --site $TV_APP_HOST
+	if [[ -n $TV_APP_HOST ]]; then
+		cat <<EOF
+   TV app ($TV_APP_HOST): in the yomi-tv repository's settings, the same two
+   environments, restricted to tags v* with required reviewers:
+    Environment "production":
+      VPS_SSH_KEY         contents of the PRIVATE TV CI deploy key (~/.ssh/yomi-tv-deploy;
+                          its .pub is in TV_DEPLOY_PUBKEYS; it logs in as $TV_DEPLOY_USER)
+      VPS_KNOWN_HOSTS     the host key lines above
+    Environment "release-signing":
+      RELEASE_SIGNING_KEY contents of the PRIVATE TV CI signing key
+                          (~/.ssh/yomi-tv-release-ci; its .pub is in TV_RELEASE_SIGNING_PUBKEYS)
+    Variables: VPS_HOST $VPS_IPV4$([[ $port == 22 ]] || printf ', VPS_SSH_PORT %s' "$port")
+   Publish a yomi-tv release (tag like v0.1.0) to build, sign and deploy it.
+   Manual TV deploy from this checkout (yomi-tv next to it):
+     deploy/deploy-tv.sh --host $VPS_IPV4 --build
+   Releases and rollback (as $ADMIN_USER, with sudo):
+     deploy/deploy-tv.sh --host $VPS_IPV4 --list
+     deploy/deploy-tv.sh --host $VPS_IPV4 --switch <version>
 EOF
+	fi
 	cat <<EOF
 
 5. Verify:
@@ -1373,7 +1534,7 @@ EOF
     curl -sS -o /dev/null -w '%{http_code}\\n' https://$API_HOST/v1/config   # any HTTP status: TLS works (/healthz is not public)
 EOF
 	[[ -z $TV_APP_HOST ]] || cat <<EOF
-    curl -sS -o /dev/null -w '%{http_code}\\n' https://$TV_APP_HOST/   # TV app: 404 until the first deploy-tv.sh, then 200
+    curl -sS -o /dev/null -w '%{http_code}\\n' https://$TV_APP_HOST/   # TV app: 404 until the first TV release, then 200
 EOF
 	cat <<EOF
     ssh $ADMIN_USER@$VPS_IPV4 curl -fsS 127.0.0.1:$LISTEN_PORT/healthz   # after the first release
@@ -1438,6 +1599,7 @@ main() {
 	setup_journald
 	setup_yomi_connect
 	setup_deploy_user
+	setup_tv_deploy
 	print_summary
 }
 

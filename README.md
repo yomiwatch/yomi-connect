@@ -244,9 +244,10 @@ Everything lives in `deploy/`:
 | `activate.sh` | Installed as `/usr/local/sbin/yomi-connect-activate`: verifies the checksum and release signature, installs and activates a release; rolls back if `/healthz` fails |
 | `backup.sh`, `watchdog.sh` | Daily database backup; restart a service that stops answering |
 | `deploy.sh` | Manual deploy from a Mac (emergencies) |
-| `deploy-tv.sh` | Deploy (and roll back) the Yomi TV app from a Mac, see [TV app](#tv-app-optional) |
+| `tv-activate.sh` | Installed (with `TV_APP_HOST`) as `/usr/local/sbin/yomi-tv-activate`: verifies a signed TV app release, installs and activates it; switches back if Caddy does not serve it, see [TV app](#tv-app-optional) |
+| `deploy-tv.sh` | Manual TV app deploy from a Mac (emergencies; normal TV releases come from the yomi-tv repository), `--list` and `--switch` (rollback) |
 | `files/` | systemd units and timers, Caddyfile and PowerDNS templates, sshd/fail2ban/unattended-upgrades config |
-| `test/` | Script tests (`deploy/test/run.sh`; uses Docker on macOS, runs in CI). Optional, with Docker: `smoke_container.sh` (setup in Debian 12/13 containers, PowerDNS DNS/API/TSIG checks) and `e2e_systemd.sh` (full setup with systemd, deploys over SSH, rollback, watchdog, backup) |
+| `test/` | Script tests (`deploy/test/run.sh`; uses Docker on macOS, runs in CI). Optional, with Docker: `smoke_container.sh` (setup in Debian 12/13 containers, PowerDNS DNS/API/TSIG checks, signed TV app releases through `deploy-tv`'s sudo rule and a real Caddy) and `e2e_systemd.sh` (full setup with systemd, deploys over SSH, rollback, watchdog, backup) |
 
 The `Dockerfile` in the repository root is for local use only.
 
@@ -273,7 +274,7 @@ chmod 600 deploy/vps.env
 $EDITOR deploy/vps.env
 ```
 
-Set at least the admin user and key, `VPS_IPV4` (and `VPS_IPV6`), `DEPLOY_PUBKEYS` (both deploy `.pub` files, one per line; the older single `DEPLOY_SSH_KEY` still works and is added to them), `RELEASE_SIGNING_PUBKEYS` (both release `.pub` files, one per line; required), `BACKUP_AGE_RECIPIENTS` (the `age1...` public key) and the secondaries. `DNS_RATELIMIT_QPS` (default 50) sets the per-source query limit on port 53. `TV_APP_HOST` (e.g. `tv-app.yomi.watch`; empty: none) adds the [TV app](#tv-app-optional) site.
+Set at least the admin user and key, `VPS_IPV4` (and `VPS_IPV6`), `DEPLOY_PUBKEYS` (both deploy `.pub` files, one per line; the older single `DEPLOY_SSH_KEY` still works and is added to them), `RELEASE_SIGNING_PUBKEYS` (both release `.pub` files, one per line; required), `BACKUP_AGE_RECIPIENTS` (the `age1...` public key) and the secondaries. `DNS_RATELIMIT_QPS` (default 50) sets the per-source query limit on port 53. `TV_APP_HOST` (e.g. `tv-app.yomi.watch`; empty: none) adds the [TV app](#tv-app-optional) site and then requires `TV_DEPLOY_PUBKEYS` and `TV_RELEASE_SIGNING_PUBKEYS`.
 
 Copy `deploy/` to the fresh VPS and run the setup as root, with `-t` so it can ask questions:
 
@@ -303,6 +304,7 @@ sshd allows 4 authentication attempts (`MaxAuthTries 4`). If your SSH agent hold
 - The `yomi-connect` system user, `/etc/yomi-connect/env` (root only, read by systemd), the systemd unit (sandboxed; it may only bind its listen port and, with PowerDNS, only talk to localhost and public addresses, never to private, link-local, CGNAT or multicast networks: the reachability check and the check of a public address dial servers on the internet), and the backup and watchdog timers (their units are sandboxed too).
 - `/etc/yomi-connect/release-signers` (root, 0644): the `RELEASE_SIGNING_PUBKEYS` in `allowed_signers` format, namespace `yomi-connect-release`; each key's comment names the signer in the logs.
 - A `deploy` user whose keys (one `restrict,command=` line per key in `DEPLOY_PUBKEYS`) may only run `sudo /usr/local/sbin/yomi-connect-activate` (sudoers allows exactly that command without arguments). Deploy keys can only activate signed releases.
+- With `TV_APP_HOST`: a `deploy-tv` user, the same way for the TV app (`TV_DEPLOY_PUBKEYS`, only `sudo /usr/local/sbin/yomi-tv-activate` without arguments), `/etc/yomi-connect/tv-release-signers` (`TV_RELEASE_SIGNING_PUBKEYS`, namespace `yomi-tv-release`) and `/etc/yomi-connect/tv-app.conf` (the host name `yomi-tv-activate` checks). See [TV app](#tv-app-optional).
 
 Generated secrets (TSIG secret if `TSIG_SECRET` is empty, PowerDNS's web server password and the hashes PowerDNS gets) are kept in `/etc/yomi-connect/secrets` and reused (an older install's plain API key is moved from there to `/etc/yomi-connect/env`), and passed to tools via files or stdin rather than command-line arguments; a generated TSIG secret is printed once. At the end the script prints the DNS records, the secondary and GitHub settings below, and a verification checklist.
 
@@ -375,31 +377,96 @@ Then pair a TV from yomi-server with the "Automatic" address option.
 
 ### TV app (optional)
 
-The Yomi TV app (repository `yomi-tv`, a static Vite build) can be served from the same VPS at `TV_APP_HOST`:
+The Yomi TV app (repository `yomi-tv`, a static Vite build) can be served from the same VPS at `TV_APP_HOST`. Its releases work like Connect's: GitHub Actions in the yomi-tv repository builds, signs and streams a release to a restricted deploy user, and the VPS only installs releases signed by a listed key. No sudo password is needed.
 
-1. Set `TV_APP_HOST=tv-app.yomi.watch` in `vps.env`, add its A (and AAAA) record at the registrar (step 2) and re-run `setup-vps.sh`. Setup adds a second site to the Caddyfile and creates `/var/www/yomi-tv/releases/` (root, 0755). Until the first deploy there is no `current` and every request gets 404; Caddy gets the certificate as soon as the DNS record points at the VPS.
-2. Build and deploy from the Mac, as the admin user (SSH and sudo; with `ADMIN_SUDO=password` sudo asks for the password, the session has a terminal):
+| | Connect | TV app |
+|---|---|---|
+| Deploy user (sshd `AllowUsers`) | `deploy` | `deploy-tv` |
+| Its keys (vps.env) | `DEPLOY_PUBKEYS` | `TV_DEPLOY_PUBKEYS` |
+| Forced command (sudoers: exactly this, no arguments) | `yomi-connect-activate` | `yomi-tv-activate` |
+| Signing keys (vps.env) | `RELEASE_SIGNING_PUBKEYS` | `TV_RELEASE_SIGNING_PUBKEYS` |
+| Signers file, namespace | `/etc/yomi-connect/release-signers`, `yomi-connect-release` | `/etc/yomi-connect/tv-release-signers`, `yomi-tv-release` |
+| Releases | `/opt/yomi-connect/releases/<version>/` | `/var/www/yomi-tv/releases/<version>/` |
 
-   ```sh
-   (cd ../yomi-tv && npm run build)
-   deploy/deploy-tv.sh --host 203.0.113.10 --site tv-app.yomi.watch [--dist ../yomi-tv/dist] [--build] \
-       [--version V] [--user admin] [--identity ~/.ssh/id_ed25519] [--known-hosts ~/.ssh/yomi-connect-known_hosts]
-   ```
+Separate users and namespaces: a yomi-tv deploy key cannot activate Connect (and the other way round), and a signature made for one never validates the other, even when the same signing key is listed for both.
 
-   It packs the dist directory (which must contain `index.html`), uploads it and unpacks it to `/var/www/yomi-tv/releases/<version>/` (root:root, files 0644, directories 0755; archives with absolute paths, `..` or links are refused), switches the `current` symlink atomically and keeps the last 5 releases (plus the one that was live before). `--build` runs `npm run build` in the directory above `--dist` first; by default the existing build is deployed as it is. The version defaults to the UTC time plus `git describe --tags --always --dirty` of the yomi-tv checkout (e.g. `20261126T190400Z-5217a6f`); an existing version is refused. With `--site` it then fetches `https://<site>/` from `--host` (`curl --resolve`, so before the DNS record is live too) and checks that the new `index.html` is served; without `--site` that check is skipped. The host key is checked against the same known_hosts file as `deploy.sh` and never accepted on first use. Defaults from the environment: `YOMI_ADMIN_USER` (else your local user name), `YOMI_ADMIN_IDENTITY` (else ssh's own choice), `YOMI_KNOWN_HOSTS`, `YOMI_TV_DIST` (else `../yomi-tv/dist` next to this checkout), `YOMI_TV_SITE`.
-3. Rollback: `deploy/deploy-tv.sh --host 203.0.113.10 --list` lists the releases (`*` marks the live one), `deploy/deploy-tv.sh --host 203.0.113.10 --switch <version>` makes another one live. Nothing needs restarting: Caddy follows the symlink on every request.
+**Keys** (on your Mac):
+
+```sh
+# Login keys of deploy-tv: one for the yomi-tv repository's GitHub Actions, one with a passphrase for manual deploys
+ssh-keygen -t ed25519 -N '' -C yomi-tv-deploy -f ~/.ssh/yomi-tv-deploy
+ssh-keygen -t ed25519 -C yomi-tv-manual-deploy -f ~/.ssh/yomi-tv-manual-deploy
+# CI signing key for yomi-tv (your own ~/.ssh/yomi-connect-release signs manual TV deploys too)
+ssh-keygen -t ed25519 -N '' -C yomi-tv-release-ci -f ~/.ssh/yomi-tv-release-ci
+```
+
+**vps.env**, then re-run `setup-vps.sh` (step 1):
+
+```sh
+TV_APP_HOST=tv-app.yomi.watch
+TV_DEPLOY_PUBKEYS="<contents of ~/.ssh/yomi-tv-deploy.pub>
+<contents of ~/.ssh/yomi-tv-manual-deploy.pub>"
+TV_RELEASE_SIGNING_PUBKEYS="<contents of ~/.ssh/yomi-connect-release.pub>
+<contents of ~/.ssh/yomi-tv-release-ci.pub>"
+```
+
+Add the A (and AAAA) record of `TV_APP_HOST` at the registrar (step 2). Setup adds a second site to the Caddyfile, creates `/var/www/yomi-tv/releases/` (root, 0755) and the `deploy-tv` user. Until the first release there is no `current` and every request gets 404; Caddy gets the certificate as soon as the DNS record points at the VPS (the post-deploy check needs it).
+
+**GitHub, repository yomi-tv** (as in step 4, with the TV keys): environment `production` with `VPS_SSH_KEY` (`cat ~/.ssh/yomi-tv-deploy`) and `VPS_KNOWN_HOSTS` (the same host key lines), environment `release-signing` with `RELEASE_SIGNING_KEY` (`cat ~/.ssh/yomi-tv-release-ci`), variables `VPS_HOST` (the VPS IPv4 address) and `VPS_SSH_PORT` (only if not 22). Restrict both environments to tags `v*` with required reviewers, and add a tag ruleset for `v*`.
+
+**Releases.** Publishing a yomi-tv release (tag `v0.1.0`; the format `v?MAJOR.MINOR.PATCH[-suffix]` is enforced, here and on the VPS) runs yomi-tv's `.github/workflows/release.yml`: `npm ci`, `npm test`, typecheck, `npm run build`, a deterministic `yomi-tv-<tag>.tar.gz` of `dist/` with its `.sha256` and a build provenance attestation, a `sign` job in `release-signing` that attaches `<asset>.sig` (namespace `yomi-tv-release`), and a `deploy` job in `production` that streams `"<version> <sha256> <signature>"` plus the tarball to `deploy-tv`. Prereleases are built and signed but not deployed; promoting one deploys its assets. `yomi-tv-activate` then:
+
+1. checks the header and the checksum, then the signature against `/etc/yomi-connect/tv-release-signers` (it refuses when that file is missing, empty or writable by others), and refuses a version that is already installed;
+2. only then looks into the tarball: regular files and directories only (no symlinks, hard links or devices), no absolute paths, `..` or control characters in names, at most 200 MB packed and unpacked and 10000 entries, `index.html` at the top;
+3. unpacks it into a temporary directory and installs it as `/var/www/yomi-tv/releases/<version>/` (root:root, files 0644, directories 0755; the files get the install time, so Caddy's ETags change with every release), and switches `current` atomically;
+4. fetches `https://<TV_APP_HOST>/` from Caddy on 127.0.0.1 (`curl --resolve`, `-k`: the check is about the content) and compares it with the release's `index.html`; if it does not match within 10 s it switches back to the previous release (or removes `current` on a first release), removes the new one and exits non-zero;
+5. keeps the 5 newest releases plus the one that was live before. Two deploys never overlap (`/run/yomi-tv-activate.lock`).
+
+**Manual deploy** from a yomi-connect checkout next to the yomi-tv one, with your own keys (no sudo; the same command and checks as CI):
+
+```sh
+deploy/deploy-tv.sh --host 203.0.113.10 [--build] [--skip-tests] [--version v0.1.1] [--tv-dir ../yomi-tv] \
+    [--signing-key ~/.ssh/yomi-connect-release] [--identity ~/.ssh/yomi-tv-manual-deploy] \
+    [--known-hosts ~/.ssh/yomi-connect-known_hosts] [--port 22] [--force-dirty]
+```
+
+`--build` runs `npm test` (unless `--skip-tests`) and `npm run build` in the yomi-tv checkout first; without it the existing `dist/` is deployed. The yomi-tv working tree must be clean unless `--force-dirty`. The version defaults to `git describe` of the checkout plus `manual.<UTC time>` (`v0.1.0-manual.20261126T190400Z`, `v0.1.0-3.g5217a6f.manual.…`; without a tag `v<package.json version>-g<commit>.manual.…`), so it never collides with a release tag. With a `.pub` file as `--signing-key` the key is taken from ssh-agent. Defaults from the environment: `YOMI_TV_DIR`, `YOMI_TV_DEPLOY_IDENTITY`, `YOMI_TV_SIGNING_KEY` (else `YOMI_SIGNING_KEY`), `YOMI_KNOWN_HOSTS`.
+
+**Rollback** (as the admin; sudo may ask for the password):
+
+```sh
+deploy/deploy-tv.sh --host 203.0.113.10 --list                 # * marks the live release
+deploy/deploy-tv.sh --host 203.0.113.10 --switch v0.1.0        # [--user admin] [--admin-identity KEY]
+# or on the VPS: sudo yomi-tv-activate --list / sudo yomi-tv-activate --switch v0.1.0
+```
+
+`--switch` runs the same Caddy check and switches back if it fails. It also accepts releases installed by the earlier admin-and-sudo `deploy-tv.sh` (names like `20261126T190400Z-5217a6f`). Nothing needs restarting: Caddy follows the symlink on every request.
+
+Known limitation (as for Connect): the signature covers the tarball, not the version string, so whoever holds a TV deploy key can install an older signed tarball under a new version name (a downgrade, never unsigned content).
 
 Caching: `/` and `/index.html` are sent with `Cache-Control: no-cache` (always revalidated, so a deploy is picked up at the next load), files under `/assets/` (Vite's hashed names) with `public, max-age=31536000, immutable`. There is no fallback to `index.html`: the app only lives at `/`, any other path is a 404. The site has compression, the JSON access log, HSTS, `nosniff` and `Referrer-Policy: no-referrer`, but deliberately no Content-Security-Policy (the app talks to any home server) and no `X-Frame-Options` (the TV platform may embed it).
 
+#### Upgrading a VPS that deploys the TV app as the admin
+
+For a VPS set up with the first TV app version (`deploy-tv.sh` as the admin with sudo), with a TV release already live. The existing releases and `current` stay as they are; `yomi-tv-activate --list` and `--switch` handle them.
+
+1. Create the three TV keys above (`yomi-tv-deploy`, `yomi-tv-manual-deploy` with a passphrase, `yomi-tv-release-ci`). Your own signing key stays `~/.ssh/yomi-connect-release`.
+2. Add `TV_DEPLOY_PUBKEYS` and `TV_RELEASE_SIGNING_PUBKEYS` to `deploy/vps.env` (`TV_APP_HOST` is already set) and check it: `deploy/setup-vps.sh --check --config deploy/vps.env`.
+3. Copy `deploy/` and re-run setup as the admin (step 1): `scp -r deploy admin@203.0.113.10:yomi-connect-deploy && ssh -t admin@203.0.113.10 sudo bash yomi-connect-deploy/setup-vps.sh`. `AllowUsers` gains `deploy-tv`, so setup asks again to confirm the admin login in a second terminal before reloading sshd; answer `yes` (otherwise `deploy-tv` cannot log in yet; re-run).
+4. Check on the VPS: `sudo yomi-tv-activate --list` shows the live release with `*`; `sudo -l -U deploy-tv` shows only `/usr/local/sbin/yomi-tv-activate ""`. Optional cleanup: `sudo rm -f /var/www/yomi-tv/.lock` (the old script's lock file; harmless) and any `/tmp/yomi-tv-deploy.*` left by an aborted old deploy.
+5. First deploy through the new path, from the Mac: `deploy/deploy-tv.sh --host 203.0.113.10 --build` (prompts for the passphrases of the manual deploy key and the signing key, no sudo password). Then `deploy/deploy-tv.sh --host 203.0.113.10 --list`.
+6. GitHub, repository yomi-tv: the environments, secrets, variables and tag ruleset above. Then publish a release (e.g. `v0.1.0`) to deploy from CI.
+7. Rollback to the old release if needed: `deploy/deploy-tv.sh --host 203.0.113.10 --switch <old name from --list>`.
+
 ### Operations
 
-- Logs: `journalctl -u yomi-connect`, `-u pdns`, `-u caddy`, `-u yomi-connect-watchdog`, `-t yomi-connect-activate`.
+- Logs: `journalctl -u yomi-connect`, `-u pdns`, `-u caddy`, `-u yomi-connect-watchdog`, `-t yomi-connect-activate`, `-t yomi-tv-activate`.
 - Watchdog (every minute): `curl 127.0.0.1:8080/healthz` and `dig @127.0.0.1 s.yomi.watch SOA`; after 3 consecutive failures it restarts that service. Services stopped on purpose (`systemctl stop`) are left alone, and yomi-connect is not checked during a deploy.
 - Backups (daily around 03:30): `sqlite3 .backup` of `/var/lib/yomi-connect/yomi-connect.db` and `/var/lib/powerdns/pdns.sqlite3`, checked with `PRAGMA integrity_check`, gzipped into `/var/backups/yomi-connect/<YYYY-MM-DD>/`, 14 days kept (`BACKUP_DIR`, `BACKUP_KEEP_DAYS`). With `BACKUP_AGE_RECIPIENTS` set they are encrypted with age (`<name>.sqlite3.gz.age`, recipients in `/etc/yomi-connect/backup-recipients`) and no plaintext copy is kept; without it setup warns loudly. The PowerDNS backup contains the TSIG secret (and both contain all server records).
 - Off-site copies: the backups are on the same disk, so pull them from a machine you control. Simplest: `rsync -a --rsync-path='sudo rsync' admin@203.0.113.10:/var/backups/yomi-connect/ ./yomi-backups/` (the backups are root-only). Better: a dedicated `backup-pull` user with read access to the `.age` files and `restrict,command="rrsync -ro /var/backups/yomi-connect"` in its `authorized_keys`, pulled by cron or launchd with `rsync -a backup-pull@203.0.113.10: ./yomi-backups/`; the VPS then holds no credentials for the off-site store and the age private key never touches it. Keep more than 14 days off-site, so that a compromise noticed late still leaves clean backups.
 - Restore: stop the service (`yomi-connect` or `pdns`), remove stale `-wal` and `-shm` files next to the database, write the backup over the database (`age -d -i ~/yomi-backup.agekey <file>.age | gunzip -c > <db>` on your machine and copy it over, or `gunzip -c` for an unencrypted one), `chown` it to `yomi-connect` or `pdns`, start the service.
 - Deploys and the watchdog share the lock `/run/yomi-connect-activate.lock`.
-- Revoking a key: remove it from `RELEASE_SIGNING_PUBKEYS` or `DEPLOY_PUBKEYS` and re-run setup.
+- Revoking a key: remove it from `RELEASE_SIGNING_PUBKEYS`, `DEPLOY_PUBKEYS`, `TV_RELEASE_SIGNING_PUBKEYS` or `TV_DEPLOY_PUBKEYS` and re-run setup. Emptying `TV_APP_HOST` removes the `deploy-tv` user's keys and sudo rule.
 - Changing settings: edit `vps.env` and re-run `setup-vps.sh` as the admin (see step 1) (TMDB key, secondaries, PSL record, backups).
 - Abuse (reports to abuse@yomi.watch; see [Public addresses and abuse](#public-addresses-and-abuse)): block a server by its id, the first label of `<id>.s.yomi.watch`, with the service's configuration:
 

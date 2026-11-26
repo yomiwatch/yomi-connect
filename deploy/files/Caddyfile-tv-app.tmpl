@@ -1,7 +1,7 @@
 
 # The Yomi TV app (TV_APP_HOST): the static build of yomi-tv, installed by
-# deploy/deploy-tv.sh as /var/www/yomi-tv/releases/<version>/ with the
-# `current` symlink pointing at the live one. Until the first deploy there is
+# yomi-tv-activate (deploy/tv-activate.sh) as /var/www/yomi-tv/releases/<version>/
+# with the `current` symlink pointing at the live one. Until the first deploy there is
 # no `current` and every request gets 404.
 @TV_APP_HOST@ {
 	encode zstd gzip

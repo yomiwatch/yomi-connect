@@ -1,48 +1,61 @@
 #!/usr/bin/env bash
-# Deploys the Yomi TV app (the static build of yomi-tv) to the VPS, from a
-# development machine (macOS or Linux):
+# Manual deploy of the Yomi TV app (the static yomi-tv build) from a
+# development machine (macOS or Linux) — for emergencies; normal deploys run
+# from GitHub Actions on a published yomi-tv release.
 #
-#     deploy/deploy-tv.sh --host 203.0.113.10 [--site tv-app.yomi.watch] [--dist ../yomi-tv/dist]
-#                         [--version V] [--build] [--user ADMIN] [--port 22] [--identity KEY] [--known-hosts FILE]
-#     deploy/deploy-tv.sh --host 203.0.113.10 --list
-#     deploy/deploy-tv.sh --host 203.0.113.10 --switch VERSION     # rollback
+#     deploy/deploy-tv.sh --host 203.0.113.10 [--tv-dir ../yomi-tv] [--build] [--skip-tests] [--version v1.2.3]
+#                         [--port 22] [--identity KEY] [--signing-key KEY] [--known-hosts FILE] [--force-dirty]
+#     deploy/deploy-tv.sh --host 203.0.113.10 --list [--user ADMIN] [--admin-identity KEY]
+#     deploy/deploy-tv.sh --host 203.0.113.10 --switch VERSION [--user ADMIN] [--admin-identity KEY]
 #
-# Packs the dist directory (it must contain index.html), uploads it over SSH
-# as the admin user and, with sudo, unpacks it to
-# /var/www/yomi-tv/releases/<version>/ (root:root, files 0644, directories
-# 0755; archives with absolute paths, `..` or links are refused), switches
-# the `current` symlink that Caddy serves at TV_APP_HOST, and keeps the last 5
-# releases (plus the previous one). The VPS needs TV_APP_HOST in vps.env
-# (setup-vps.sh creates /var/www/yomi-tv/releases).
+# Deploy: packs <tv-dir>/dist into a deterministic tar.gz (sorted names,
+# fixed times, owner 0, modes 0644/0755), signs it with your release signing
+# key (ssh-keygen -Y sign, namespace yomi-tv-release; the passphrase is asked
+# for, or the key is taken from ssh-agent when --signing-key names a .pub
+# file) and streams "<version> <sha256> <signature>" + the archive to the
+# deploy-tv user, whose forced command runs yomi-tv-activate (same as CI). No
+# sudo password: the VPS verifies the signature, installs the release,
+# switches `current` and checks that Caddy serves it (rolling back if not).
 #
-# --build      runs `npm run build` in the directory above --dist first
-#              (without it the existing build is deployed as it is).
-# --site HOST  afterwards fetches https://HOST/ from --host (curl --resolve, so
-#              it works before DNS points there) and, after a deploy, checks
-#              that it serves the new index.html. Without --site there is no
-#              check.
-# --version    defaults to <UTC time>-<git describe --tags --always --dirty of
-#              the yomi-tv checkout>, e.g. 20261126T190400Z-5217a6f (only the
-#              time when the dist is not in a git checkout). A version that
-#              already exists on the VPS is refused (use --switch).
+# --build       runs `npm test` (unless --skip-tests) and `npm run build` in
+#               the yomi-tv checkout first; without it the existing dist is
+#               deployed as it is.
+# --version     defaults to <git describe of the checkout>-manual.<UTC time>
+#               (hyphens after the first become dots), e.g.
+#               v0.2.0-manual.20261126T190400Z or
+#               v0.2.0-3.g5217a6f.manual.20261126T190400Z; without a v* tag
+#               v<package.json version>-g<commit>.manual.<time>. It must look
+#               like v1.2.3[-suffix]; an existing version is refused.
+# --list, --switch  log in as the admin (ssh -t, sudo may ask for the
+#               password) and run sudo yomi-tv-activate --list / --switch
+#               (rollback, also to releases of the old deploy-tv.sh).
+#
+# The yomi-tv working tree must be clean (a deploy must be reproducible from
+# a commit); --force-dirty deploys anyway, and the version then has ".dirty".
 #
 # Defaults (also settable through the environment):
-#   --user         $YOMI_ADMIN_USER     or your local user name
-#   --identity     $YOMI_ADMIN_IDENTITY or ssh's own choice (agent, ~/.ssh/config)
-#   --known-hosts  $YOMI_KNOWN_HOSTS    or ~/.ssh/yomi-connect-known_hosts
-#                  (the host key lines setup-vps.sh prints; the host key is
-#                  never accepted on first use)
-#   --dist         $YOMI_TV_DIST        or ../yomi-tv/dist next to this checkout
-#   --site         $YOMI_TV_SITE        or none
-#
-# sudo runs in an SSH session with a terminal (ssh -t), so ADMIN_SUDO=password
-# can ask for the password. Works with the bash 3.2 that ships with macOS.
+#   --tv-dir          $YOMI_TV_DIR            or ../yomi-tv next to this checkout
+#   --identity        $YOMI_TV_DEPLOY_IDENTITY or ~/.ssh/yomi-tv-manual-deploy
+#   --signing-key     $YOMI_TV_SIGNING_KEY    or $YOMI_SIGNING_KEY or ~/.ssh/yomi-connect-release
+#   --known-hosts     $YOMI_KNOWN_HOSTS       or ~/.ssh/yomi-connect-known_hosts
+#                     (the host key lines setup-vps.sh prints; the host key is
+#                     never accepted on first use)
+#   --user            $YOMI_ADMIN_USER        or your local user name
+#   --admin-identity  $YOMI_ADMIN_IDENTITY    or ssh's own choice
+# Works with the bash 3.2 that ships with macOS.
 set -euo pipefail
 
-TV_VERSION_RE='^[0-9A-Za-z][0-9A-Za-z._+-]{0,79}$'
+VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+# --switch also accepts the names of releases installed by the old deploy-tv.sh.
+RELEASE_NAME_RE='^[0-9A-Za-z][0-9A-Za-z._+-]{0,79}$'
+NAMESPACE=yomi-tv-release
+DEPLOY_USER=deploy-tv
+# Fixed time of every archive entry (1980-01-01, UTC): the same dist gives
+# the same archive. The VPS gives the files the install time.
+ARCHIVE_TIME=198001010000.00
 
 usage() {
-	sed -n '5,8p' "$0" | sed 's/^# *//' >&2
+	sed -n '6,9p' "$0" | sed 's/^# *//' >&2
 	exit 2
 }
 
@@ -51,148 +64,93 @@ die() {
 	exit 2
 }
 
-# ---------------------------------------------------------------------------
-# Runs on the VPS as root, shipped as a script by helper_script.
-#   tv_release install <archive> <version> | switch <version> | list
-# YOMI_TV_ROOT overrides /var/www/yomi-tv (tests).
-tv_release() {
-	local root=${YOMI_TV_ROOT:-/var/www/yomi-tv} keep=5
-	local releases re='^[0-9A-Za-z][0-9A-Za-z._+-]{0,79}$'
-	local action=${1:-} version archive current previous names types entry d n
-	releases=$root/releases
-	fail() {
-		printf 'error: %s\n' "$*" >&2
-		exit 1
-	}
-	# activate <version>: atomically points `current` at the release.
-	activate() {
-		ln -sfn "releases/$1" "$root/.current.new"
-		mv -Tf "$root/.current.new" "$root/current"
-		echo "current -> releases/$1"
-	}
-
-	[[ -d $releases ]] || fail "$releases does not exist: set TV_APP_HOST in vps.env and re-run setup-vps.sh"
-	current=$(readlink "$root/current" 2>/dev/null || true)
-	current=${current#releases/}
-	if [[ $action == install || $action == switch ]]; then
-		exec 9>"$root/.lock"
-		flock -n 9 || fail "another deploy-tv.sh is running"
+sha256_file() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | cut -d' ' -f1
+	else
+		shasum -a 256 "$1" | cut -d' ' -f1
 	fi
+}
 
-	case $action in
-	list)
-		n=0
-		# shellcheck disable=SC2045 # names are checked against the version pattern
-		for d in $(ls -1t "$releases"); do
-			[[ $d =~ $re && -d $releases/$d ]] || continue
-			n=$((n + 1))
-			if [[ $d == "$current" ]]; then entry='*'; else entry=' '; fi
-			printf '%s %-48s %s\n' "$entry" "$d" "$(date -r "$releases/$d" '+%F %R')"
-		done
-		((n)) || echo "no releases yet"
-		;;
-	switch)
-		version=${2:-}
-		[[ $version =~ $re ]] || fail "invalid version '$version'"
-		[[ -d $releases/$version && ! -L $releases/$version ]] || fail "no release $version (see --list)"
-		[[ -f $releases/$version/index.html ]] || fail "release $version has no index.html"
-		activate "$version"
-		;;
-	install)
-		archive=${2:-} version=${3:-}
-		[[ $version =~ $re ]] || fail "invalid version '$version'"
-		[[ -f $archive ]] || fail "no archive $archive"
-		[[ ! -e $releases/$version ]] || fail "release $version already exists: pick another --version, or --switch $version"
-		# -P lists the names exactly as stored (no stripped leading /).
-		names=$(tar -tzPf "$archive") || fail "not a gzipped tar archive"
-		types=$(tar -tvzPf "$archive" | cut -c1)
-		[[ -n $names ]] || fail "the archive is empty"
-		[[ $(wc -l <<<"$names") == "$(wc -l <<<"$types")" ]] || fail "unexpected archive listing"
-		while IFS= read -r entry; do
-			case $entry in /*) fail "absolute path in the archive: $entry" ;; esac
-			case /$entry/ in */../*) fail "'..' in the archive: $entry" ;; esac
-		done <<<"$names"
-		if grep -qv '^[-d]$' <<<"$types"; then
-			fail "the archive may only hold regular files and directories (no links or devices)"
+# pack_dist <dist> <out.tar.gz> <work dir>: a deterministic gzipped ustar
+# archive of the dist directory, entries "./", "./index.html", ...
+pack_dist() {
+	local dist=$1 out=$2 stage=$3/stage list=$3/files
+	if [ -n "$(find "$dist" ! -type f ! -type d)" ]; then
+		die "$dist holds something other than files and directories (links?); the VPS refuses those"
+	fi
+	mkdir "$stage"
+	cp -R "$dist/." "$stage/"
+	find "$stage" -type d -exec chmod 0755 {} +
+	find "$stage" -type f -exec chmod 0644 {} +
+	TZ=UTC find "$stage" -exec touch -t "$ARCHIVE_TIME" {} +
+	(cd "$stage" && find . -print | LC_ALL=C sort) >"$list"
+	if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+		tar --format=ustar --owner=0 --group=0 --numeric-owner --no-recursion \
+			-C "$stage" -cf - -T "$list" | gzip -n -9 >"$out"
+	else
+		# bsdtar (macOS): no AppleDouble (._*) files, extended attributes or ACLs.
+		COPYFILE_DISABLE=1 tar --format ustar --uid 0 --gid 0 --uname root --gname root --no-recursion \
+			--no-xattrs --no-acls --no-mac-metadata --no-fflags \
+			-C "$stage" -cf - -T "$list" | gzip -n -9 >"$out"
+	fi
+}
+
+# default_version <tv dir> <dirty 0|1>: see --version above.
+default_version() {
+	local dir=$1 described head rest pkg sha stamp base
+	stamp=$(date -u +%Y%m%dT%H%M%SZ)
+	if described=$(git -C "$dir" describe --tags --match 'v[0-9]*' --dirty 2>/dev/null); then
+		head=${described%%-*}
+		if [ "$head" = "$described" ]; then
+			base=$described
+		else
+			rest=${described#*-}
+			base="$head-$(printf '%s' "$rest" | tr '-' '.')"
 		fi
-		TV_TMP=$releases/.$version.new
-		# shellcheck disable=SC2064 # expand now: the locals are gone at exit
-		trap "rm -rf -- '$TV_TMP'" EXIT
-		rm -rf -- "$TV_TMP"
-		mkdir -m 0755 -- "$TV_TMP"
-		tar -xzf "$archive" -C "$TV_TMP" --no-same-owner --no-same-permissions --warning=no-unknown-keyword
-		[[ -z $(find "$TV_TMP" ! -type f ! -type d) ]] || fail "the archive holds something other than files and directories"
-		[[ -f $TV_TMP/index.html ]] || fail "the archive has no index.html at its top level"
-		chown -R 0:0 "$TV_TMP"
-		find "$TV_TMP" -type d -exec chmod 0755 {} +
-		find "$TV_TMP" -type f -exec chmod 0644 {} +
-		touch "$TV_TMP"
-		mv -T -- "$TV_TMP" "$releases/$version"
-		previous=$current
-		activate "$version"
-		n=0
-		# shellcheck disable=SC2045 # names are checked against the version pattern
-		for d in $(ls -1t "$releases"); do
-			[[ $d =~ $re ]] || continue
-			n=$((n + 1))
-			if ((n > keep)) && [[ $d != "$version" && $d != "$previous" ]]; then
-				rm -rf -- "${releases:?}/$d"
-				echo "removed old release $d"
-			fi
-		done
-		;;
-	*) fail "usage: tv_release install <archive> <version> | switch <version> | list" ;;
+	else
+		pkg=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/package.json" 2>/dev/null | head -n 1)
+		[[ $pkg =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "no v* tag in $dir and no plain version in its package.json; pass --version"
+		sha=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null) || die "$dir is not a git checkout; pass --version"
+		base="v$pkg-g$sha"
+		[ "$2" = 0 ] || base="$base.dirty"
+	fi
+	case $base in
+	*-*) printf '%s.manual.%s' "$base" "$stamp" ;;
+	*) printf '%s-manual.%s' "$base" "$stamp" ;;
 	esac
 }
 
-# The script that runs on the VPS: tv_release and a call to it.
-helper_script() {
-	printf '#!/usr/bin/env bash\n# deploy-tv.sh helper (temporary)\nset -euo pipefail\n'
-	declare -f tv_release
-	# shellcheck disable=SC2016 # literal "$@" for the helper
-	printf 'tv_release "$@"\n'
-}
-
-is_ip() {
-	[[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || ($1 == *:* && $1 =~ ^[0-9A-Fa-f:]+$) ]]
-}
-
-# Set by main, used by the EXIT trap.
-TMP="" DEST="" SSH_OPTS=()
-cleanup() {
-	[ -n "$TMP" ] || return 0
-	[ ! -S "$TMP/ssh" ] || ssh "${SSH_OPTS[@]}" -O exit "$DEST" >/dev/null 2>&1 || true
-	rm -rf "$TMP"
-}
-
-# ---------------------------------------------------------------------------
-
 main() {
-	local host="" version="" port=22 build=0 action=install switch_to=""
-	local site=${YOMI_TV_SITE:-} dist=${YOMI_TV_DIST:-}
-	local user=${YOMI_ADMIN_USER:-$(id -un)}
-	local identity=${YOMI_ADMIN_IDENTITY:-}
-	local known_hosts=${YOMI_KNOWN_HOSTS:-$HOME/.ssh/yomi-connect-known_hosts}
-	local repo
+	local host="" version="" port=22 build=0 skip_tests=0 force_dirty=0 action=deploy switch_to=""
+	local repo tv_dir identity signing_key known_hosts user admin_identity
 	repo=$(cd "$(dirname "$0")/.." && pwd)
-	[ -n "$dist" ] || dist="$repo/../yomi-tv/dist"
+	tv_dir=${YOMI_TV_DIR:-$repo/../yomi-tv}
+	identity=${YOMI_TV_DEPLOY_IDENTITY:-$HOME/.ssh/yomi-tv-manual-deploy}
+	signing_key=${YOMI_TV_SIGNING_KEY:-${YOMI_SIGNING_KEY:-$HOME/.ssh/yomi-connect-release}}
+	known_hosts=${YOMI_KNOWN_HOSTS:-$HOME/.ssh/yomi-connect-known_hosts}
+	user=${YOMI_ADMIN_USER:-$(id -un)}
+	admin_identity=${YOMI_ADMIN_IDENTITY:-}
 
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--host) host=${2:-}; shift 2 || usage ;;
-		--site) site=${2:-}; shift 2 || usage ;;
-		--dist) dist=${2:-}; shift 2 || usage ;;
+		--tv-dir) tv_dir=${2:-}; shift 2 || usage ;;
 		--version) version=${2:-}; shift 2 || usage ;;
-		--user) user=${2:-}; shift 2 || usage ;;
 		--port) port=${2:-}; shift 2 || usage ;;
 		--identity) identity=${2:-}; shift 2 || usage ;;
+		--signing-key) signing_key=${2:-}; shift 2 || usage ;;
 		--known-hosts) known_hosts=${2:-}; shift 2 || usage ;;
+		--user) user=${2:-}; shift 2 || usage ;;
+		--admin-identity) admin_identity=${2:-}; shift 2 || usage ;;
 		--build) build=1; shift ;;
+		--skip-tests) skip_tests=1; shift ;;
+		--force-dirty) force_dirty=1; shift ;;
 		--list)
-			[ "$action" = install ] || die "--list and --switch exclude each other"
+			[ "$action" = deploy ] || die "--list and --switch exclude each other"
 			action=list; shift ;;
 		--switch)
-			[ "$action" = install ] || die "--list and --switch exclude each other"
+			[ "$action" = deploy ] || die "--list and --switch exclude each other"
 			action=switch switch_to=${2:-}; shift 2 || usage ;;
 		-h | --help) usage ;;
 		*) echo "unknown option: $1" >&2; usage ;;
@@ -202,88 +160,76 @@ main() {
 	[ -n "$host" ] || { echo "error: --host is required" >&2; usage; }
 	[[ $host =~ ^[0-9A-Za-z][0-9A-Za-z.:-]*$ ]] || die "--host must be an IP address or host name"
 	[[ $port =~ ^[0-9]+$ ]] || die "--port must be a number"
-	[[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "--user must be a user name (the ADMIN_USER of vps.env)"
-	[ -z "$site" ] || [[ $site =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] ||
-		die "--site must be a lowercase host name like tv-app.yomi.watch"
-	[ -z "$identity" ] || [ -f "$identity" ] || die "SSH key $identity not found (--identity)"
 	[ -s "$known_hosts" ] || die "known_hosts file $known_hosts not found (--known-hosts): save the VPS_KNOWN_HOSTS lines printed by setup-vps.sh there"
-	if [ "$action" = switch ]; then
-		[[ $switch_to =~ $TV_VERSION_RE ]] || die "invalid version '$switch_to' for --switch (see --list)"
-	fi
-	[ "$action" = install ] || [ "$build" = 0 ] || die "--build only goes with a deploy"
+	local ssh_opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -p "$port")
 
-	TMP=$(mktemp -d)
-	local tmp=$TMP
-	# One SSH connection (ControlMaster) for all steps: one login, one prompt.
-	SSH_OPTS=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -p "$port"
-		-o ControlMaster=auto -o ControlPath="$tmp/ssh" -o ControlPersist=60)
-	[ -z "$identity" ] || SSH_OPTS+=(-i "$identity" -o IdentitiesOnly=yes)
-	DEST="$user@$host"
-	local dest=$DEST
-	trap cleanup EXIT
-
-	local archive=/dev/null
-	if [ "$action" = install ]; then
-		if [ "$build" = 1 ]; then
-			echo "==> npm run build in $(dirname "$dist")"
-			(cd "$(dirname "$dist")" && npm run build)
+	if [ "$action" != deploy ]; then
+		[ "$build" = 0 ] && [ -z "$version" ] || die "--build and --version only go with a deploy"
+		[[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "--user must be a user name (the ADMIN_USER of vps.env)"
+		[ -z "$admin_identity" ] || [ -f "$admin_identity" ] || die "SSH key $admin_identity not found (--admin-identity)"
+		[ -z "$admin_identity" ] || ssh_opts+=(-i "$admin_identity" -o IdentitiesOnly=yes)
+		local args=--list tty=-T
+		if [ "$action" = switch ]; then
+			[[ $switch_to =~ $RELEASE_NAME_RE && $switch_to != *..* ]] || die "invalid version '$switch_to' for --switch (see --list)"
+			args="--switch $switch_to"
 		fi
-		[ -d "$dist" ] || die "dist directory $dist not found (--dist; build it with npm run build in yomi-tv, or pass --build)"
-		dist=$(cd "$dist" && pwd)
-		[ -f "$dist/index.html" ] || die "$dist has no index.html (--dist must be the yomi-tv build output)"
-		if [ -z "$version" ]; then
-			local desc
-			desc=$(git -C "$(dirname "$dist")" describe --tags --always --dirty 2>/dev/null | tr -c 'A-Za-z0-9._+\n-' '-' || true)
-			version=$(date -u +%Y%m%dT%H%M%SZ)${desc:+-$desc}
-		fi
-		[[ $version =~ $TV_VERSION_RE ]] || die "version '$version' does not match $TV_VERSION_RE"
-
-		archive="$tmp/release.tar.gz"
-		echo "==> packing $dist"
-		if tar --version 2>/dev/null | grep -q bsdtar; then
-			# No AppleDouble (._*) files, extended attributes or ACLs.
-			COPYFILE_DISABLE=1 tar -czf "$archive" --no-xattrs --no-acls --no-mac-metadata --no-fflags -C "$dist" .
-		else
-			tar -czf "$archive" --no-xattrs --no-acls -C "$dist" .
-		fi
-	fi
-
-	echo "==> uploading to $dest"
-	local helper_b64 remote_dir
-	helper_b64=$(helper_script | base64 | tr -d '\n')
-	# shellcheck disable=SC2029 # expanded locally on purpose (base64 only)
-	remote_dir=$(ssh "${SSH_OPTS[@]}" "$dest" \
-		"umask 077 && d=\$(mktemp -d /tmp/yomi-tv-deploy.XXXXXXXX) && printf '%s' '$helper_b64' | base64 -d >\"\$d/helper.sh\" && cat >\"\$d/release.tar.gz\" && echo \"\$d\"" <"$archive")
-	[[ $remote_dir =~ ^/tmp/yomi-tv-deploy\.[A-Za-z0-9]+$ ]] || die "unexpected answer from the VPS: '$remote_dir'"
-
-	local args sudo=sudo tty=-T
-	case $action in
-	install) args="install $remote_dir/release.tar.gz $version" ;;
-	switch) args="switch $switch_to" ;;
-	list) args=list sudo="" ;;
-	esac
-	[ ! -t 0 ] || tty=-t
-	[ "$action" = list ] || echo "==> $action on $host (sudo)"
-	# shellcheck disable=SC2029 # checked values, expanded locally on purpose
-	ssh "${SSH_OPTS[@]}" "$tty" "$dest" "$sudo bash $remote_dir/helper.sh $args; rc=\$?; rm -rf $remote_dir; exit \$rc"
-	[ "$action" != list ] || return 0
-
-	if [ -z "$site" ]; then
-		echo "==> done: ${version:-$switch_to} is live on $host (no --site: not checked over https)"
+		[ ! -t 0 ] || tty=-t
+		# shellcheck disable=SC2029 # checked values, expanded locally on purpose
+		ssh "${ssh_opts[@]}" "$tty" "$user@$host" "sudo /usr/local/sbin/yomi-tv-activate $args"
 		return 0
 	fi
-	local resolve=()
-	if is_ip "$host"; then
-		if [[ $host == *:* ]]; then resolve=(--resolve "$site:443:[$host]"); else resolve=(--resolve "$site:443:$host"); fi
+
+	[ -f "$identity" ] || die "SSH key $identity not found (--identity; its .pub must be in TV_DEPLOY_PUBKEYS)"
+	[ -f "$signing_key" ] || die "release signing key $signing_key not found (--signing-key; its public key must be in TV_RELEASE_SIGNING_PUBKEYS)"
+	[ -d "$tv_dir" ] || die "yomi-tv checkout $tv_dir not found (--tv-dir)"
+	tv_dir=$(cd "$tv_dir" && pwd)
+
+	local dirty=0
+	if [ -n "$(git -C "$tv_dir" status --porcelain 2>/dev/null)" ]; then
+		dirty=1
+		if [ "$force_dirty" = 1 ]; then
+			echo "WARNING: deploying a yomi-tv working tree with uncommitted changes (--force-dirty)" >&2
+		else
+			die "the yomi-tv working tree ($tv_dir) has uncommitted or untracked changes (git status); commit them, or pass --force-dirty"
+		fi
 	fi
-	echo "==> checking https://$site/"
-	curl -fsS --max-time 20 ${resolve[@]+"${resolve[@]}"} -o "$tmp/index.html" "https://$site/" ||
-		{ echo "error: https://$site/ does not answer (is TV_APP_HOST=$site set in vps.env?)" >&2; exit 1; }
-	if [ "$action" = install ] && ! cmp -s "$tmp/index.html" "$dist/index.html"; then
-		echo "error: https://$site/ does not serve the index.html just deployed" >&2
-		exit 1
+	[ -n "$version" ] || version=$(default_version "$tv_dir" "$dirty")
+	[[ $version =~ $VERSION_RE && $version != *..* ]] || die "version '$version' does not match $VERSION_RE"
+
+	if [ "$build" = 1 ]; then
+		if [ "$skip_tests" = 0 ]; then
+			echo "==> npm test in $tv_dir"
+			(cd "$tv_dir" && npm test)
+		else
+			echo "WARNING: --skip-tests: building without running the tests" >&2
+		fi
+		echo "==> npm run build in $tv_dir"
+		(cd "$tv_dir" && npm run build)
 	fi
-	echo "==> done: ${version:-$switch_to} is live at https://$site/"
+	local dist=$tv_dir/dist
+	[ -f "$dist/index.html" ] || die "$dist has no index.html (build it with npm run build in yomi-tv, or pass --build)"
+
+	local work
+	work=$(mktemp -d)
+	# shellcheck disable=SC2064 # expand now: $work is local
+	trap "rm -rf '$work'" EXIT
+	local tgz="$work/yomi-tv-$version.tar.gz" sha sig
+	echo "==> packing $dist"
+	pack_dist "$dist" "$tgz" "$work"
+	sha=$(sha256_file "$tgz")
+	echo "    $version, sha256 $sha"
+
+	echo "==> signing with $signing_key"
+	ssh-keygen -q -Y sign -f "$signing_key" -n "$NAMESPACE" "$tgz" ||
+		{ echo "error: signing failed" >&2; exit 1; }
+	sig=$(base64 <"$tgz.sig" | tr -d '\n')
+
+	echo "==> deploying to $DEPLOY_USER@$host"
+	{
+		printf '%s %s %s\n' "$version" "$sha" "$sig"
+		cat "$tgz"
+	} | ssh "${ssh_opts[@]}" -i "$identity" -o IdentitiesOnly=yes "$DEPLOY_USER@$host" yomi-tv-activate
+	echo "==> done: $version is live on $host"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

@@ -17,6 +17,9 @@ newkey() { ssh-keygen -q -t ed25519 -N '' -C "$1" -f "$WORK/$1" && cut -d' ' -f1
 MANUAL_KEY=$(newkey test-manual)
 SIGN_OWNER=$(newkey release-owner)
 SIGN_CI=$(newkey release-ci)
+TV_DEPLOY=$(newkey yomi-tv-deploy)
+TV_MANUAL=$(newkey yomi-tv-manual-deploy)
+TV_SIGN_CI=$(newkey yomi-tv-release-ci)
 AGE_KEY=age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
 
 # Writes a valid vps.env plus any extra lines given as arguments.
@@ -37,6 +40,10 @@ SECONDARY_AXFR_IPS="216.218.133.2 2001:470:600::2 198.51.100.0/24"
 TSIG_SECRET=c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0
 PSL_TXT=https://github.com/publicsuffix/list/pull/1234
 TMDB_KEY=abc123
+TV_DEPLOY_PUBKEYS="$TV_DEPLOY
+$TV_MANUAL"
+TV_RELEASE_SIGNING_PUBKEYS="$SIGN_OWNER
+$TV_SIGN_CI"
 EOF
 	local line
 	for line in "$@"; do printf '%s\n' "$line" >>"$WORK/vps.env"; done
@@ -78,7 +85,8 @@ example=$(grep -oE '^(# )?[A-Z_0-9]+=' "$DEPLOY_DIR/vps.env.example" | tr -d '=#
 for v in ADMIN_USER ADMIN_SSH_KEY ADMIN_SUDO DEPLOY_SSH_KEY VPS_IPV4 VPS_IPV6 API_HOST ZONE NS_HOST \
 	HOSTMASTER_EMAIL ACME_EMAIL SECONDARY_NS SECONDARY_AXFR_IPS SECONDARY_NOTIFY_IPS TSIG_KEY_NAME \
 	TSIG_ALGORITHM TSIG_SECRET AXFR_ALLOW_UNSIGNED_IPS PSL_TXT TMDB_KEY PDNS_SERIES BACKUP_DIR BACKUP_KEEP_DAYS AUTO_REBOOT_TIME \
-	DEPLOY_PUBKEYS RELEASE_SIGNING_PUBKEYS BACKUP_AGE_RECIPIENTS DNS_RATELIMIT_QPS TV_APP_HOST; do
+	DEPLOY_PUBKEYS RELEASE_SIGNING_PUBKEYS BACKUP_AGE_RECIPIENTS DNS_RATELIMIT_QPS TV_APP_HOST \
+	TV_DEPLOY_PUBKEYS TV_RELEASE_SIGNING_PUBKEYS; do
 	assert_contains "$example" "$v " "vps.env.example variables"
 done
 
@@ -134,17 +142,19 @@ OUT=$(bash "$DEPLOY_DIR/setup-vps.sh" --check --config "$WORK/nope.env" 2>&1) ||
 assert_eq 1 "$RC" "exit code"
 assert_contains "$OUT" "vps.env.example"
 
-# invalid "<setting line>" "<expected message part>"
+# invalid <vps.env line>... <message part>
 invalid() {
-	check_config "$1"
-	assert_eq 1 "$RC" "exit code for '$1'"
-	assert_contains "$OUT" "$2" "errors for '$1'"
+	local want=${!#} lines=("${@:1:$#-1}")
+	check_config "${lines[@]}"
+	assert_eq 1 "$RC" "exit code for '${lines[*]}'"
+	assert_contains "$OUT" "$want" "errors for '${lines[*]}'"
 }
 
 test_case "invalid settings are rejected with a clear message"
 invalid "ADMIN_USER=root" "reserved"
 invalid "ADMIN_USER=Alice" "ADMIN_USER must be"
 invalid "ADMIN_USER=deploy" "reserved"
+invalid "ADMIN_USER=deploy-tv" "reserved"
 invalid 'ADMIN_SSH_KEY="ssh-ed25519 not-base64!"' "ADMIN_SSH_KEY"
 invalid 'ADMIN_SSH_KEY=""' "ADMIN_SSH_KEY"
 invalid "ADMIN_SUDO=maybe" "ADMIN_SUDO"
@@ -173,6 +183,21 @@ invalid "TV_APP_HOST=https://tv-app.yomi.watch" "TV_APP_HOST must be a lowercase
 invalid "TV_APP_HOST=connect.yomi.watch" "TV_APP_HOST must differ"
 invalid "TV_APP_HOST=ns1.yomi.watch" "TV_APP_HOST must differ"
 invalid "TV_APP_HOST=tv.s.yomi.watch" "TV_APP_HOST must be outside ZONE"
+TV=TV_APP_HOST=tv-app.yomi.watch
+invalid "$TV" 'TV_DEPLOY_PUBKEYS=' "TV_DEPLOY_PUBKEYS is required with TV_APP_HOST"
+invalid "$TV" 'TV_RELEASE_SIGNING_PUBKEYS=' "TV_RELEASE_SIGNING_PUBKEYS is required with TV_APP_HOST"
+invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$ADMIN_KEY\"" "TV_DEPLOY_PUBKEYS must be separate keys, not ADMIN_SSH_KEY"
+invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$MANUAL_KEY\"" "is also a Connect deploy key"
+invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$DEPLOY_KEY\"" "is also a Connect deploy key"
+invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$TV_DEPLOY"$'\n'"$TV_DEPLOY\"" "TV_DEPLOY_PUBKEYS: the key"
+invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$SIGN_CI\"" "is also a release signing key"
+invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$TV_SIGN_CI\"" "TV_RELEASE_SIGNING_PUBKEYS: '"
+invalid "$TV" "TV_DEPLOY_PUBKEYS='restrict $TV_DEPLOY'" "TV_DEPLOY_PUBKEYS: 'restrict"
+invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$ADMIN_KEY\"" "TV_RELEASE_SIGNING_PUBKEYS must not contain ADMIN_SSH_KEY"
+invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$DEPLOY_KEY\"" "TV_RELEASE_SIGNING_PUBKEYS: '"
+invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$TV_MANUAL\"" "signing keys must be separate keys"
+invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$TV_SIGN_CI"$'\n'"$TV_SIGN_CI\"" "listed twice"
+invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$TV_SIGN_CI"$'\n'"$(cut -d' ' -f1,2 <<<"$SIGN_CI") yomi-tv-release-ci\"" "two keys have the comment 'yomi-tv-release-ci'"
 invalid 'SECONDARY_NS="ns2.he.net bad_name"' "SECONDARY_NS: 'bad_name'"
 invalid 'SECONDARY_AXFR_IPS="1.2.3.4/40"' "SECONDARY_AXFR_IPS"
 invalid 'SECONDARY_AXFR_IPS=""' "SECONDARY_AXFR_IPS is empty"
@@ -474,6 +499,58 @@ else
 	echo "  (visudo not installed; sudoers syntax not checked)"
 fi
 
+test_case "TV app: keys are required with TV_APP_HOST and ignored (with a warning) without it"
+check_config
+assert_eq 0 "$RC" "exit code"
+assert_contains "$OUT" "TV_DEPLOY_PUBKEYS/TV_RELEASE_SIGNING_PUBKEYS are ignored"
+check_config "TV_APP_HOST=tv-app.yomi.watch"
+assert_eq 0 "$RC" "exit code with TV_APP_HOST"
+assert_not_contains "$OUT" "are ignored"
+# The owner's release key may sign both Connect and TV releases.
+check_config "TV_APP_HOST=tv-app.yomi.watch" "TV_RELEASE_SIGNING_PUBKEYS=\"$SIGN_OWNER\""
+assert_eq 0 "$RC" "exit code with a shared owner signing key"
+
+TVENV=TV_APP_HOST=tv-app.yomi.watch
+test_case "TV app: deploy-tv user with a forced command per key, and sudoers"
+ak=$(rendered render_tv_deploy_authorized_keys "$TVENV")
+assert_contains "$ak" "restrict,command=\"sudo -n /usr/local/sbin/yomi-tv-activate\" $TV_DEPLOY"$'\n'
+assert_contains "$ak" "restrict,command=\"sudo -n /usr/local/sbin/yomi-tv-activate\" $TV_MANUAL"
+assert_eq 2 "$(grep -c '^restrict,command=' <<<"$ak")" "TV deploy keys"
+assert_not_contains "$ak" "yomi-connect-activate"
+assert_not_contains "$ak" "$(cut -d' ' -f2 <<<"$DEPLOY_KEY")" "TV authorized_keys"
+assert_not_contains "$(rendered render_deploy_authorized_keys "$TVENV")" "$(cut -d' ' -f2 <<<"$TV_DEPLOY")" "Connect authorized_keys"
+tv_sudoers=$(rendered render_tv_deploy_sudoers "$TVENV")
+assert_eq "# Managed by yomi-connect setup-vps.sh"$'\n''deploy-tv ALL=(root) NOPASSWD: /usr/local/sbin/yomi-tv-activate ""' "$tv_sudoers" "TV sudoers"
+if command -v visudo >/dev/null 2>&1; then
+	printf '%s\n' "$tv_sudoers" >"$WORK/sudoers"
+	visudo -cqf "$WORK/sudoers" || fail_test "visudo rejects: $tv_sudoers"
+fi
+assert_eq "# Managed by yomi-connect setup-vps.sh: read by yomi-tv-activate."$'\n'"TV_APP_HOST=tv-app.yomi.watch" \
+	"$(rendered render_tv_app_conf "TV_APP_HOST=tv-app.yomi.watch.")" "tv-app.conf"
+
+test_case "TV app: sshd lets deploy-tv log in only with TV_APP_HOST"
+assert_contains "$(rendered render_sshd "$TVENV")" $'\nAllowUsers alice deploy deploy-tv\n'
+assert_contains "$(rendered render_sshd "$TVENV" 'DEPLOY_SSH_KEY=' 'DEPLOY_PUBKEYS=')" $'\nAllowUsers alice deploy-tv\n'
+assert_contains "$(rendered render_sshd)" $'\nAllowUsers alice deploy\n'
+
+test_case "TV app: signers file in the yomi-tv-release namespace only"
+signers=$(rendered render_tv_release_signers "$TVENV")
+assert_contains "$signers" "release-owner namespaces=\"yomi-tv-release\" $(cut -d' ' -f1,2 <<<"$SIGN_OWNER")"$'\n'
+assert_contains "$signers" "yomi-tv-release-ci namespaces=\"yomi-tv-release\" $(cut -d' ' -f1,2 <<<"$TV_SIGN_CI")"
+assert_not_contains "$signers" "yomi-connect-release\""
+assert_not_contains "$signers" "$(cut -d' ' -f2 <<<"$SIGN_CI")" "TV signers (Connect's CI key)"
+printf '%s\n' "$signers" >"$WORK/tv-signers"
+# tv_sig <key> <namespace>: signs the payload afresh.
+tv_sig() { rm -f "$WORK/payload.sig" && ssh-keygen -q -Y sign -f "$WORK/$1" -n "$2" "$WORK/payload" >/dev/null 2>&1; }
+verifies() { ssh-keygen -Y verify -f "$WORK/$1" -I "$2" -n "$3" -s "$WORK/payload.sig" <"$WORK/payload" >/dev/null 2>&1; }
+tv_sig yomi-tv-release-ci yomi-tv-release
+verifies tv-signers yomi-tv-release-ci yomi-tv-release || fail_test "a TV signature does not verify with the rendered TV signers file"
+tv_sig release-owner yomi-connect-release
+! verifies tv-signers release-owner yomi-connect-release || fail_test "a Connect signature verifies with the TV signers file"
+tv_sig release-owner yomi-tv-release
+verifies tv-signers release-owner yomi-tv-release || fail_test "the owner's TV signature does not verify with the TV signers file"
+! verifies signers release-owner yomi-tv-release || fail_test "a TV signature verifies with Connect's signers file"
+
 test_case "NS records and SOA contact"
 out=$(
 	write_env
@@ -536,6 +613,9 @@ for f in yomi-connect.service.tmpl yomi-connect-backup.service.tmpl yomi-connect
 	yomi-connect-watchdog.service yomi-connect-watchdog.timer sshd-hardening.conf.tmpl \
 	fail2ban-yomi.local powerdns.pref pdns.conf.tmpl Caddyfile.tmpl Caddyfile-tv-app.tmpl unattended-upgrades.conf.tmpl; do
 	assert_file_exists "$DEPLOY_DIR/files/$f"
+done
+for f in activate.sh backup.sh watchdog.sh tv-activate.sh; do
+	assert_file_exists "$DEPLOY_DIR/$f"
 done
 if command -v systemd-analyze >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
 	systemd-analyze verify "$DEPLOY_DIR"/files/*.service "$DEPLOY_DIR"/files/*.timer 2>&1 | grep -v 'not executable\|No such file' || true
