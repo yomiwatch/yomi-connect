@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import {
-  KEY, MAX, loadServers, addServer, normalizeAddress, pairTarget, signInTarget, nameFromHash,
+  KEY, MAX, loadServers, addServer, normalizeAddress, pairTarget, signInTarget, nameFromHash, serverRow,
 } from "./servers.js";
 
 const mem = (v) => ({ getItem: (k) => (k === KEY ? v : null) });
@@ -65,4 +65,28 @@ test("reads the name from the fragment", () => {
   assert.equal(nameFromHash("#x=1"), "");
   assert.equal(nameFromHash(""), "");
   assert.equal(nameFromHash("#naam=" + "a".repeat(100)).length, 64);
+});
+
+test("drops stored entries whose url is not a normalized address", () => {
+  const good = { url: "https://a.example", name: "A", lastUsed: 1 };
+  const stored = [
+    good,
+    { url: "javascript:alert(1)", name: "X", lastUsed: 1 },
+    { url: "http://b.example", name: "", lastUsed: 1 },
+    { url: "https://C.example/pad", name: "", lastUsed: 1 },
+    { url: "https://d.example:443", name: "", lastUsed: 1 },
+    { url: "d.example", name: "", lastUsed: 1 },
+  ];
+  assert.deepEqual(loadServers(mem(JSON.stringify(stored))), [good]);
+});
+
+test("only the first row says last used, after its address (C11)", () => {
+  const a = { url: "https://a.example:8098", name: "Thuis", lastUsed: 5 };
+  const b = { url: "https://b.example", name: "Oma", lastUsed: 4 };
+  const c = { url: "https://c.example", name: "", lastUsed: 3 };
+  assert.deepEqual(serverRow(a, 0, "laatst gebruikt"), { name: "Thuis", detail: "a.example:8098 · laatst gebruikt" });
+  assert.deepEqual(serverRow(b, 1, "laatst gebruikt"), { name: "Oma", detail: "b.example" });
+  assert.deepEqual(serverRow(c, 2, "last used"), { name: "c.example", detail: "" });
+  assert.deepEqual(serverRow(c, 0, "last used"), { name: "c.example", detail: "last used" });
+  assert.deepEqual(serverRow(a, 0, ""), { name: "Thuis", detail: "a.example:8098" });
 });

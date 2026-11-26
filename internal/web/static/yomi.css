@@ -69,7 +69,7 @@ h2 { font-size: 16px; margin: 0 0 8px; color: var(--muted); font-weight: 600; }
 }
 .server:hover, .server:focus-visible { border-color: var(--accent); }
 .server-name { font-weight: 600; overflow-wrap: anywhere; }
-.server-host, .server-when { color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+.server-host { color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
 .address label { display: block; margin: 0 0 6px; color: var(--muted); }
 .address input {
   width: 100%;

@@ -2,13 +2,17 @@
 // functions; the only I/O is the storage object the caller passes in.
 export const KEY = "yomi.servers", MAX = 10;
 
-/** [{url, name, lastUsed}] from storage; [] on missing/invalid JSON or a throwing storage. */
+/**
+ * [{url, name, lastUsed}] from storage; [] on missing/invalid JSON or a
+ * throwing storage. An entry whose url is not exactly what normalizeAddress
+ * makes of it is dropped (defense in depth: only https origins become links).
+ */
 export function loadServers(storage) {
   try {
     const list = JSON.parse(storage.getItem(KEY));
     if (!Array.isArray(list)) return [];
     return list
-      .filter((s) => s && typeof s.url === "string" && s.url)
+      .filter((s) => s && typeof s.url === "string" && s.url && normalizeAddress(s.url) === s.url)
       .map((s) => ({
         url: s.url,
         name: typeof s.name === "string" ? s.name : "",
@@ -64,4 +68,21 @@ export function nameFromHash(hash) {
   } catch {
     return "";
   }
+}
+
+function hostOf(url) {
+  try { return new URL(url).host; } catch { return url; }
+}
+
+/**
+ * The texts of a remembered-server row (C11): the name (the address when
+ * there is none) and below it the address, followed by " · last used" on
+ * the first row only (the list is most recent first).
+ */
+export function serverRow(s, index, lastUsedLabel) {
+  const host = hostOf(s.url);
+  const parts = [];
+  if (s.name) parts.push(host);
+  if (index === 0 && lastUsedLabel) parts.push(lastUsedLabel);
+  return { name: s.name || host, detail: parts.join(" · ") };
 }

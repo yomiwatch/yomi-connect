@@ -1,7 +1,7 @@
 // Page glue for the Connect pages. Everything stays in this browser: the
 // list of servers is in localStorage and no request goes anywhere from here.
 import {
-  loadServers, addServer, normalizeAddress, pairTarget, signInTarget, nameFromHash,
+  loadServers, addServer, normalizeAddress, pairTarget, signInTarget, nameFromHash, serverRow,
 } from "./servers.js";
 
 // The "Terug" button (#go-back) of the /onthoud refusal page is hidden in
@@ -22,36 +22,27 @@ function store() {
   try { return window.localStorage; } catch { return null; }
 }
 
-function hostOf(url) {
-  try { return new URL(url).host; } catch { return url; }
-}
-
 function renderServers(list, target) {
   const section = document.getElementById("servers-section");
   const ul = document.getElementById("servers");
   if (!section || !ul || !list.length) return;
   const label = ul.dataset.lastUsed || "";
-  for (const s of list) {
+  list.forEach((s, i) => {
+    const row = serverRow(s, i, label);
     const li = document.createElement("li");
     const a = document.createElement("a");
     a.className = "server";
     a.href = target(s.url);
     const name = document.createElement("span");
     name.className = "server-name";
-    name.textContent = s.name || hostOf(s.url);
+    name.textContent = row.name;
     const host = document.createElement("span");
     host.className = "server-host";
-    host.textContent = s.name ? hostOf(s.url) : "";
+    host.textContent = row.detail;
     a.append(name, host);
-    if (s.lastUsed && label) {
-      const when = document.createElement("span");
-      when.className = "server-when";
-      when.textContent = `${label} ${new Date(s.lastUsed).toLocaleDateString()}`;
-      a.append(when);
-    }
     li.append(a);
     ul.append(li);
-  }
+  });
   section.hidden = false;
 }
 
