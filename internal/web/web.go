@@ -1,4 +1,4 @@
-// Package web serves Yomi Connect's pages: /k/<code> (the page a TV's QR
+// Package web serves Yomi Connect's pages: /p/<code> (the page a TV's QR
 // code opens), /go (the entry page that leads to your own
 // server) and /remember (the pass that remembers a server in this browser).
 //
@@ -68,7 +68,7 @@ type data struct {
 
 // Patterns are the routes Handler answers, for mounting it in a larger mux.
 var Patterns = []string{
-	"GET /{$}", "GET /go", "GET /go/{$}", "GET /k/{$}", "GET /k/{code}",
+	"GET /{$}", "GET /go", "GET /go/{$}", "GET /p/{$}", "GET /p/{code}",
 	"GET /remember", "GET /static/{file}",
 }
 
@@ -89,8 +89,8 @@ func Handler(cfg Config) http.Handler {
 		t := lang(r)
 		render(w, http.StatusNotFound, "error", data{T: t, Page: "error", Title: t.BadCodeTitle, Message: t.BadCode})
 	}
-	mux.HandleFunc("GET /k/{$}", badCode)
-	mux.HandleFunc("GET /k/{code}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /p/{$}", badCode)
+	mux.HandleFunc("GET /p/{code}", func(w http.ResponseWriter, r *http.Request) {
 		t := lang(r)
 		code, ok := protocol.NormalizeCode(r.PathValue("code"))
 		if !ok {

@@ -121,7 +121,7 @@ func TestEntryPage(t *testing.T) {
 
 func TestPairPageShowsCode(t *testing.T) {
 	h, _ := newHandler(nil, true)
-	for _, path := range []string{"/k/k7mq2f", "/k/K7M-Q2F"} {
+	for _, path := range []string{"/p/k7mq2f", "/p/K7M-Q2F"} {
 		resp, body := get(t, h, path, "nl")
 		if resp.StatusCode != 200 {
 			t.Fatalf("%s: status %d", path, resp.StatusCode)
@@ -149,7 +149,7 @@ func TestPairPageShowsCode(t *testing.T) {
 
 func TestPairPageBadCode(t *testing.T) {
 	h, _ := newHandler(nil, true)
-	for _, path := range []string{"/k/K7MQ2", "/k/K7MQ2I", "/k/K7--MQ2F", "/k/K7MQ2FX"} {
+	for _, path := range []string{"/p/K7MQ2", "/p/K7MQ2I", "/p/K7--MQ2F", "/p/K7MQ2FX"} {
 		resp, body := get(t, h, path, "nl")
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("%s: status %d", path, resp.StatusCode)
@@ -173,7 +173,7 @@ func TestLanguageFromHeader(t *testing.T) {
 		"":                           "Pair a TV",
 		"fr-FR,nl-BE;q=0.7,en;q=0.5": "Tv koppelen",
 	} {
-		resp, body := get(t, h, "/k/K7MQ2F", lang)
+		resp, body := get(t, h, "/p/K7MQ2F", lang)
 		if !strings.Contains(body, want) {
 			t.Errorf("Accept-Language %q: want %q", lang, want)
 		}
@@ -188,7 +188,7 @@ func TestLanguageFromHeader(t *testing.T) {
 			t.Errorf("Vary = %q", resp.Header.Get("Vary"))
 		}
 	}
-	_, body := get(t, h, "/k/K7MQ2", "en")
+	_, body := get(t, h, "/p/K7MQ2", "en")
 	if !strings.Contains(body, "This code is not right. Scan the QR code on your TV again.") {
 		t.Errorf("English bad code page: %s", body)
 	}
@@ -323,7 +323,7 @@ func TestRememberLimited(t *testing.T) {
 		t.Errorf("Known consulted while limited: %q", *asked)
 	}
 	// Only /remember is limited.
-	if resp, _ := get(t, h, "/k/K7MQ2F", "nl"); resp.StatusCode != 200 {
+	if resp, _ := get(t, h, "/p/K7MQ2F", "nl"); resp.StatusCode != 200 {
 		t.Errorf("pair page limited: %d", resp.StatusCode)
 	}
 }
@@ -372,9 +372,9 @@ func TestStaticFiles(t *testing.T) {
 // Near-miss paths get the HTML pages, not the API's JSON 404.
 func TestTrailingSlashPaths(t *testing.T) {
 	h, _ := newHandler(nil, true)
-	resp, body := get(t, h, "/k/", "nl")
+	resp, body := get(t, h, "/p/", "nl")
 	if resp.StatusCode != http.StatusNotFound || !strings.Contains(body, "Deze code klopt niet.") {
-		t.Errorf("/k/: %d %s", resp.StatusCode, body)
+		t.Errorf("/p/: %d %s", resp.StatusCode, body)
 	}
 	pageHeaders(t, resp)
 	resp, _ = get(t, h, "/go/", "nl")
@@ -382,7 +382,7 @@ func TestTrailingSlashPaths(t *testing.T) {
 		t.Errorf("/go/: %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 	// Every route the handler answers is in Patterns, for mounting.
-	for _, p := range []string{"GET /{$}", "GET /go", "GET /go/{$}", "GET /k/{$}", "GET /k/{code}", "GET /remember", "GET /static/{file}"} {
+	for _, p := range []string{"GET /{$}", "GET /go", "GET /go/{$}", "GET /p/{$}", "GET /p/{code}", "GET /remember", "GET /static/{file}"} {
 		found := false
 		for _, q := range web.Patterns {
 			found = found || q == p
@@ -404,7 +404,7 @@ func TestRememberRefusalHasBackButton(t *testing.T) {
 		}
 	}
 	// Not on the other error pages.
-	if _, body := get(t, h, "/k/K7MQ2", "nl"); strings.Contains(body, "go-back") {
+	if _, body := get(t, h, "/p/K7MQ2", "nl"); strings.Contains(body, "go-back") {
 		t.Error("bad code page has the back button")
 	}
 }

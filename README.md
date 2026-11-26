@@ -23,7 +23,7 @@ Abuse of a name under `s.yomi.watch` (phishing, malware): report it to **abuse@y
 | `GET /v1/config` | server (signed) | Configuration, including the TMDB key |
 | `GET /` | browser | 302 to `/go` ([Pages](#pages); **stable URL**) |
 | `GET /go` | browser | Entry page: go to your own server ([Pages](#pages)) |
-| `GET /k/{code}` | browser (TV QR code) | Pair page for the code (lower case, spaces and one dash accepted); an invalid code gives a 404 page ([Pages](#pages); **stable URL**) |
+| `GET /p/{code}` | browser (TV QR code) | Pair page for the code (lower case, spaces and one dash accepted); an invalid code gives a 404 page ([Pages](#pages); **stable URL**) |
 | `GET /remember?server=<origin>&back=<url>` | browser (from a Yomi server) | Remember pass: remembers a known server in this browser and goes back to `back`; anything else gives a 400 page ([Pages](#pages)) |
 | `GET /static/{file}` | browser | The pages' `yomi.css`, `servers.js`, `pages.js` and `mark.svg` (`Cache-Control: public, max-age=3600`) |
 | `GET /healthz` | deploy check, watchdog | `200 {"status":"ok","version":"<v>"}` when the database answers, else `503 {"status":"unavailable"}`; no rate limit, no CORS, no auth. On the VPS it is only reachable locally (Caddy answers 404) |
@@ -177,11 +177,11 @@ Per-IP limits count IPv4 addresses one by one and IPv6 per /64, unless they say 
 Yomi Connect also serves three small HTML pages on `https://connect.yomi.watch` (package `internal/web`, Go `html/template`, Dutch or English by `Accept-Language`: the highest-weighted `nl*` or `en*` entry wins, otherwise English; `Content-Language` and `Vary: Accept-Language` are set). Two URLs are **stable and may never move**:
 
 - `https://connect.yomi.watch/` is linked from **Inloggen** on the yomi.watch website; it forwards to the entry page `/go`, so the entry page itself may move.
-- `https://connect.yomi.watch/k/<code>` is encoded in the QR code the TV shows while pairing.
+- `https://connect.yomi.watch/p/<code>` is encoded in the QR code the TV shows while pairing.
 
 | Page | What it does |
 |---|---|
-| `/k/<code>` | "Tv koppelen": shows the code (two groups of three), the servers this browser used before and an address field; the browser then goes to `<server>/koppelen?code=<code>`, where you sign in and pair. The code is normalized with `protocol.NormalizeCode`; an invalid code gives a 404 page "Deze code klopt niet. Scan de QR-code op je tv opnieuw." |
+| `/p/<code>` | "Tv koppelen": shows the code (two groups of three), the servers this browser used before and an address field; the browser then goes to `<server>/koppelen?code=<code>`, where you sign in and pair. The code is normalized with `protocol.NormalizeCode`; an invalid code gives a 404 page "Deze code klopt niet. Scan de QR-code op je tv opnieuw." |
 | `/go` | "Naar je server": the servers this browser used before and an address field; the browser then goes to `<server>/inloggen`. |
 | `/remember?server=<origin>&back=<url>` | Sent by a Yomi server after you sign in. `server` must be an `https` origin (normalized: lower-case host, no path, query or fragment, `:443` dropped) of a registered, unblocked server (`api.KnownOrigin`): `https://<id>.<zone>[:<port>]` with the port of its address (the public port while internet access is on and verified), or with its LAN port, whether internet access is off or on (the same registered server either way); or its custom URL once Connect has verified it ([Custom URLs](#custom-urls)); never `lan.<id>.<zone>`. `back` must be an absolute `https` URL on that same origin with a path. Then the page adds the server to this browser's list and replaces itself with `back` (a `<noscript>` link "Verder" without scripts). Anything else gives a 400 page "Dit adres kent Yomi Connect niet." without a link to it, so the page cannot send anyone to an arbitrary address; its "Terug" button (shown by `pages.js`) goes back in the browser history. Only `server` and `back` are read; other parameters are ignored and never echoed. |
 
@@ -189,7 +189,7 @@ The pages store nothing on the server and Yomi Connect does not log page request
 
 Every page is sent with `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'` (no inline scripts or styles, no third-party requests), `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
 
-**In the browser.** `pages.js` (an ES module with `servers.js`) keeps the list of servers this browser used in `localStorage` under `yomi.servers`: at most ten entries `{url, name, lastUsed}`, newest first, only on the visitor's own device. Yomi Connect never sees the list, makes no requests from the scripts, and never learns usernames, passwords or email addresses. The name of a server travels only in the URL fragment (`#name=...`, never sent to any server). The pages' CSP (`default-src 'none'; script-src 'self'; style-src 'self'; ...`) forbids inline scripts and styles. Caddy does not log `/k/*` or `/remember*`.
+**In the browser.** `pages.js` (an ES module with `servers.js`) keeps the list of servers this browser used in `localStorage` under `yomi.servers`: at most ten entries `{url, name, lastUsed}`, newest first, only on the visitor's own device. Yomi Connect never sees the list, makes no requests from the scripts, and never learns usernames, passwords or email addresses. The name of a server travels only in the URL fragment (`#name=...`, never sent to any server). The pages' CSP (`default-src 'none'; script-src 'self'; style-src 'self'; ...`) forbids inline scripts and styles. Caddy does not log `/p/*` or `/remember*`.
 
 
 ## Configuration

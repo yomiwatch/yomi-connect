@@ -7,7 +7,7 @@ type messages struct {
 	// Shared.
 	Brand, BrandHost, Continue, InvalidAddress, GoBack string
 
-	// Pair page (/k/<code>).
+	// Pair page (/p/<code>).
 	PairTitle, PairLead, PairWhich, LastUsed, PairOther string
 	HintBefore, HintStrong, HintAfter                   string
 	PairFooter                                          string

@@ -30,10 +30,10 @@
 		not path /v1/pair/claim
 	}
 	log_skip @pair_token
-	# /k/<code> (the pairing code in the QR code) and /remember (the server
+	# /p/<code> (the pairing code in the QR code) and /remember (the server
 	# address and the page to return to in the query) are never logged.
 	@pages {
-		path /k/* /remember*
+		path /p/* /remember*
 	}
 	log_skip @pages
 

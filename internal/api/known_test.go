@@ -77,10 +77,10 @@ func TestPagesMounted(t *testing.T) {
 	for path, want := range map[string]int{
 		"/":                302,
 		"/go":              200,
-		"/k/K7MQ2F":        200,
+		"/p/K7MQ2F":        200,
 		"/remember":        400,
 		"/static/yomi.css": 200,
-		"/k/":              404,
+		"/p/":              404,
 		"/go/":             301,
 		"/nope":            404,
 	} {
