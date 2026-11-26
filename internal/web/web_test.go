@@ -368,3 +368,55 @@ func TestStaticFiles(t *testing.T) {
 		}
 	}
 }
+
+// Near-miss paths get the HTML pages, not the API's JSON 404.
+func TestTrailingSlashPaths(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	resp, body := get(t, h, "/k/", "nl")
+	if resp.StatusCode != http.StatusNotFound || !strings.Contains(body, "Deze code klopt niet.") {
+		t.Errorf("/k/: %d %s", resp.StatusCode, body)
+	}
+	pageHeaders(t, resp)
+	resp, _ = get(t, h, "/naar-je-server/", "nl")
+	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "/naar-je-server" {
+		t.Errorf("/naar-je-server/: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	// Every route the handler answers is in Patterns, for mounting.
+	for _, p := range []string{"GET /{$}", "GET /naar-je-server", "GET /naar-je-server/{$}", "GET /k/{$}", "GET /k/{code}", "GET /onthoud", "GET /static/{file}"} {
+		found := false
+		for _, q := range web.Patterns {
+			found = found || q == p
+		}
+		if !found {
+			t.Errorf("Patterns lacks %q", p)
+		}
+	}
+}
+
+// The refusal of /onthoud offers a way back: a button the script shows
+// (hidden without script, which cannot go back without one).
+func TestRememberRefusalHasBackButton(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	for lang, label := range map[string]string{"nl": "Terug", "en": "Back"} {
+		_, body := get(t, h, remember("https://unknown.example", "https://unknown.example/x"), lang)
+		if !strings.Contains(body, `<button type="button" id="go-back" class="button" hidden>`+label+`</button>`) {
+			t.Errorf("%s: no back button: %s", lang, body)
+		}
+	}
+	// Not on the other error pages.
+	if _, body := get(t, h, "/k/K7MQ2", "nl"); strings.Contains(body, "go-back") {
+		t.Error("bad code page has the back button")
+	}
+}
+
+// The placeholder script already carries the back button's behaviour, which
+// Task 7's rewrite must keep.
+func TestPagesScriptWiresBackButton(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	_, body := get(t, h, "/static/pages.js", "")
+	for _, want := range []string{`getElementById("go-back")`, "history.back()"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("pages.js lacks %q", want)
+		}
+	}
+}

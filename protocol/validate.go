@@ -126,6 +126,17 @@ func NormalizeCustomURL(raw, zone string) (string, error) {
 	return "https://" + host, nil
 }
 
+// NormalizeOrigin returns raw as a web origin, https://host[:port]: like
+// NormalizeCustomURL without a zone (lower-case host, no trailing dot, no
+// userinfo, path, query or fragment), and without :443.
+func NormalizeOrigin(raw string) (string, error) {
+	o, err := NormalizeCustomURL(raw, "")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(o, ":443"), nil
+}
+
 // normalizePort returns the port of hostport (u.Host), "" if absent.
 func normalizePort(hostport string) (string, error) {
 	rest := hostport

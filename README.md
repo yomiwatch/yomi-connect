@@ -86,7 +86,7 @@ The body is `{"lanIP": "192.168.2.6", "port": 8098}` (`protocol.AddressRequest`)
 | Status | Meaning |
 |---|---|
 | 200 | LAN address set; `{"hostname": "<id>.<zone>", "lanHostname": "lan.<id>.<zone>", "publicIP": "<ip>", "publicCheck": "ok"}` (`protocol.AddressResponse`; `publicIP` only while internet access is on and verified, `publicCheck` whenever `publicPort` is set). Older versions of Yomi Connect answered 204 without a body; `client.PutAddress` then returns the zero response |
-| 204 | Custom URL set |
+| 204 | Custom URL set. Connect also checks it with the proof route (see [Custom URLs](#custom-urls)); the answer does not depend on the result |
 | 400 | `invalid_json`, `invalid_address_request`, `invalid_custom_url`, `invalid_lan_ip`, `invalid_port` or `no_public_ip` |
 | 401 | `invalid_signature` |
 | 403 | `forbidden`: signed for a different server's `{id}`, or `server_blocked` |
@@ -167,7 +167,7 @@ Per-IP limits count IPv4 addresses one by one and IPv6 per /64, unless they say 
 - Configuration (`GET /v1/config`): 30 per hour per server and 60 per hour per IP.
 - Changing the address (`PUT /v1/servers/{id}/address`): 40 per hour per server (429). DNS is only called for a record whose IP changes (a new port alone is still stored). Switching to a custom URL deletes both of the server's A records. Updates for one server are serialized, so DNS and the database cannot diverge.
 - Reachability checks (`POST /v1/servers/{id}/reachability`): 10 per hour per server (every request counts) and 1000 per hour in total (only valid requests from a public IPv4 address count).
-- Checks of a public address (with `publicPort`): 10 per hour per server and 1000 per hour in total, shared with the daily re-checks; beyond that the update answers `publicCheck: rate_limited` and the name stays on the LAN IP.
+- Checks of a public address (with `publicPort`) or a custom URL: 10 per hour per server and 1000 per hour in total, shared with the daily re-checks and the hourly retries of custom URLs; beyond that the update answers `publicCheck: rate_limited` and the name stays on the LAN IP (a custom URL stays unverified until a later check).
 - ACME (`PUT`/`DELETE /v1/servers/{id}/acme-challenge`): 20 per hour per server; setting a challenge is also limited to 60 per hour per IP (IPv6 per /48) and 500 per hour in total, to protect the Let's Encrypt rate limit that all servers share until the zone is on the Public Suffix List. At most 4 distinct TXT values at a time on `_acme-challenge.<id>.<zone>`; a fifth returns 409 (clear old values first). Setting the same value again does not create a second record.
 - Remember pass (`GET /onthoud`): 60 per minute per IP; beyond that a 429 page with `Retry-After: 60`. The other pages have no limit (they never touch the database).
 - Every rate limiter tracks at most 100,000 keys; when it is full, new keys are refused until old windows expire (keys already tracked keep working).
@@ -183,7 +183,7 @@ Yomi Connect also serves three small HTML pages on `https://connect.yomi.watch` 
 |---|---|
 | `/k/<code>` | "Tv koppelen": shows the code (two groups of three), the servers this browser used before and an address field; the browser then goes to `<server>/koppelen?code=<code>`, where you sign in and pair. The code is normalized with `protocol.NormalizeCode`; an invalid code gives a 404 page "Deze code klopt niet. Scan de QR-code op je tv opnieuw." |
 | `/naar-je-server` | "Naar je server": the servers this browser used before and an address field; the browser then goes to `<server>/inloggen`. |
-| `/onthoud?server=<origin>&terug=<url>` | Sent by a Yomi server after you sign in. `server` must be an `https` origin (normalized: lower-case host, no path, query or fragment, `:443` dropped) of a registered, unblocked server: its address (`https://<id>.<zone>[:<port>]`, the public port while internet access is on, the LAN port either way) or its custom URL, never `lan.<id>.<zone>`. `terug` must be an absolute `https` URL on that same origin with a path. Then the page adds the server to this browser's list and replaces itself with `terug` (a `<noscript>` link "Verder" without scripts). Anything else gives a 400 page "Dit adres kent Yomi Connect niet." without a link, so the page cannot send anyone to an arbitrary address. Only `server` and `terug` are read; other parameters are ignored and never echoed. |
+| `/onthoud?server=<origin>&terug=<url>` | Sent by a Yomi server after you sign in. `server` must be an `https` origin (normalized: lower-case host, no path, query or fragment, `:443` dropped) of a registered, unblocked server (`api.KnownOrigin`): `https://<id>.<zone>[:<port>]` with the port of its address (the public port while internet access is on and verified), or with its LAN port, whether internet access is off or on (the same registered server either way); or its custom URL once Connect has verified it ([Custom URLs](#custom-urls)); never `lan.<id>.<zone>`. `terug` must be an absolute `https` URL on that same origin with a path. Then the page adds the server to this browser's list and replaces itself with `terug` (a `<noscript>` link "Verder" without scripts). Anything else gives a 400 page "Dit adres kent Yomi Connect niet." without a link to it, so the page cannot send anyone to an arbitrary address; its "Terug" button (shown by `pages.js`) goes back in the browser history. Only `server` and `terug` are read; other parameters are ignored and never echoed. |
 
 The pages store nothing on the server and Yomi Connect does not log page requests: the list of servers lives only in the browser. Connect never learns usernames, passwords or email addresses; a server's name travels to `/onthoud` in the URL fragment (`#naam=…`), which browsers never send.
 
@@ -434,9 +434,18 @@ Implement `dns.Provider` (`SetA`, `DeleteA`, `SetTXT`, `DeleteTXT`, `ClearTXT`) 
 Every server that turns on internet access gets a public name under `yomi.watch` with a valid certificate. To keep that from becoming free hosting for phishing (which could get `s.yomi.watch`, or `yomi.watch` itself, onto blocklists):
 
 - Only servers that really run Yomi are published: the public A record is written after the check described under the address update, and checked again daily.
-- Abuse contact: **abuse@yomi.watch** (the operator must create this mailbox and watch it). Yomi Connect has no human-facing pages; this README and the `server_blocked` error message name the address.
+- Abuse contact: **abuse@yomi.watch** (the operator must create this mailbox and watch it). Yomi Connect's few pages ([Pages](#pages)) are only for pairing and signing in; this README and the `server_blocked` error message name the address.
 - Kill switch: `yomi-connect block <id> [reason]` ([Operations](#operations)).
 - The Public Suffix List entry below keeps action against one server from spreading to the others; it is a priority before launch.
+
+## Custom URLs
+
+A server may give a custom `https://` URL instead of a LAN address (behind its owner's own reverse proxy). Anyone can name any URL, so it only counts as the server's web address for the [Pages](#pages) (the remember pass, and with it the "Eerder gebruikt" list) once Connect has verified it, with the same check as a public address: Connect resolves the host to IPv4 addresses, dials the first public one (never a private, loopback, link-local, CGNAT or other non-public address) on the URL's port, requires a certificate valid for the host, and has `GET /api/v1/connect-proof?nonce=<fresh nonce>` (`Host:` the URL's host, with its port unless 443) sign the nonce with the key the server registered. So the proxy must pass `/api/` through to Yomi, as the TV needs anyway.
+
+- The check runs when the server sets the URL. The same URL set again keeps its result (a failed one is retried after 10 minutes); a different URL, a LAN address or a block clears it.
+- The hourly run (with the public-address re-checks) retries unverified custom URLs once an hour, so a proxy that came up later, or a server that set its URL before it listened, is verified within the hour; verified URLs are checked again daily, and a failed check makes them unverified.
+- Hosts with only IPv6 addresses cannot be verified (the checks dial IPv4, like the other checks).
+- Pairing does not depend on the check: a TV only ever gets the URL of the server that claimed its code.
 
 ## Public Suffix List
 

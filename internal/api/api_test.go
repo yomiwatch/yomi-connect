@@ -15,6 +15,7 @@ import (
 	mrand "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +61,8 @@ type env struct {
 	// and newServerKey; dials records where Connect connected to.
 	yomi  *fakeYomi
 	dials *dialRecorder
+	// lookup answers Connect's DNS lookups of custom URL hosts.
+	lookup *lookupStub
 }
 
 func newEnvWith(t *testing.T, d dns.Provider) *env { return newEnvCfg(t, d, nil) }
@@ -79,7 +82,9 @@ func newEnvFull(t *testing.T, d dns.Provider, mod func(*api.Config), pmod func(*
 	clk := &clock{t: time.Now()}
 	yomi := newFakeYomi(t)
 	dials := &dialRecorder{dial: dialTo(yomi.addr())}
+	lookup := &lookupStub{addrs: []netip.Addr{netip.MustParseAddr(customIP)}}
 	cfg := api.Config{
+		LookupIP:       lookup.LookupIP,
 		Zone:           zone,
 		TMDBKey:        "tmdb-secret",
 		AllowedOrigins: []string{"https://yomiwatch.github.io"},
@@ -98,7 +103,7 @@ func newEnvFull(t *testing.T, d dns.Provider, mod func(*api.Config), pmod func(*
 	h := api.New(cfg, st, d, pm)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	e := &env{srv: srv, h: h, svc: h, st: st, clock: clk, yomi: yomi, dials: dials}
+	e := &env{srv: srv, h: h, svc: h, st: st, clock: clk, yomi: yomi, dials: dials, lookup: lookup}
 	if m, ok := d.(*dns.Memory); ok {
 		e.mem = m
 	}

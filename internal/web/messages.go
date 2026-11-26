@@ -5,7 +5,7 @@ type messages struct {
 	Lang string
 
 	// Shared.
-	Brand, BrandHost, Continue, InvalidAddress string
+	Brand, BrandHost, Continue, InvalidAddress, GoBack string
 
 	// Pair page (/k/<code>).
 	PairTitle, PairLead, PairWhich, LastUsed, PairOther string
@@ -28,6 +28,7 @@ var nl = messages{
 	BrandHost:      "connect.yomi.watch",
 	Continue:       "Verder",
 	InvalidAddress: "Dit is geen geldig adres.",
+	GoBack:         "Terug",
 
 	PairTitle:  "Tv koppelen",
 	PairLead:   "Je tv vraagt om te koppelen met code",
@@ -62,6 +63,7 @@ var en = messages{
 	BrandHost:      "connect.yomi.watch",
 	Continue:       "Continue",
 	InvalidAddress: "That is not a valid address.",
+	GoBack:         "Back",
 
 	PairTitle:  "Pair a TV",
 	PairLead:   "Your TV asks to pair with code",

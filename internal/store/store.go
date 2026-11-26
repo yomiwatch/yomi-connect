@@ -49,6 +49,14 @@ type Server struct {
 	BlockedAt     time.Time
 	BlockedReason string
 	CreatedAt     time.Time
+	// CustomVerifiedAt is when Connect last verified, with the proof route,
+	// that CustomURL is this server; zero while not verified. Only a
+	// verified custom URL counts as the server's web address for the
+	// pages (api.KnownOrigin). CustomCheckedAt and CustomCheck are the
+	// time and result (protocol.PublicCheck*) of the last check.
+	CustomVerifiedAt time.Time
+	CustomCheckedAt  time.Time
+	CustomCheck      string
 }
 
 // Address returns the stored address of srv.
@@ -56,9 +64,13 @@ func (srv Server) Address() Address {
 	return Address{
 		LANIP: srv.LANIP, Port: srv.Port, CustomURL: srv.CustomURL, PublicIP: srv.PublicIP, PublicPort: srv.PublicPort,
 		LANRecordSet: srv.LANRecordSet, PublicVerifiedAt: srv.PublicVerifiedAt, PublicCheckedAt: srv.PublicCheckedAt,
-		PublicCheck: srv.PublicCheck,
+		PublicCheck: srv.PublicCheck, CustomVerifiedAt: srv.CustomVerifiedAt, CustomCheckedAt: srv.CustomCheckedAt,
+		CustomCheck: srv.CustomCheck,
 	}
 }
+
+// CustomVerified reports whether CustomURL is set and verified.
+func (srv Server) CustomVerified() bool { return srv.CustomURL != "" && !srv.CustomVerifiedAt.IsZero() }
 
 // PublicVerified reports whether <id>.<zone> points at PublicIP.
 func (srv Server) PublicVerified() bool { return srv.PublicIP != "" && !srv.PublicVerifiedAt.IsZero() }
@@ -91,6 +103,9 @@ type Address struct {
 	// The verification of PublicIP:PublicPort (see Server).
 	PublicVerifiedAt, PublicCheckedAt time.Time
 	PublicCheck                       string
+	// The verification of CustomURL (see Server).
+	CustomVerifiedAt, CustomCheckedAt time.Time
+	CustomCheck                       string
 }
 
 // URL returns the address of the server: CustomURL if set; else, while
@@ -136,7 +151,10 @@ const schema = `CREATE TABLE IF NOT EXISTS servers (
 	public_checked_at  TEXT NOT NULL DEFAULT '',
 	public_check       TEXT NOT NULL DEFAULT '',
 	blocked_at         TEXT NOT NULL DEFAULT '',
-	blocked_reason     TEXT NOT NULL DEFAULT ''
+	blocked_reason     TEXT NOT NULL DEFAULT '',
+	custom_verified_at TEXT NOT NULL DEFAULT '',
+	custom_checked_at  TEXT NOT NULL DEFAULT '',
+	custom_check       TEXT NOT NULL DEFAULT ''
 )`
 
 // addedColumns are columns added after the first release, with their
@@ -155,6 +173,11 @@ var addedColumns = []struct{ name, def, then string }{
 	{"public_check", "TEXT NOT NULL DEFAULT ''", ""},
 	{"blocked_at", "TEXT NOT NULL DEFAULT ''", ""},
 	{"blocked_reason", "TEXT NOT NULL DEFAULT ''", ""},
+	// Custom URLs from before their verification start unverified; the
+	// hourly check (api.CheckCustomDue) verifies them.
+	{"custom_verified_at", "TEXT NOT NULL DEFAULT ''", ""},
+	{"custom_checked_at", "TEXT NOT NULL DEFAULT ''", ""},
+	{"custom_check", "TEXT NOT NULL DEFAULT ''", ""},
 }
 
 // indexes are created on every Open (also on existing databases). The
@@ -265,13 +288,16 @@ func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 		srv                                   Server
 		pub                                   []byte
 		created, verified, checked, blockedAt string
+		customVerified, customChecked         string
 	)
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, public_key, lan_ip, port, custom_url, public_ip, public_port, lan_dns_set,
-		        public_verified_at, public_checked_at, public_check, blocked_at, blocked_reason, created_at
+		        public_verified_at, public_checked_at, public_check, blocked_at, blocked_reason, created_at,
+		        custom_verified_at, custom_checked_at, custom_check
 		 FROM servers WHERE id = ?`, id).
 		Scan(&srv.ID, &pub, &srv.LANIP, &srv.Port, &srv.CustomURL, &srv.PublicIP, &srv.PublicPort, &srv.LANRecordSet,
-			&verified, &checked, &srv.PublicCheck, &blockedAt, &srv.BlockedReason, &created)
+			&verified, &checked, &srv.PublicCheck, &blockedAt, &srv.BlockedReason, &created,
+			&customVerified, &customChecked, &srv.CustomCheck)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Server{}, ErrNotFound
 	}
@@ -285,7 +311,8 @@ func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 	for _, f := range []struct {
 		raw string
 		t   *time.Time
-	}{{verified, &srv.PublicVerifiedAt}, {checked, &srv.PublicCheckedAt}, {blockedAt, &srv.BlockedAt}} {
+	}{{verified, &srv.PublicVerifiedAt}, {checked, &srv.PublicCheckedAt}, {blockedAt, &srv.BlockedAt},
+		{customVerified, &srv.CustomVerifiedAt}, {customChecked, &srv.CustomCheckedAt}} {
 		if *f.t, err = parseTime(f.raw); err != nil {
 			return Server{}, err
 		}
@@ -295,14 +322,15 @@ func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 
 // ServerByCustomURL returns the server whose custom URL is origin (normalized
 // https://host[:port]); ErrNotFound if none. Should several servers share
-// the URL, an unblocked one is returned first.
+// the URL, an unblocked one is returned first, and among those a verified
+// one.
 func (s *Store) ServerByCustomURL(ctx context.Context, origin string) (Server, error) {
 	if origin == "" {
 		return Server{}, ErrNotFound
 	}
 	var id string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id FROM servers WHERE custom_url = ? ORDER BY blocked_at != '', created_at LIMIT 1`, origin).Scan(&id)
+		`SELECT id FROM servers WHERE custom_url = ? ORDER BY blocked_at != '', custom_verified_at = '', created_at LIMIT 1`, origin).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Server{}, ErrNotFound
 	}
@@ -333,10 +361,12 @@ func parseTime(v string) (time.Time, error) {
 func (s *Store) SetAddress(ctx context.Context, id string, a Address) error {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE servers SET lan_ip = ?, port = ?, custom_url = ?, public_ip = ?, public_port = ?, lan_dns_set = ?,
-		        public_verified_at = ?, public_checked_at = ?, public_check = ?
+		        public_verified_at = ?, public_checked_at = ?, public_check = ?,
+		        custom_verified_at = ?, custom_checked_at = ?, custom_check = ?
 		 WHERE id = ? AND blocked_at = ''`,
 		a.LANIP, a.Port, a.CustomURL, a.PublicIP, a.PublicPort, a.LANRecordSet,
-		formatTime(a.PublicVerifiedAt), formatTime(a.PublicCheckedAt), a.PublicCheck, id)
+		formatTime(a.PublicVerifiedAt), formatTime(a.PublicCheckedAt), a.PublicCheck,
+		formatTime(a.CustomVerifiedAt), formatTime(a.CustomCheckedAt), a.CustomCheck, id)
 	if err != nil {
 		return err
 	}
@@ -362,12 +392,14 @@ func (s *Store) changed(ctx context.Context, res sql.Result, id string) error {
 }
 
 // Block marks server id as blocked at at, with the operator's reason. The
-// address stays (so Unblock can restore its names) but its verification and
-// lan_dns_set are cleared: the caller removes the records. Blocking a
+// address stays (so Unblock can restore its names) but its verifications
+// (public address and custom URL) and lan_dns_set are cleared: the caller
+// removes the records. Blocking a
 // blocked server updates the reason and time.
 func (s *Store) Block(ctx context.Context, id, reason string, at time.Time) error {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE servers SET blocked_at = ?, blocked_reason = ?, public_verified_at = '', public_checked_at = '', public_check = '', lan_dns_set = 0
+		`UPDATE servers SET blocked_at = ?, blocked_reason = ?, public_verified_at = '', public_checked_at = '', public_check = '', lan_dns_set = 0,
+		     custom_verified_at = '', custom_checked_at = '', custom_check = ''
 		 WHERE id = ?`,
 		formatTime(at), reason, id)
 	if err != nil {
@@ -401,6 +433,17 @@ func (s *Store) ListReverify(ctx context.Context, before time.Time, limit int) (
 	return s.ids(ctx,
 		`SELECT id FROM servers WHERE public_ip != '' AND public_verified_at != '' AND public_verified_at < ? AND blocked_at = ''
 		 ORDER BY public_verified_at LIMIT ?`, formatTime(before), limit)
+}
+
+// ListCustomCheck returns up to limit ids of unblocked servers with a custom
+// URL that is verified but not since verifiedBefore, or unverified and not
+// checked since checkedBefore (or never), least recently checked first.
+func (s *Store) ListCustomCheck(ctx context.Context, verifiedBefore, checkedBefore time.Time, limit int) ([]string, error) {
+	return s.ids(ctx,
+		`SELECT id FROM servers WHERE custom_url != '' AND blocked_at = '' AND (
+		     (custom_verified_at != '' AND custom_verified_at < ?) OR
+		     (custom_verified_at = '' AND custom_checked_at < ?))
+		 ORDER BY custom_checked_at LIMIT ?`, formatTime(verifiedBefore), formatTime(checkedBefore), limit)
 }
 
 func (s *Store) ids(ctx context.Context, q string, args ...any) ([]string, error) {

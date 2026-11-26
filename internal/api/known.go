@@ -5,21 +5,32 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 // KnownOrigin reports whether origin is the web address of a registered,
-// unblocked server: srv.URL(zone), or https://<id>.<zone>:<Port> (internet
-// off, or the LAN port while internet is on), or its custom URL. Never
-// lan.<id>.<zone>, which always points at a private address. origin is
-// https://host[:port]; :443 and no port are the same.
+// unblocked server:
+//   - https://<id>.<zone>[:<port>] as srv.URL(zone) gives it (the public
+//     port while internet access is on and verified), or
+//     https://<id>.<zone>:<LAN port>, with internet access off and also
+//     while it is on (the same registered server);
+//   - its custom URL, once verified (see verifyCustom).
+//
+// Never lan.<id>.<zone>, which always points at a private address. origin
+// is normalized with protocol.NormalizeOrigin first, so :443 and no port
+// are the same.
 func (s *Service) KnownOrigin(ctx context.Context, origin string) bool {
-	want, u, ok := canonicalOrigin(origin)
-	if !ok {
+	want, err := protocol.NormalizeOrigin(origin)
+	if err != nil {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
+	u, err := url.Parse(want)
+	if err != nil {
+		return false
+	}
 	zone := strings.ToLower(strings.Trim(s.cfg.Zone, "."))
-	if id, inZone := strings.CutSuffix(host, "."+zone); inZone {
+	if id, inZone := strings.CutSuffix(u.Hostname(), "."+zone); inZone {
 		if id == "" || strings.Contains(id, ".") { // lan.<id> and deeper names
 			return false
 		}
@@ -28,7 +39,7 @@ func (s *Service) KnownOrigin(ctx context.Context, origin string) bool {
 			return false
 		}
 		for _, c := range []string{srv.URL(s.cfg.Zone), fmt.Sprintf("https://%s:%d", s.hostname(id), srv.Port)} {
-			if got, _, ok := canonicalOrigin(c); ok && got == want {
+			if got, err := protocol.NormalizeOrigin(c); err == nil && got == want {
 				return true
 			}
 		}
@@ -37,25 +48,13 @@ func (s *Service) KnownOrigin(ctx context.Context, origin string) bool {
 	// Custom URLs are stored as the server gave them (normalized), so
 	// https://host may be stored as https://host:443.
 	tries := []string{want}
-	if u.Port() == "" || u.Port() == "443" {
+	if u.Port() == "" {
 		tries = append(tries, want+":443")
 	}
 	for _, c := range tries {
-		if srv, err := s.st.ServerByCustomURL(ctx, c); err == nil && !srv.Blocked() {
+		if srv, err := s.st.ServerByCustomURL(ctx, c); err == nil && !srv.Blocked() && srv.CustomVerified() {
 			return true
 		}
 	}
 	return false
-}
-
-// canonicalOrigin returns origin as https://host[:port] in lower case
-// without :443, and the parsed URL; false unless origin is an https origin
-// (no userinfo, path, query or fragment).
-func canonicalOrigin(origin string) (string, *url.URL, bool) {
-	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.Host == "" ||
-		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return "", nil, false
-	}
-	return strings.TrimSuffix("https://"+strings.ToLower(u.Host), ":443"), u, true
 }

@@ -518,3 +518,102 @@ func TestServerByCustomURLPrefersUnblocked(t *testing.T) {
 		t.Fatalf("got %+v, %v", srv, err)
 	}
 }
+
+func TestCustomURLVerification(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if err := s.CreateServer(ctx, "abc", key(20), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAddress(ctx, "abc", Address{CustomURL: "https://media.example"}); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := s.GetServer(ctx, "abc")
+	if srv.CustomVerified() {
+		t.Fatalf("a new custom URL counts as verified: %+v", srv)
+	}
+	at := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	a := Address{CustomURL: "https://media.example", CustomVerifiedAt: at, CustomCheckedAt: at, CustomCheck: "ok"}
+	if err := s.SetAddress(ctx, "abc", a); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ = s.GetServer(ctx, "abc")
+	if !srv.CustomVerified() || !srv.CustomVerifiedAt.Equal(at) || !srv.CustomCheckedAt.Equal(at) || srv.CustomCheck != "ok" {
+		t.Fatalf("stored %+v", srv)
+	}
+	if srv.Address() != a {
+		t.Fatalf("Address() %+v, want %+v", srv.Address(), a)
+	}
+	// Blocking clears it, like the public address's.
+	if err := s.Block(ctx, "abc", "abuse", at); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ = s.GetServer(ctx, "abc")
+	if srv.CustomVerified() || srv.CustomCheck != "" || !srv.CustomCheckedAt.IsZero() {
+		t.Fatalf("after block %+v", srv)
+	}
+}
+
+// ListCustomCheck lists unblocked custom URL servers whose verification is
+// older than verifiedBefore, or that are unverified and were last checked
+// before checkedBefore (or never), least recently checked first.
+func TestListCustomCheck(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	old, recent := now.Add(-25*time.Hour), now.Add(-time.Minute)
+	for i, c := range []struct {
+		id string
+		a  Address
+	}{
+		{"fresh", Address{CustomURL: "https://a.example", CustomVerifiedAt: recent, CustomCheckedAt: recent, CustomCheck: "ok"}},
+		{"stale", Address{CustomURL: "https://b.example", CustomVerifiedAt: old, CustomCheckedAt: old, CustomCheck: "ok"}},
+		{"never", Address{CustomURL: "https://c.example"}},
+		{"failedrecently", Address{CustomURL: "https://d.example", CustomCheckedAt: recent, CustomCheck: "timeout"}},
+		{"failedlong", Address{CustomURL: "https://e.example", CustomCheckedAt: now.Add(-2 * time.Hour), CustomCheck: "timeout"}},
+		{"lan", Address{LANIP: "192.168.1.5", Port: 8098}},
+		{"blocked", Address{CustomURL: "https://f.example"}},
+	} {
+		if err := s.CreateServer(ctx, c.id, key(byte(30+i)), now); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAddress(ctx, c.id, c.a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Block(ctx, "blocked", "abuse", now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListCustomCheck(ctx, now.Add(-24*time.Hour), now.Add(-time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"never", "stale", "failedlong"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	if got, _ := s.ListCustomCheck(ctx, now.Add(-24*time.Hour), now.Add(-time.Hour), 1); len(got) != 1 {
+		t.Fatalf("limit: %v", got)
+	}
+}
+
+// With several servers on one custom URL, a verified unblocked one wins.
+func TestServerByCustomURLPrefersVerified(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	for i, id := range []string{"first", "second"} {
+		if err := s.CreateServer(ctx, id, key(byte(50+i)), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.SetAddress(ctx, "first", Address{CustomURL: "https://media.example"})
+	s.SetAddress(ctx, "second", Address{CustomURL: "https://media.example", CustomVerifiedAt: time.Now(), CustomCheck: "ok"})
+	if srv, err := s.ServerByCustomURL(ctx, "https://media.example"); err != nil || srv.ID != "second" {
+		t.Fatalf("got %+v, %v", srv, err)
+	}
+}

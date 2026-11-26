@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,6 +35,7 @@ type fakeYomi struct {
 
 	mu     sync.Mutex
 	keys   map[string]ed25519.PrivateKey
+	hosts  map[string]string // custom URL host -> server id
 	certs  map[string]*tls.Certificate
 	mode   string   // "", "wrong_cert", "no_proof" (404), "bad_sig", "garbage"
 	proofs []string // Host + nonce of each proof request
@@ -56,7 +58,7 @@ func newFakeYomi(t *testing.T) *fakeYomi {
 	}
 	ca, _ := x509.ParseCertificate(der)
 	f := &fakeYomi{roots: x509.NewCertPool(), ca: ca, caKey: caKey,
-		keys: map[string]ed25519.PrivateKey{}, certs: map[string]*tls.Certificate{}}
+		keys: map[string]ed25519.PrivateKey{}, hosts: map[string]string{}, certs: map[string]*tls.Certificate{}}
 	f.roots.AddCert(ca)
 	f.srv = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
 	f.srv.TLS = &tls.Config{GetCertificate: f.certificate}
@@ -72,6 +74,14 @@ func (f *fakeYomi) add(id string, priv ed25519.PrivateKey) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.keys[id] = priv
+}
+
+// addHost makes the proof route answer for server id on host (a custom
+// URL's host, as behind the owner's reverse proxy).
+func (f *fakeYomi) addHost(host, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hosts[host] = id
 }
 
 func (f *fakeYomi) setMode(m string) {
@@ -124,6 +134,9 @@ func (f *fakeYomi) serve(w http.ResponseWriter, r *http.Request) {
 	f.proofs = append(f.proofs, r.Host+" "+nonce)
 	mode := f.mode
 	id, _, _ := strings.Cut(r.Host, ".")
+	if h, ok := f.hosts[strings.ToLower(hostOnly(r.Host))]; ok {
+		id = h
+	}
 	priv := f.keys[id]
 	f.mu.Unlock()
 	switch {
@@ -142,4 +155,11 @@ func (f *fakeYomi) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(protocol.ProofResponse{Signature: sig})
+}
+
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return hostport
 }

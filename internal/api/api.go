@@ -62,8 +62,12 @@ type Config struct {
 	// request); 0 means protocol.ReachabilityTimeout. Tests shorten it.
 	ReachTimeout time.Duration
 	// VerifyRoots are the CAs a server's certificate must chain to before
-	// its public address is published; nil means the system roots.
+	// its public address is published or its custom URL verified; nil
+	// means the system roots.
 	VerifyRoots *x509.CertPool
+	// LookupIP resolves a custom URL's host to IPv4 addresses for its
+	// check; nil means the system resolver.
+	LookupIP func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 // Limits. Per-IP limits use limitKey (IPv4 address, IPv6 /64) unless they
@@ -129,6 +133,9 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) *Servi
 	}
 	if cfg.DialReach == nil {
 		cfg.DialReach = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	}
+	if cfg.LookupIP == nil {
+		cfg.LookupIP = defaultLookupIP
 	}
 	if cfg.ReachTimeout <= 0 {
 		cfg.ReachTimeout = protocol.ReachabilityTimeout
@@ -204,7 +211,7 @@ func (s *Service) routes() {
 		Known: s.KnownOrigin,
 		Limit: func(r *http.Request) bool { return s.remember.Allow(limitKey(s.clientIP(r))) },
 	})
-	for _, p := range []string{"GET /{$}", "GET /naar-je-server", "GET /k/{code}", "GET /onthoud", "GET /static/{file}"} {
+	for _, p := range web.Patterns {
 		mux.Handle(p, pages)
 	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -413,18 +420,19 @@ func (s *Service) handleAddress(w http.ResponseWriter, r *http.Request, srv stor
 
 func (s *Service) lanHostname(id string) string { return "lan." + s.hostname(id) }
 
-// setCustomURL stores the (normalized) custom URL and then removes both A
+// setCustomURL checks the (normalized) custom URL (verifyCustom; the answer
+// does not depend on the result), stores it and then removes both A
 // records, which would otherwise keep pointing at the old address. The
 // database goes first so the stored LAN IP never claims a record that is
 // gone; the deletes run every time, so a retry after a DNS failure still
 // removes a leftover record.
 func (s *Service) setCustomURL(w http.ResponseWriter, r *http.Request, id, u string) {
-	_, unlock, ok := s.lockServer(w, r, id)
+	cur, unlock, ok := s.lockServer(w, r, id)
 	if !ok {
 		return
 	}
 	defer unlock()
-	if err := s.st.SetAddress(r.Context(), id, store.Address{CustomURL: u}); errors.Is(err, store.ErrBlocked) {
+	if err := s.st.SetAddress(r.Context(), id, s.verifyCustom(r.Context(), cur, u)); errors.Is(err, store.ErrBlocked) {
 		serverBlocked(w)
 		return
 	} else if err != nil {

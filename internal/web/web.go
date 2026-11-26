@@ -63,6 +63,13 @@ type data struct {
 	Code         string // pair page: the normalized code
 	Code1, Code2 string // the code in two groups of three
 	Server, Back string // remember pass
+	GoBack       bool   // error page: offer the "Terug" button
+}
+
+// Patterns are the routes Handler answers, for mounting it in a larger mux.
+var Patterns = []string{
+	"GET /{$}", "GET /naar-je-server", "GET /naar-je-server/{$}", "GET /k/{$}", "GET /k/{code}",
+	"GET /onthoud", "GET /static/{file}",
 }
 
 // Handler returns the pages.
@@ -75,11 +82,19 @@ func Handler(cfg Config) http.Handler {
 		t := lang(r)
 		render(w, http.StatusOK, "entry", data{T: t, Page: "entry", Title: t.EntryTitle})
 	})
+	mux.HandleFunc("GET /naar-je-server/{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/naar-je-server", http.StatusMovedPermanently)
+	})
+	badCode := func(w http.ResponseWriter, r *http.Request) {
+		t := lang(r)
+		render(w, http.StatusNotFound, "error", data{T: t, Page: "error", Title: t.BadCodeTitle, Message: t.BadCode})
+	}
+	mux.HandleFunc("GET /k/{$}", badCode)
 	mux.HandleFunc("GET /k/{code}", func(w http.ResponseWriter, r *http.Request) {
 		t := lang(r)
 		code, ok := protocol.NormalizeCode(r.PathValue("code"))
 		if !ok {
-			render(w, http.StatusNotFound, "error", data{T: t, Page: "error", Title: t.BadCodeTitle, Message: t.BadCode})
+			badCode(w, r)
 			return
 		}
 		render(w, http.StatusOK, "pair", data{T: t, Page: "pair", Title: t.PairTitle,
@@ -96,7 +111,7 @@ func Handler(cfg Config) http.Handler {
 		if !ok || cfg.Known == nil || !cfg.Known(r.Context(), server) {
 			// No link and no echo: this page must not become a way to send
 			// people to an arbitrary address.
-			render(w, http.StatusBadRequest, "error", data{T: t, Page: "error", Title: t.UnknownTitle, Message: t.Unknown})
+			render(w, http.StatusBadRequest, "error", data{T: t, Page: "error", Title: t.UnknownTitle, Message: t.Unknown, GoBack: true})
 			return
 		}
 		render(w, http.StatusOK, "remember", data{T: t, Page: "remember", Title: t.RememberTitle, Server: server, Back: back})
@@ -191,16 +206,11 @@ func rememberParams(q url.Values) (server, back string, ok bool) {
 	return server, back, true
 }
 
-// normalizeOrigin returns raw as https://host[:port]: lower-case host,
-// without a trailing dot, without :443. It refuses anything that is not
-// https or that has userinfo, a path (other than "/"), a query or a
-// fragment.
+// normalizeOrigin is protocol.NormalizeOrigin, the normalizer KnownOrigin
+// uses too.
 func normalizeOrigin(raw string) (string, bool) {
-	o, err := protocol.NormalizeCustomURL(raw, "")
-	if err != nil {
-		return "", false
-	}
-	return strings.TrimSuffix(o, ":443"), true
+	o, err := protocol.NormalizeOrigin(raw)
+	return o, err == nil
 }
 
 // sameOriginURL checks that raw is an absolute https URL on origin whose path

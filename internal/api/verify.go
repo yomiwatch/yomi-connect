@@ -102,8 +102,16 @@ func (s *Service) checkPublic(ctx context.Context, srv store.Server, ip string, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.ReachTimeout)
 	defer cancel()
-	host := s.hostname(srv.ID)
-	conn, err := s.cfg.DialReach(ctx, "tcp4", netip.AddrPortFrom(addr, uint16(port)).String())
+	return s.checkProof(ctx, srv, netip.AddrPortFrom(addr, uint16(port)), s.hostname(srv.ID))
+}
+
+// checkProof connects to addr over IPv4, requires a certificate valid for
+// host, and has the proof route (Host: host, with the port unless 443) sign
+// a fresh nonce with srv's key. It returns a protocol.PublicCheck* result.
+// ctx bounds the whole check.
+func (s *Service) checkProof(ctx context.Context, srv store.Server, addr netip.AddrPort, host string) string {
+	port := int(addr.Port())
+	conn, err := s.cfg.DialReach(ctx, "tcp4", addr.String())
 	if err != nil {
 		return dialResult(err)
 	}
@@ -149,8 +157,9 @@ func (s *Service) checkPublic(ctx context.Context, srv store.Server, ip string, 
 	return protocol.PublicCheckOK
 }
 
-// RunReverify checks published public addresses again (see ReverifyDue)
-// right away and then every interval, until ctx is done.
+// RunReverify checks published public addresses again (see ReverifyDue),
+// and custom URLs (see CheckCustomDue), right away and then every interval,
+// until ctx is done.
 func (s *Service) RunReverify(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -160,6 +169,9 @@ func (s *Service) RunReverify(ctx context.Context, every time.Duration) {
 			s.cfg.Logger.Error("re-verification failed", "checked", checked, "unpublished", unpublished, "error", err.Error())
 		} else if unpublished > 0 {
 			s.cfg.Logger.Info("re-verification unpublished public addresses", "checked", checked, "unpublished", unpublished)
+		}
+		if n, err := s.CheckCustomDue(ctx); err != nil && ctx.Err() == nil {
+			s.cfg.Logger.Error("check of custom URLs failed", "checked", n, "error", err.Error())
 		}
 		select {
 		case <-ctx.Done():

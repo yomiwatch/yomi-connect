@@ -136,3 +136,23 @@ func TestFormatCode(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestNormalizeOrigin(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://ABC.s.yomi.watch:8098": "https://abc.s.yomi.watch:8098",
+		"https://media.example:443":     "https://media.example",
+		"https://Media.Example.:0443/":  "https://media.example",
+		"https://media.example:8443":    "https://media.example:8443",
+		"https://203.0.113.7:443":       "https://203.0.113.7",
+	} {
+		if got, err := NormalizeOrigin(in); err != nil || got != want {
+			t.Errorf("NormalizeOrigin(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "http://media.example", "https://media.example/x", "https://media.example?x", "https://media.example#x",
+		"https://u@media.example", "//media.example", "javascript:alert(1)", "https://localhost"} {
+		if got, err := NormalizeOrigin(in); err == nil {
+			t.Errorf("NormalizeOrigin(%q) = %q, want an error", in, got)
+		}
+	}
+}
