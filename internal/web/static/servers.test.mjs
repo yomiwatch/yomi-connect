@@ -17,11 +17,11 @@ test("adds a new server first", () => {
 test("moves a known server to the front and keeps its name", () => {
   const list = [
     { url: "https://a.example", name: "X", lastUsed: 1 },
-    { url: "https://b.example", name: "Thuis", lastUsed: 1 },
+    { url: "https://b.example", name: "Home", lastUsed: 1 },
   ];
   const r = addServer(list, { url: "https://b.example", name: "" }, 5);
   assert.equal(r[0].url, "https://b.example");
-  assert.equal(r[0].name, "Thuis");
+  assert.equal(r[0].name, "Home");
   assert.equal(r[0].lastUsed, 5);
   assert.equal(r.length, 2);
   assert.equal(addServer(list, { url: "https://b.example", name: "Nieuw" }, 6)[0].name, "Nieuw");
@@ -63,7 +63,7 @@ test("builds the targets", () => {
 });
 
 test("reads the name from the fragment", () => {
-  assert.equal(nameFromHash("#name=Thuis%20bij%20Jansen"), "Thuis bij Jansen");
+  assert.equal(nameFromHash("#name=Home%20at%20Jansen"), "Home at Jansen");
   assert.equal(nameFromHash("#x=1"), "");
   assert.equal(nameFromHash(""), "");
   assert.equal(nameFromHash("#name=" + "a".repeat(100)).length, 64);
@@ -83,12 +83,12 @@ test("drops stored entries whose url is not a normalized address", () => {
 });
 
 test("only the first row says last used, after its address (C11)", () => {
-  const a = { url: "https://a.example:8098", name: "Thuis", lastUsed: 5 };
-  const b = { url: "https://b.example", name: "Oma", lastUsed: 4 };
+  const a = { url: "https://a.example:8098", name: "Home", lastUsed: 5 };
+  const b = { url: "https://b.example", name: "Grandma", lastUsed: 4 };
   const c = { url: "https://c.example", name: "", lastUsed: 3 };
-  assert.deepEqual(serverRow(a, 0, "laatst gebruikt"), { name: "Thuis", detail: "a.example:8098 · laatst gebruikt" });
-  assert.deepEqual(serverRow(b, 1, "laatst gebruikt"), { name: "Oma", detail: "b.example" });
+  assert.deepEqual(serverRow(a, 0, "last used"), { name: "Home", detail: "a.example:8098 · last used" });
+  assert.deepEqual(serverRow(b, 1, "last used"), { name: "Grandma", detail: "b.example" });
   assert.deepEqual(serverRow(c, 2, "last used"), { name: "c.example", detail: "" });
   assert.deepEqual(serverRow(c, 0, "last used"), { name: "c.example", detail: "last used" });
-  assert.deepEqual(serverRow(a, 0, ""), { name: "Thuis", detail: "a.example:8098" });
+  assert.deepEqual(serverRow(a, 0, ""), { name: "Home", detail: "a.example:8098" });
 });
