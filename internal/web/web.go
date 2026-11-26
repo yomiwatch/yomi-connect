@@ -1,10 +1,10 @@
 // Package web serves Yomi Connect's pages: /k/<code> (the page a TV's QR
-// code opens), /naar-je-server (the entry page that leads to your own
-// server) and /onthoud (the pass that remembers a server in this browser).
+// code opens), /go (the entry page that leads to your own
+// server) and /remember (the pass that remembers a server in this browser).
 //
 // The pages store nothing on the server: the list of servers lives in the
 // browser (see static/servers.js). Connect only ever sees a server's address;
-// its name travels in the URL fragment of /onthoud, which browsers never
+// its name travels in the URL fragment of /remember, which browsers never
 // send.
 package web
 
@@ -29,7 +29,7 @@ type Config struct {
 	// Known reports whether origin (normalized https://host[:port], no :443)
 	// is the web address of a registered, unblocked server.
 	Known func(ctx context.Context, origin string) bool
-	// Limit reports whether a /onthoud request may proceed; false answers
+	// Limit reports whether a /remember request may proceed; false answers
 	// with the 429 page.
 	Limit func(r *http.Request) bool
 }
@@ -68,22 +68,22 @@ type data struct {
 
 // Patterns are the routes Handler answers, for mounting it in a larger mux.
 var Patterns = []string{
-	"GET /{$}", "GET /naar-je-server", "GET /naar-je-server/{$}", "GET /k/{$}", "GET /k/{code}",
-	"GET /onthoud", "GET /static/{file}",
+	"GET /{$}", "GET /go", "GET /go/{$}", "GET /k/{$}", "GET /k/{code}",
+	"GET /remember", "GET /static/{file}",
 }
 
 // Handler returns the pages.
 func Handler(cfg Config) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/naar-je-server", http.StatusFound)
+		http.Redirect(w, r, "/go", http.StatusFound)
 	})
-	mux.HandleFunc("GET /naar-je-server", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /go", func(w http.ResponseWriter, r *http.Request) {
 		t := lang(r)
 		render(w, http.StatusOK, "entry", data{T: t, Page: "entry", Title: t.EntryTitle})
 	})
-	mux.HandleFunc("GET /naar-je-server/{$}", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/naar-je-server", http.StatusMovedPermanently)
+	mux.HandleFunc("GET /go/{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/go", http.StatusMovedPermanently)
 	})
 	badCode := func(w http.ResponseWriter, r *http.Request) {
 		t := lang(r)
@@ -100,7 +100,7 @@ func Handler(cfg Config) http.Handler {
 		render(w, http.StatusOK, "pair", data{T: t, Page: "pair", Title: t.PairTitle,
 			Code: code, Code1: code[:3], Code2: code[3:]})
 	})
-	mux.HandleFunc("GET /onthoud", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /remember", func(w http.ResponseWriter, r *http.Request) {
 		t := lang(r)
 		if cfg.Limit != nil && !cfg.Limit(r) {
 			w.Header().Set("Retry-After", "60")
@@ -187,19 +187,19 @@ func lang(r *http.Request) messages {
 	return best
 }
 
-// rememberParams reads exactly one server and one terug parameter (nothing
-// else) and checks them: server must be an https origin, terug an absolute
+// rememberParams reads exactly one server and one back parameter (nothing
+// else) and checks them: server must be an https origin, back an absolute
 // https URL on that same origin with a path. It returns the normalized
-// origin and the rebuilt terug URL.
+// origin and the rebuilt back URL.
 func rememberParams(q url.Values) (server, back string, ok bool) {
-	if len(q["server"]) != 1 || len(q["terug"]) != 1 {
+	if len(q["server"]) != 1 || len(q["back"]) != 1 {
 		return "", "", false
 	}
 	server, ok = normalizeOrigin(q.Get("server"))
 	if !ok {
 		return "", "", false
 	}
-	back, ok = sameOriginURL(q.Get("terug"), server)
+	back, ok = sameOriginURL(q.Get("back"), server)
 	if !ok {
 		return "", "", false
 	}

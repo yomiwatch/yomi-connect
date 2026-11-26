@@ -85,7 +85,7 @@ const (
 	configPerServer, configPer64                 = 30, 60     // per hour
 	signedPer64                                  = 600        // signed requests, per minute
 	reachPerServer, reachGlobal                  = 10, 1000   // reachability checks, per hour
-	rememberPer64                                = 60         // GET /onthoud, per minute
+	rememberPer64                                = 60         // GET /remember, per minute
 
 	// newServerAge is how long a server counts as new for the global pools
 	// of failed claims.
@@ -117,7 +117,7 @@ type Service struct {
 	signedIP                          *ratelimit.Limiter
 	reach, reachAll                   *ratelimit.Limiter
 	verify, verifyAll                 *ratelimit.Limiter // checks of public addresses
-	remember                          *ratelimit.Limiter // GET /onthoud
+	remember                          *ratelimit.Limiter // GET /remember
 }
 
 // New returns the API.
@@ -205,7 +205,7 @@ func (s *Service) routes() {
 	})
 	mux.HandleFunc("POST /v1/pair/claim", s.signed(false, s.handleClaim))
 	mux.HandleFunc("GET /v1/config", s.signed(false, s.handleConfig))
-	// The pages (see package web). /onthoud is limited per IP (IPv6 per /64)
+	// The pages (see package web). /remember is limited per IP (IPv6 per /64)
 	// because every request may look up the database.
 	pages := web.Handler(web.Config{
 		Known: s.KnownOrigin,

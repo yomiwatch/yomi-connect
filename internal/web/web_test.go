@@ -90,14 +90,14 @@ func meta(body, name string) (string, bool) {
 func TestRootRedirectsToEntry(t *testing.T) {
 	h, _ := newHandler(nil, true)
 	resp, _ := get(t, h, "/", "")
-	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/naar-je-server" {
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/go" {
 		t.Fatalf("got %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 }
 
 func TestEntryPage(t *testing.T) {
 	h, _ := newHandler(nil, true)
-	resp, body := get(t, h, "/naar-je-server", "nl")
+	resp, body := get(t, h, "/go", "nl")
 	if resp.StatusCode != 200 {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -200,9 +200,9 @@ func remember(server, back string) string {
 		q.Set("server", server)
 	}
 	if back != "" {
-		q.Set("terug", back)
+		q.Set("back", back)
 	}
-	return "/onthoud?" + q.Encode()
+	return "/remember?" + q.Encode()
 }
 
 func TestRememberAccepts(t *testing.T) {
@@ -247,7 +247,7 @@ func TestRememberAccepts(t *testing.T) {
 			t.Errorf("English remember page: %s", body)
 		}
 	}
-	// The query of terug survives, escaped for HTML.
+	// The query of back survives, escaped for HTML.
 	_, body = get(t, h, remember("https://media.example", "https://media.example/x?y=1&z=2"), "en")
 	if b, _ := meta(body, "yomi-back"); b != "https://media.example/x?y=1&amp;z=2" {
 		t.Errorf("yomi-back with query %q", b)
@@ -296,14 +296,14 @@ func TestRememberRefuses(t *testing.T) {
 			t.Errorf("%q %q: body %s", c.server, c.back, body)
 		}
 		if c.back != "" && strings.Contains(body, c.back) {
-			t.Errorf("%q %q: terug in the body", c.server, c.back)
+			t.Errorf("%q %q: back in the body", c.server, c.back)
 		}
 		if strings.Contains(body, "evil") || strings.Contains(body, "yomi-back") || strings.Contains(body, "abc.s.yomi.watch") {
 			t.Errorf("%q %q: body echoes the request: %s", c.server, c.back, body)
 		}
 	}
 	// A repeated parameter is refused rather than guessed at.
-	resp, _ := get(t, h, "/onthoud?server="+good+"&server=https://evil.example&terug="+good+"/x", "nl")
+	resp, _ := get(t, h, "/remember?server="+good+"&server=https://evil.example&back="+good+"/x", "nl")
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("repeated server: %d", resp.StatusCode)
 	}
@@ -322,7 +322,7 @@ func TestRememberLimited(t *testing.T) {
 	if len(*asked) != 0 {
 		t.Errorf("Known consulted while limited: %q", *asked)
 	}
-	// Only /onthoud is limited.
+	// Only /remember is limited.
 	if resp, _ := get(t, h, "/k/K7MQ2F", "nl"); resp.StatusCode != 200 {
 		t.Errorf("pair page limited: %d", resp.StatusCode)
 	}
@@ -377,12 +377,12 @@ func TestTrailingSlashPaths(t *testing.T) {
 		t.Errorf("/k/: %d %s", resp.StatusCode, body)
 	}
 	pageHeaders(t, resp)
-	resp, _ = get(t, h, "/naar-je-server/", "nl")
-	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "/naar-je-server" {
-		t.Errorf("/naar-je-server/: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	resp, _ = get(t, h, "/go/", "nl")
+	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "/go" {
+		t.Errorf("/go/: %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 	// Every route the handler answers is in Patterns, for mounting.
-	for _, p := range []string{"GET /{$}", "GET /naar-je-server", "GET /naar-je-server/{$}", "GET /k/{$}", "GET /k/{code}", "GET /onthoud", "GET /static/{file}"} {
+	for _, p := range []string{"GET /{$}", "GET /go", "GET /go/{$}", "GET /k/{$}", "GET /k/{code}", "GET /remember", "GET /static/{file}"} {
 		found := false
 		for _, q := range web.Patterns {
 			found = found || q == p
@@ -393,7 +393,7 @@ func TestTrailingSlashPaths(t *testing.T) {
 	}
 }
 
-// The refusal of /onthoud offers a way back: a button the script shows
+// The refusal of /remember offers a way back: a button the script shows
 // (hidden without script, which cannot go back without one).
 func TestRememberRefusalHasBackButton(t *testing.T) {
 	h, _ := newHandler(nil, true)

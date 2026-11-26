@@ -60,10 +60,10 @@ export function signInTarget(server) {
   return `${server}/inloggen`;
 }
 
-/** The name from a fragment "#naam=…" (decoded, trimmed, at most 64 characters), else "". */
+/** The name from a fragment "#name=…" (decoded, trimmed, at most 64 characters), else "". */
 export function nameFromHash(hash) {
   try {
-    const v = new URLSearchParams(String(hash || "").replace(/^#/, "")).get("naam");
+    const v = new URLSearchParams(String(hash || "").replace(/^#/, "")).get("name");
     return v ? Array.from(v.trim()).slice(0, 64).join("") : "";
   } catch {
     return "";

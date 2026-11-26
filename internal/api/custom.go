@@ -15,7 +15,7 @@ import (
 
 // Verifying a custom URL. Any registered server can name any https URL as
 // its custom URL, so the URL only counts as the server's web address for
-// the pages (KnownOrigin, the /onthoud remember pass) once Connect has seen
+// the pages (KnownOrigin, the /remember remember pass) once Connect has seen
 // this Yomi server answer there: it resolves the host to a public IPv4
 // address, connects on the URL's port, requires a certificate valid for the
 // host, and has the proof route on the URL sign a fresh nonce with the key

@@ -76,12 +76,12 @@ func TestPagesMounted(t *testing.T) {
 	e := newEnv(t)
 	for path, want := range map[string]int{
 		"/":                302,
-		"/naar-je-server":  200,
+		"/go":              200,
 		"/k/K7MQ2F":        200,
-		"/onthoud":         400,
+		"/remember":        400,
 		"/static/yomi.css": 200,
 		"/k/":              404,
-		"/naar-je-server/": 301,
+		"/go/":             301,
 		"/nope":            404,
 	} {
 		resp, err := noRedirect.Get(e.srv.URL + path)
@@ -92,7 +92,7 @@ func TestPagesMounted(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Errorf("GET %s = %d, want %d", path, resp.StatusCode, want)
 		}
-		if ct := resp.Header.Get("Content-Type"); path != "/nope" && path != "/" && path != "/naar-je-server/" && path != "/static/yomi.css" && ct != "text/html; charset=utf-8" {
+		if ct := resp.Header.Get("Content-Type"); path != "/nope" && path != "/" && path != "/go/" && path != "/static/yomi.css" && ct != "text/html; charset=utf-8" {
 			t.Errorf("GET %s Content-Type %q", path, ct)
 		}
 		if path == "/nope" && resp.Header.Get("Content-Type") != "application/json" {
@@ -101,12 +101,12 @@ func TestPagesMounted(t *testing.T) {
 	}
 }
 
-// /onthoud allows 60 requests per minute per IP.
+// /remember allows 60 requests per minute per IP.
 func TestRememberRateLimit(t *testing.T) {
 	e := newEnv(t)
 	id := e.storedServer(t, store.Address{LANIP: "192.168.2.6", Port: 8098})
 	origin := "https://" + id + "." + zone + ":8098"
-	path := "/onthoud?server=" + origin + "&terug=" + origin + "/profielen"
+	path := "/remember?server=" + origin + "&back=" + origin + "/profielen"
 	for i := range 61 {
 		resp, err := noRedirect.Get(e.srv.URL + path)
 		if err != nil {

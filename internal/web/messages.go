@@ -12,10 +12,10 @@ type messages struct {
 	HintBefore, HintStrong, HintAfter                   string
 	PairFooter                                          string
 
-	// Entry page (/naar-je-server).
+	// Entry page (/go).
 	EntryTitle, EntryLead, EntryUsed, EntryAddress, EntryAddressHint, EntryFooter string
 
-	// Remember pass (/onthoud).
+	// Remember pass (/remember).
 	RememberTitle string
 
 	// Error pages.

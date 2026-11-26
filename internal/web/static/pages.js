@@ -4,7 +4,7 @@ import {
   loadServers, addServer, normalizeAddress, pairTarget, signInTarget, nameFromHash, serverRow,
 } from "./servers.js";
 
-// The "Terug" button (#go-back) of the /onthoud refusal page is hidden in
+// The "Terug" button (#go-back) of the /remember refusal page is hidden in
 // the HTML (without script it could not go back) and is shown here when
 // there is a page to go back to.
 const back = document.getElementById("go-back");

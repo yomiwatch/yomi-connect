@@ -61,10 +61,10 @@ test("builds the targets", () => {
 });
 
 test("reads the name from the fragment", () => {
-  assert.equal(nameFromHash("#naam=Thuis%20bij%20Jansen"), "Thuis bij Jansen");
+  assert.equal(nameFromHash("#name=Thuis%20bij%20Jansen"), "Thuis bij Jansen");
   assert.equal(nameFromHash("#x=1"), "");
   assert.equal(nameFromHash(""), "");
-  assert.equal(nameFromHash("#naam=" + "a".repeat(100)).length, 64);
+  assert.equal(nameFromHash("#name=" + "a".repeat(100)).length, 64);
 });
 
 test("drops stored entries whose url is not a normalized address", () => {
