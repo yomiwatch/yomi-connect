@@ -241,13 +241,15 @@ Everything lives in `deploy/`:
 | File | Purpose |
 |---|---|
 | `setup-vps.sh` + `vps.env.example` | One-time (and re-runnable) server setup |
+| `remote-setup.sh` | Runs either setup on its VPS from this checkout: checks the config, copies the files afresh, runs the setup over `ssh -t` |
+| `setup-secondary.sh` + `secondary.env.example` | Optional second name server of your own (NSD), see [Secondary DNS](#3-secondary-dns-optional-recommended) |
 | `activate.sh` | Installed as `/usr/local/sbin/yomi-connect-activate`: verifies the checksum and release signature, installs and activates a release; rolls back if `/healthz` fails |
 | `backup.sh`, `watchdog.sh` | Daily database backup; restart a service that stops answering |
 | `deploy.sh` | Manual deploy from a Mac (emergencies) |
 | `tv-activate.sh` | Installed (with `TV_APP_HOST`) as `/usr/local/sbin/yomi-tv-activate`: verifies a signed TV app release, installs and activates it; switches back if Caddy does not serve it, see [TV app](#tv-app-optional) |
 | `deploy-tv.sh` | Manual TV app deploy from a Mac (emergencies; normal TV releases come from the yomi-tv repository), `--list` and `--switch` (rollback) |
 | `files/` | systemd units and timers, Caddyfile and PowerDNS templates, sshd/fail2ban/unattended-upgrades config |
-| `test/` | Script tests (`deploy/test/run.sh`; uses Docker on macOS, runs in CI). Optional, with Docker: `smoke_container.sh` (setup in Debian 12/13 containers, PowerDNS DNS/API/TSIG checks, signed TV app releases through `deploy-tv`'s sudo rule and a real Caddy) and `e2e_systemd.sh` (full setup with systemd, deploys over SSH, rollback, watchdog, backup) |
+| `test/` | Script tests (`deploy/test/run.sh`; uses Docker on macOS, runs in CI). Optional, with Docker: `smoke_container.sh` (setup in Debian 12/13 containers, PowerDNS DNS/API/TSIG checks, signed TV app releases through `deploy-tv`'s sudo rule and a real Caddy), `smoke_secondary.sh` (primary and secondary in one container: TSIG transfer, NOTIFY, no transfers from the secondary, a wrong key refused) and `e2e_systemd.sh` (full setup with systemd, deploys over SSH, rollback, watchdog, backup) |
 
 The `Dockerfile` in the repository root is for local use only.
 
@@ -276,19 +278,19 @@ $EDITOR deploy/vps.env
 
 Set at least the admin user and key, `VPS_IPV4` (and `VPS_IPV6`), `DEPLOY_PUBKEYS` (both deploy `.pub` files, one per line; the older single `DEPLOY_SSH_KEY` still works and is added to them), `RELEASE_SIGNING_PUBKEYS` (both release `.pub` files, one per line; required), `BACKUP_AGE_RECIPIENTS` (the `age1...` public key) and the secondaries. `DNS_RATELIMIT_QPS` (default 50) sets the per-source query limit on port 53. `TV_APP_HOST` (e.g. `tv-app.yomi.watch`; empty: none) adds the [TV app](#tv-app-optional) site and then requires `TV_DEPLOY_PUBKEYS` and `TV_RELEASE_SIGNING_PUBKEYS`.
 
-Copy `deploy/` to the fresh VPS and run the setup as root, with `-t` so it can ask questions:
+`deploy/remote-setup.sh` does the rest from this checkout: it checks `deploy/vps.env` here, copies `deploy/` (without the tests and other `*.env` files) into a fresh `~/yomi-connect-deploy` on the VPS, replacing the old copy only once the new one is complete, and runs the setup there over `ssh -t`, so it can ask questions. The host and user come from `VPS_IPV4` and `ADMIN_USER`. The first run on a fresh VPS goes as root:
 
 ```sh
-scp -r deploy root@203.0.113.10:yomi-connect-deploy
-ssh -t root@203.0.113.10 bash yomi-connect-deploy/setup-vps.sh
+deploy/remote-setup.sh --user root
 ```
 
-After the first run root can no longer log in over SSH. Re-run as the admin (after changing `vps.env`, or to finish a skipped step):
+After the first run root can no longer log in over SSH. Every later run (after changing `vps.env` or the scripts, or to finish a skipped step) goes as the admin, with sudo:
 
 ```sh
-scp -r deploy admin@203.0.113.10:yomi-connect-deploy
-ssh -t admin@203.0.113.10 sudo bash yomi-connect-deploy/setup-vps.sh
+deploy/remote-setup.sh
 ```
+
+`--host`, `--port` and `--identity` override the address and SSH settings, `--config` the file, and `--yes` is passed to the setup.
 
 sshd allows 4 authentication attempts (`MaxAuthTries 4`). If your SSH agent holds many keys, log in with `-o IdentitiesOnly=yes -i ~/.ssh/<your key>` (or `IdentitiesOnly yes` in `~/.ssh/config`) so the right key is offered first.
 
@@ -323,6 +325,17 @@ For the domain `yomi.direct`, at its registrar: set its name servers to `ns1.yom
 ### 3. Secondary DNS (optional, recommended)
 
 Any service that does AXFR + NOTIFY with TSIG works (Hurricane Electric, BuddyNS, ClouDNS, a second server of your own). Add `yomi.direct` there as a secondary zone with this VPS as primary and the TSIG key (`TSIG_KEY_NAME`, `TSIG_ALGORITHM`, secret), and put its name servers in `SECONDARY_NS`, its transfer addresses in `SECONDARY_AXFR_IPS` and (if different) its NOTIFY addresses in `SECONDARY_NOTIFY_IPS`. Re-run `setup-vps.sh`.
+
+#### A second name server of your own
+
+`setup-secondary.sh` sets up a fresh Debian 12/13 VPS (best at another provider or in another data centre) as the secondary: NSD from Debian transfers the zone from the primary with the TSIG key, follows its NOTIFYs and answers on the VPS's public addresses. It serves no transfers itself. The admin user, unattended-upgrades (automatic reboots at 05:30, an hour after the primary), fail2ban, ufw (SSH and 53 only, with the DNS rate limit; the primary is exempt), sshd hardening and journal retention are `setup-vps.sh`'s own steps. There is no limit on the zone's size, unlike free secondary services.
+
+1. Name it, e.g. `ns2.yomi.watch`, and give it an A (and AAAA) record in `yomi.watch` at the registrar.
+2. On the primary, in `vps.env`: `SECONDARY_NS=ns2.yomi.watch` and `SECONDARY_AXFR_IPS="<its IPv4> <its IPv6>"` (`SECONDARY_NOTIFY_IPS` empty: the same addresses). Re-run `setup-vps.sh`; the summary prints the TSIG secret (later: `sudo grep TSIG_SECRET /etc/yomi-connect/secrets`).
+3. Copy `deploy/secondary.env.example` to `deploy/secondary.env` (`chmod 600`), fill it in (`PRIMARY_IPS` is the primary's `VPS_IPV4` and `VPS_IPV6`, `TSIG_SECRET` the secret from step 2) and check it: `deploy/setup-secondary.sh --check --config deploy/secondary.env`.
+4. Run it from this checkout, the first time as root: `deploy/remote-setup.sh --secondary --user root`. It copies only what the script needs (never the primary's `vps.env`) into a fresh `~/yomi-secondary` and runs `setup-secondary.sh` there. It waits up to 30 s for the zone and warns if it does not come (the primary does not list this address in `SECONDARY_AXFR_IPS`, or the secrets differ; `journalctl -u nsd`). Later runs go as the admin: `deploy/remote-setup.sh --secondary`.
+5. At the registrar of `yomi.direct`: add `ns2.yomi.watch` to its name servers.
+6. Verify: `dig +norecurse @<secondary> yomi.direct SOA` shows the same serial as the primary.
 
 ### 4. GitHub
 
@@ -450,7 +463,7 @@ For a VPS set up with the first TV app version (`deploy-tv.sh` as the admin with
 
 1. Create the three TV keys above (`yomi-tv-deploy`, `yomi-tv-manual-deploy` with a passphrase, `yomi-tv-release-ci`). Your own signing key stays `~/.ssh/yomi-connect-release`.
 2. Add `TV_DEPLOY_PUBKEYS` and `TV_RELEASE_SIGNING_PUBKEYS` to `deploy/vps.env` (`TV_APP_HOST` is already set) and check it: `deploy/setup-vps.sh --check --config deploy/vps.env`.
-3. Copy `deploy/` and re-run setup as the admin (step 1): `scp -r deploy admin@203.0.113.10:yomi-connect-deploy && ssh -t admin@203.0.113.10 sudo bash yomi-connect-deploy/setup-vps.sh`. `AllowUsers` gains `deploy-tv`, so setup asks again to confirm the admin login in a second terminal before reloading sshd; answer `yes` (otherwise `deploy-tv` cannot log in yet; re-run).
+3. Copy `deploy/` and re-run setup as the admin (step 1): `deploy/remote-setup.sh`. `AllowUsers` gains `deploy-tv`, so setup asks again to confirm the admin login in a second terminal before reloading sshd; answer `yes` (otherwise `deploy-tv` cannot log in yet; re-run).
 4. Check on the VPS: `sudo yomi-tv-activate --list` shows the live release with `*`; `sudo -l -U deploy-tv` shows only `/usr/local/sbin/yomi-tv-activate ""`. Optional cleanup: `sudo rm -f /var/www/yomi-tv/.lock` (the old script's lock file; harmless) and any `/tmp/yomi-tv-deploy.*` left by an aborted old deploy.
 5. First deploy through the new path, from the Mac: `deploy/deploy-tv.sh --host 203.0.113.10 --build` (prompts for the passphrases of the manual deploy key and the signing key, no sudo password). Then `deploy/deploy-tv.sh --host 203.0.113.10 --list`.
 6. GitHub, repository yomi-tv: the environments, secrets, variables and tag ruleset above. Then publish a release (e.g. `v0.1.0`) to deploy from CI.

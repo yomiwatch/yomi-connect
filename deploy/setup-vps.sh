@@ -63,6 +63,10 @@ DNS_PROVIDER=powerdns
 LISTEN_PORT=8080
 
 NO_SYSTEMD="${YOMI_SETUP_NO_SYSTEMD:-0}"
+# The script the messages tell to re-run, and the command for that from a
+# checkout (setup-secondary.sh sets its own).
+SETUP_SCRIPT=setup-vps.sh
+RERUN_COMMAND=deploy/remote-setup.sh
 ASSUME_YES=0
 WROTE=0
 SSH_HARDENED=0
@@ -624,6 +628,13 @@ render_backup_recipients() {
 # exempt; UDP queries and new TCP connections are limited per source address
 # (IPv6: per /64). The hash tables are large so that a spoofed flood cannot
 # fill them (a full table drops packets).
+# dns_ratelimit_exempt: the addresses (IP or CIDR, one per line) that the DNS
+# rate limit skips; here the secondaries. setup-secondary.sh overrides it.
+dns_ratelimit_exempt() {
+	# shellcheck disable=SC2086 # word splitting of the lists is intended
+	printf '%s\n' $SECONDARY_AXFR_IPS $SECONDARY_NOTIFY_IPS $AXFR_ALLOW_UNSIGNED_IPS
+}
+
 render_dns_ratelimit() {
 	local fam=$1 x addr mask=32 name=yomi-dns chain=ufw-before-input tcp_rate
 	# before6.rules names its chains ufw6-*.
@@ -635,8 +646,7 @@ render_dns_ratelimit() {
 	echo ":yomi-dns-limit - [0:0]"
 	echo "-A $chain ! -i lo -p udp --dport 53 -j yomi-dns-limit"
 	echo "-A $chain ! -i lo -p tcp --dport 53 --syn -j yomi-dns-limit"
-	# shellcheck disable=SC2086 # word splitting of the lists is intended
-	for x in $(printf '%s\n' $SECONDARY_AXFR_IPS $SECONDARY_NOTIFY_IPS $AXFR_ALLOW_UNSIGNED_IPS | sort -u); do
+	for x in $(dns_ratelimit_exempt | sort -u); do
 		addr=${x%/*}
 		if { [[ $fam == 4 ]] && is_ipv4 "$addr"; } || { [[ $fam == 6 ]] && is_ipv6 "$addr"; }; then
 			echo "-A yomi-dns-limit -s $x -j RETURN"
@@ -796,7 +806,7 @@ load_secrets() {
 # Steps
 
 preflight() {
-	[[ $(id -u) == 0 ]] || die "run as root: the first time 'ssh -t root@<ip> bash yomi-connect-deploy/setup-vps.sh', after SSH hardening as the admin: 'ssh -t <admin>@<ip> sudo bash yomi-connect-deploy/setup-vps.sh'"
+	[[ $(id -u) == 0 ]] || die "run as root: the first time 'ssh -t root@<ip> bash yomi-connect-deploy/$SETUP_SCRIPT', after SSH hardening as the admin: 'ssh -t <admin>@<ip> sudo bash yomi-connect-deploy/$SETUP_SCRIPT'"
 	[[ -r /etc/os-release ]] || die "/etc/os-release missing: this is not Debian"
 	local id version codename
 	# shellcheck source=/dev/null
@@ -1032,26 +1042,33 @@ detect_ssh_ports() {
 	SSH_PORTS=${SSH_PORTS% }
 }
 
+# firewall_rules: the ports opened besides SSH, one "<port[/proto]> <comment>"
+# per line. setup-secondary.sh overrides it.
+firewall_rules() {
+	printf '%s\n' '53 DNS (PowerDNS)' '80/tcp HTTP (Caddy, ACME)' '443/tcp HTTPS (Caddy)' '443/udp HTTP/3 (Caddy)'
+}
+
 setup_firewall() {
 	step "Firewall (ufw)"
 	detect_ssh_ports
+	local rules
+	rules=$(firewall_rules | awk '{print $1}' | paste -sd ' ' -)
 	if [[ $NO_SYSTEMD == 1 ]]; then
-		info "(test mode, skipped) ufw: allow ${SSH_PORTS// /,}/tcp 53 80/tcp 443"
+		info "(test mode, skipped) ufw: allow ${SSH_PORTS// /,}/tcp $rules"
 		local backups
 		backups=$(mktemp -d)
 		write_dns_ratelimit "$backups"
 		rm -rf "$backups"
 		return 0
 	fi
-	local p
+	local p comment
 	# SSH first, so enabling the firewall can never cut off this session.
 	for p in $SSH_PORTS; do
 		ufw allow "$p/tcp" comment 'SSH' >/dev/null
 	done
-	ufw allow 53 comment 'DNS (PowerDNS)' >/dev/null
-	ufw allow 80/tcp comment 'HTTP (Caddy, ACME)' >/dev/null
-	ufw allow 443/tcp comment 'HTTPS (Caddy)' >/dev/null
-	ufw allow 443/udp comment 'HTTP/3 (Caddy)' >/dev/null
+	while read -r p comment; do
+		ufw allow "$p" comment "$comment" >/dev/null
+	done < <(firewall_rules)
 	ufw default deny incoming >/dev/null
 	ufw default allow outgoing >/dev/null
 	if [[ -n $VPS_IPV6 ]] && grep -q '^IPV6=no' /etc/default/ufw; then
@@ -1071,7 +1088,7 @@ setup_firewall() {
 		die "ufw rejected the rules (DNS rate limit in /etc/ufw/before*.rules?); restored the previous rules. Set DNS_RATELIMIT_QPS=0 to skip the rate limit"
 	fi
 	rm -rf "$backups"
-	info "allowed: SSH (${SSH_PORTS// /, }/tcp), 53/tcp+udp, 80/tcp, 443/tcp+udp; everything else incoming is denied"
+	info "allowed: SSH (${SSH_PORTS// /, }/tcp), ${rules// /, } (a port without a protocol: tcp+udp); everything else incoming is denied"
 	if [[ $DNS_RATELIMIT_QPS != 0 ]]; then
 		info "DNS rate limit: $DNS_RATELIMIT_QPS queries/s per source (secondaries exempt)"
 	fi
@@ -1141,7 +1158,7 @@ EOF
 			local answer
 			read -r -p "    Did it print OK? Type 'yes' to harden sshd, anything else to skip: " answer
 			if [[ $answer != yes ]]; then
-				warn "sshd NOT hardened; re-run setup-vps.sh once the admin login works"
+				warn "sshd NOT hardened; re-run $SETUP_SCRIPT once the admin login works"
 				return 0
 			fi
 		else
@@ -1552,10 +1569,15 @@ EOF
     Then pair a TV from yomi-server with the "Automatic" address option.
 EOF
 	[[ -n $BACKUP_AGE_RECIPIENTS ]] || { echo; warn_backup_encryption; }
+	print_ssh_status
+}
+
+# How to log in and re-run, or that SSH still has to be hardened.
+print_ssh_status() {
 	if ((SSH_HARDENED)); then
 		printf '\nSSH: root and password logins are off; log in as %s with your key.\n' "$ADMIN_USER"
-		printf 'Re-run later as the admin: scp -r deploy %s@%s:yomi-connect-deploy && ssh -t %s@%s sudo bash yomi-connect-deploy/setup-vps.sh\n' \
-			"$ADMIN_USER" "$VPS_IPV4" "$ADMIN_USER" "$VPS_IPV4"
+		printf 'Re-run later from your checkout (copies the files afresh, then runs this setup as %s):\n' "$ADMIN_USER"
+		printf '  %s\n' "$RERUN_COMMAND"
 	else
 		printf '\nSSH: NOT hardened yet (see the warning above); re-run this script.\n'
 	fi
