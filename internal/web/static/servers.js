@@ -48,11 +48,27 @@ export function normalizeAddress(input) {
   }
   try {
     const u = new URL(s);
-    if (u.protocol !== "https:" || !u.hostname || u.username || u.password) return null;
+    if (u.protocol !== "https:" || !isHost(u.hostname) || u.username || u.password) return null;
     return u.origin; // lower-case host, default port dropped, no path or query
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether h (a URL's hostname) is a DNS name, an IPv4 address or a
+ * bracketed IPv6 address. new URL() alone is not enough: Chrome's parser is
+ * laxer than the standard and makes "not a url!!" the host "not%20a%20url!!".
+ */
+export function isHost(h) {
+  h = String(h ?? "");
+  if (h.startsWith("[")) return /^\[[0-9a-f:.]*:[0-9a-f:.]*\]$/i.test(h);
+  if (h.length > 253) return false;
+  const labels = h.split(".");
+  if (labels.every((l) => /^[0-9]+$/.test(l))) {
+    return labels.length === 4 && labels.every((l) => l === String(Number(l)) && Number(l) <= 255);
+  }
+  return labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(l));
 }
 
 /** `${server}/web/pair?code=${code}` */
