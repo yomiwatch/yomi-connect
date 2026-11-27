@@ -38,26 +38,11 @@ type Config struct {
 // scripts, styles and images, no inline code, no framing.
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
-// staticTypes are the files served under /static/, with their types. Other
-// files in static/ (tests) are not served.
-var staticTypes = map[string]string{
-	"yomi.css":   "text/css; charset=utf-8",
-	"servers.js": "text/javascript; charset=utf-8",
-	"pages.js":   "text/javascript; charset=utf-8",
-	// mark.svg, logo.svg and favicon.svg are copies of yomi-tv/assets/brand
-	// (yomi-mark.svg, yomi-logo.svg, favicon.svg).
-	"mark.svg":    "image/svg+xml",
-	"logo.svg":    "image/svg+xml",
-	"favicon.svg": "image/svg+xml",
-	// icon.png: the app icon (512×512, from yomi-tv/assets/brand/web-icon-512.png),
-	// for the Unraid template, which needs a public image URL.
-	"icon.png": "image/png",
-}
-
 var pages = func() map[string]*template.Template {
 	m := map[string]*template.Template{}
 	for _, name := range []string{"pair", "entry", "remember", "error"} {
-		m[name] = template.Must(template.New(name).ParseFS(files, "templates/layout.html", "templates/"+name+".html"))
+		m[name] = template.Must(template.New(name).Funcs(template.FuncMap{"asset": assetURL}).
+			ParseFS(files, "templates/layout.html", "templates/"+name+".html"))
 	}
 	return m
 }()
@@ -124,23 +109,26 @@ func Handler(cfg Config) http.Handler {
 		render(w, http.StatusOK, "remember", data{T: t, Page: "remember", Title: t.RememberTitle, Server: server, Back: back})
 	})
 	mux.HandleFunc("GET /static/{file}", func(w http.ResponseWriter, r *http.Request) {
+		// The pages use the hashed names: the content behind one never
+		// changes, so browsers keep it for a year. The plain names stay
+		// for links from elsewhere (icon.png in the Unraid template) and
+		// are revalidated after an hour.
 		name := r.PathValue("file")
-		ctype, ok := staticTypes[name]
+		cache := "public, max-age=31536000, immutable"
+		a, ok := assetsByHashed[name]
 		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		b, err := files.ReadFile("static/" + name)
-		if err != nil {
-			http.NotFound(w, r)
-			return
+			if a, ok = assetsByName[name]; !ok {
+				http.NotFound(w, r)
+				return
+			}
+			cache = "public, max-age=3600"
 		}
 		h := w.Header()
-		h.Set("Content-Type", ctype)
-		h.Set("Cache-Control", "public, max-age=3600")
+		h.Set("Content-Type", a.ctype)
+		h.Set("Cache-Control", cache)
 		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Content-Length", strconv.Itoa(len(b)))
-		w.Write(b)
+		h.Set("Content-Length", strconv.Itoa(len(a.body)))
+		w.Write(a.body)
 	})
 	return mux
 }

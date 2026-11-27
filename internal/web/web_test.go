@@ -2,10 +2,13 @@ package web_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -113,12 +116,20 @@ func TestEntryPage(t *testing.T) {
 		`<p id="address-error" class="error" role="alert" hidden>Dit is geen geldig adres.</p>`,
 		"Verder",
 		"Yomi onthoudt alleen in deze browser welke servers je gebruikt. Je wachtwoord vul je in op je eigen server, niet hier.",
-		`href="/static/yomi.css"`, `src="/static/pages.js"`, `type="module"`,
-		`<img class="brand-logo" src="/static/logo.svg" alt="Yomi"`, `<span class="brand-name">Connect</span>`,
-		`<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">`,
+		`type="module"`, `<span class="brand-name">Connect</span>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body lacks %q", want)
+		}
+	}
+	// The static files by their hashed names.
+	for _, want := range []string{
+		`href="/static/yomi\.[0-9a-f]{10}\.css"`, `src="/static/pages\.[0-9a-f]{10}\.js"`,
+		`<img class="brand-logo" src="/static/logo\.[0-9a-f]{10}\.svg" alt="Yomi"`,
+		`<link rel="icon" href="/static/favicon\.[0-9a-f]{10}\.svg" type="image/svg\+xml">`,
+	} {
+		if !regexp.MustCompile(want).MatchString(body) {
+			t.Errorf("body lacks %s", want)
 		}
 	}
 }
@@ -402,7 +413,7 @@ func TestStaticFiles(t *testing.T) {
 			t.Errorf("%s: headers %v", file, resp.Header)
 		}
 	}
-	for _, file := range []string{"nope.js", "servers.test.mjs", "..%2Fweb.go", "web.go"} {
+	for _, file := range []string{"nope.js", "servers.test.mjs", "..%2Fweb.go", "web.go", "yomi.0000000000.css", "pages.js.map"} {
 		if resp, _ := get(t, h, "/static/"+file, ""); resp.StatusCode != http.StatusNotFound {
 			t.Errorf("%s: status %d", file, resp.StatusCode)
 		}
@@ -458,5 +469,68 @@ func TestPagesScriptWiresBackButton(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("pages.js lacks %q", want)
 		}
+	}
+}
+
+// hashedURL matches a static file's URL with the content hash in its name.
+var hashedURL = regexp.MustCompile(`/static/([a-z]+)\.([0-9a-f]{10})\.([a-z]+)`)
+
+// The pages link the static files by hashed names: cached for a year, the
+// same bytes as the plain name, the hash taken from those bytes.
+func TestStaticFilesHashed(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	_, page := get(t, h, "/go", "nl")
+	urls := hashedURL.FindAllStringSubmatch(page, -1)
+	if len(urls) != 4 { // favicon, stylesheet, script, logo
+		t.Fatalf("hashed URLs in the page: %q", urls)
+	}
+	for _, m := range urls {
+		resp, body := get(t, h, m[0], "")
+		if resp.StatusCode != 200 || resp.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+			t.Errorf("%s: %d %v", m[0], resp.StatusCode, resp.Header)
+			continue
+		}
+		plainResp, plain := get(t, h, "/static/"+m[1]+"."+m[3], "")
+		if body != plain || resp.Header.Get("Content-Type") != plainResp.Header.Get("Content-Type") {
+			t.Errorf("%s differs from /static/%s.%s", m[0], m[1], m[3])
+		}
+		if sum := sha256.Sum256([]byte(body)); hex.EncodeToString(sum[:])[:10] != m[2] {
+			t.Errorf("%s: the hash is not of the content", m[0])
+		}
+	}
+}
+
+// CSS, JS and SVG are served minified; pages.js imports servers.js by its
+// hashed name, so an old cached script never runs with a new one.
+func TestStaticFilesMinified(t *testing.T) {
+	h, _ := newHandler(nil, true)
+	for _, file := range []string{"yomi.css", "servers.js", "pages.js", "logo.svg", "mark.svg", "favicon.svg"} {
+		src, err := os.ReadFile("static/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, body := get(t, h, "/static/"+file, "")
+		if len(body) == 0 || len(body) >= len(src) {
+			t.Errorf("%s: %d bytes served, %d in the source", file, len(body), len(src))
+		}
+	}
+	_, css := get(t, h, "/static/yomi.css", "")
+	if strings.Contains(css, "/*") || strings.Contains(css, "\n") {
+		t.Errorf("yomi.css keeps comments or line breaks")
+	}
+	_, pages := get(t, h, "/static/pages.js", "")
+	m := regexp.MustCompile(`"\./(servers\.[0-9a-f]{10}\.js)"`).FindStringSubmatch(pages)
+	if m == nil || strings.Contains(pages, "./servers.js") {
+		t.Fatalf("pages.js does not import the hashed servers.js: %s", pages)
+	}
+	resp, servers := get(t, h, "/static/"+m[1], "")
+	_, plain := get(t, h, "/static/servers.js", "")
+	if resp.StatusCode != 200 || servers != plain {
+		t.Errorf("the imported /static/%s: %d", m[1], resp.StatusCode)
+	}
+	// The PNG is served as it is.
+	src, _ := os.ReadFile("static/icon.png")
+	if _, png := get(t, h, "/static/icon.png", ""); png != string(src) {
+		t.Error("icon.png changed")
 	}
 }
