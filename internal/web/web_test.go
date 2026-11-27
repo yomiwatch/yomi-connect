@@ -386,6 +386,7 @@ func TestStaticFiles(t *testing.T) {
 		"pages.js":   "text/javascript; charset=utf-8",
 		"servers.js": "text/javascript; charset=utf-8",
 		"mark.svg":   "image/svg+xml",
+		"icon.png":   "image/png",
 	} {
 		resp, _ := get(t, h, "/static/"+file, "")
 		if resp.StatusCode != 200 {

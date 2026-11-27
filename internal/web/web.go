@@ -45,6 +45,9 @@ var staticTypes = map[string]string{
 	"servers.js": "text/javascript; charset=utf-8",
 	"pages.js":   "text/javascript; charset=utf-8",
 	"mark.svg":   "image/svg+xml",
+	// icon.png: the app icon (512×512, from yomi-tv/assets/brand/web-icon-512.png),
+	// for the Unraid template, which needs a public image URL.
+	"icon.png": "image/png",
 }
 
 var pages = func() map[string]*template.Template {
