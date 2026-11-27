@@ -85,37 +85,46 @@ func TestSweepAmortized(t *testing.T) {
 	}
 }
 
-func TestMaxKeysFailsClosed(t *testing.T) {
+func TestMaxKeysEvicts(t *testing.T) {
 	clk := &fakeClock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
 	l := New(2, time.Hour, clk.now)
 	l.MaxKeys = 2
-	if !l.Allow("a") || !l.Allow("b") {
-		t.Fatal("first two keys refused")
+	if !l.Allow("a") || !l.Allow("b") || !l.Allow("a") {
+		t.Fatal("first requests refused")
 	}
-	// Full: a new key is refused and counts as exhausted ...
-	if l.Allow("c") {
-		t.Fatal("new key allowed while full")
+	// Full: an untracked key is not exhausted, and a new key gets in by
+	// evicting one of the tracked keys (fail open).
+	if l.Exhausted("c") {
+		t.Fatal("untracked key exhausted while full")
 	}
-	if !l.Exhausted("c") {
-		t.Fatal("new key not exhausted while full")
+	if !l.Allow("c") {
+		t.Fatal("new key refused while full")
 	}
 	if len(l.windows) != 2 {
-		t.Fatalf("windows = %d", len(l.windows))
+		t.Fatalf("windows = %d, expected 2", len(l.windows))
 	}
-	// ... while tracked keys keep their own budget.
-	if !l.Allow("a") || l.Allow("a") {
-		t.Fatal("tracked key: wrong budget")
+	if _, ok := l.windows["c"]; !ok {
+		t.Fatal("new key not tracked")
 	}
-	if l.Exhausted("b") {
-		t.Fatal("tracked key b exhausted")
+	// The new key has its own budget.
+	if !l.Allow("c") || l.Allow("c") {
+		t.Fatal("new key: wrong budget")
 	}
-	// Once the windows end they are swept and new keys fit again.
-	clk.t = clk.t.Add(time.Hour + time.Second)
-	if !l.Allow("c") {
-		t.Fatal("new key refused after windows ended")
+}
+
+// Flooding the table with new keys never locks out a fresh caller.
+func TestFloodDoesNotLockOut(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	l := New(1, time.Hour, clk.now)
+	l.MaxKeys = 100
+	for i := 0; i < 1000; i++ {
+		l.Allow("flood-" + strconv.Itoa(i))
 	}
-	if l.Exhausted("d") {
-		t.Fatal("d exhausted with room to spare")
+	if len(l.windows) > 100 {
+		t.Fatalf("windows = %d, beyond MaxKeys", len(l.windows))
+	}
+	if !l.Allow("tv") {
+		t.Fatal("fresh caller refused after a flood")
 	}
 }
 
@@ -125,7 +134,10 @@ func TestDefaultMaxKeys(t *testing.T) {
 	for i := 0; i < DefaultMaxKeys; i++ {
 		l.windows[strconv.Itoa(i)] = &window{start: clk.t, count: 1}
 	}
-	if l.Allow("new") {
-		t.Fatal("allowed beyond DefaultMaxKeys")
+	if !l.Allow("new") {
+		t.Fatal("new key refused at DefaultMaxKeys")
+	}
+	if len(l.windows) != DefaultMaxKeys {
+		t.Fatalf("windows = %d, expected DefaultMaxKeys", len(l.windows))
 	}
 }

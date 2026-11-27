@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/yomiwatch/yomi-connect/internal/ids"
+	"github.com/yomiwatch/yomi-connect/internal/ratelimit"
 	"github.com/yomiwatch/yomi-connect/internal/store"
 	"github.com/yomiwatch/yomi-connect/protocol"
 )
@@ -84,6 +85,7 @@ func (s *Service) signed(pathID bool, next signedHandler) http.HandlerFunc {
 			serverBlocked(w)
 			return
 		}
+		s.seen(r.Context(), srv, now)
 		if pathID && r.PathValue("id") != srv.ID {
 			writeError(w, http.StatusForbidden, protocol.CodeForbidden, "no access to this server")
 			return
@@ -156,6 +158,18 @@ func prefixKey(addr netip.Addr) string {
 		return netip.PrefixFrom(addr, 48).Masked().String()
 	}
 	return addr.String()
+}
+
+// allowNested counts a request against a narrow key (limitKey) and the
+// wider key it falls in (prefixKey). The wide limit is checked before the
+// narrow key is stored, so a request the /48 refuses adds no /64 key (a
+// flood from many /64s of one /48 cannot fill the narrow limiter), and a
+// /64 that used up its own budget does not use up its /48's.
+func allowNested(narrow *ratelimit.Limiter, narrowKey string, wide *ratelimit.Limiter, wideKey string) bool {
+	if narrow.Exhausted(narrowKey) || !wide.Allow(wideKey) {
+		return false
+	}
+	return narrow.Allow(narrowKey)
 }
 
 func (s *Service) trusted(ip netip.Addr) bool {

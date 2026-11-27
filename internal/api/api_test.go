@@ -1206,6 +1206,18 @@ func TestPairStartPer48Limit(t *testing.T) {
 	}
 }
 
+// A /64 hammering beyond its own budget does not use up its /48's budget,
+// so the other /64s of that /48 can still start pairing.
+func TestPairStartRefused64DoesNotDrain48(t *testing.T) {
+	e := newEnvFull(t, dns.NewMemory(), nil, func(m *pairing.Manager) { m.MaxPerPrefix = 1000 })
+	for i := 0; i < 400; i++ {
+		pairFrom(e, "2001:db8:1:1::1")
+	}
+	if st := pairFrom(e, "2001:db8:1:2::1"); st != 201 {
+		t.Fatalf("other /64 in the /48: %d, expected 201", st)
+	}
+}
+
 func TestPairStartWithoutContentType(t *testing.T) {
 	e := newEnv(t)
 	// The TV app sends a bare POST; no JSON content type is required.
@@ -2134,5 +2146,79 @@ func TestPollOmitsEmptyLANURL(t *testing.T) {
 	b, _ := json.Marshal(protocol.PairPollResponse{ServerURL: "https://x"})
 	if string(b) != `{"serverURL":"https://x"}` {
 		t.Fatalf("%s", b)
+	}
+}
+
+// A server that made no signed request for 90 days loses its DNS records
+// but keeps its registration; its next signed request (whatever it is)
+// writes them again, so it keeps its hostname.
+func TestJanitorParksInactiveServers(t *testing.T) {
+	e := newEnv(t)
+	idle, active := e.register(t), e.register(t)
+	for _, c := range []*client.Client{idle, active} {
+		if err := c.SetAddress(ctx, "192.168.2.6", 8443); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.mem.SetTXT(ctx, "_acme-challenge."+idle.ID+"."+zone, "left-over")
+	e.clock.Add(60 * 24 * time.Hour)
+	if err := active.SetChallenge(ctx, "abc"); err != nil { // seen on day 60
+		t.Fatal(err)
+	}
+	e.clock.Add(31 * 24 * time.Hour)
+
+	parked, failed, err := e.svc.ParkInactive(ctx)
+	if err != nil || parked != 1 || failed != 0 {
+		t.Fatalf("parked %d, failed %d, err %v", parked, failed, err)
+	}
+	if e.mem.A(idle.ID+"."+zone) != "" || e.mem.A("lan."+idle.ID+"."+zone) != "" ||
+		len(e.mem.TXT("_acme-challenge."+idle.ID+"."+zone)) != 0 {
+		t.Fatal("records of the inactive server kept")
+	}
+	if e.mem.A(active.ID+"."+zone) != "192.168.2.6" {
+		t.Fatal("records of the active server removed")
+	}
+	srv, err := e.st.GetServer(ctx, idle.ID)
+	if err != nil || !srv.DNSParked || srv.LANIP != "192.168.2.6" {
+		t.Fatalf("parked row: %+v, %v", srv, err)
+	}
+	// Parking again does nothing.
+	if parked, _, _ := e.svc.ParkInactive(ctx); parked != 0 {
+		t.Fatalf("parked again: %d", parked)
+	}
+
+	// The server comes back: any signed request restores both names.
+	if err := idle.ClearChallenge(ctx, "nothing"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{idle.ID + "." + zone, "lan." + idle.ID + "." + zone} {
+		if got := e.mem.A(name); got != "192.168.2.6" {
+			t.Fatalf("%s = %q after return", name, got)
+		}
+	}
+	srv, _ = e.st.GetServer(ctx, idle.ID)
+	if srv.DNSParked || !srv.LANRecordSet || !srv.LastSeenAt.Equal(e.clock.Now().Truncate(time.Second)) {
+		t.Fatalf("row after return: %+v", srv)
+	}
+	// Seen again, it is not parked for another 90 days.
+	e.clock.Add(89 * 24 * time.Hour)
+	e.svc.ParkInactive(ctx) // parks the other one, idle since day 60
+	if srv, _ := e.st.GetServer(ctx, idle.ID); srv.DNSParked {
+		t.Fatal("parked within 90 days of its return")
+	}
+	if srv, _ := e.st.GetServer(ctx, active.ID); !srv.DNSParked {
+		t.Fatal("server idle for 120 days not parked")
+	}
+}
+
+// Servers without a LAN address (none yet, or a custom URL) have no A
+// records and are never parked.
+func TestJanitorParksOnlyLANServers(t *testing.T) {
+	e := newEnv(t)
+	custom := e.register(t)
+	e.st.SetAddress(ctx, custom.ID, store.Address{CustomURL: "https://media.mydomain.example"})
+	e.clock.Add(100 * 24 * time.Hour)
+	if parked, _, err := e.svc.ParkInactive(ctx); err != nil || parked != 0 {
+		t.Fatalf("parked %d, err %v", parked, err)
 	}
 }

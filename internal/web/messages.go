@@ -17,8 +17,9 @@ type messages struct {
 	// Entry page (/go).
 	EntryTitle, EntryLead, EntryUsed, EntryAddress, EntryAddressHint, EntryFooter string
 
-	// Remember pass (/remember).
-	RememberTitle string
+	// Remember pass (/remember). The question (RememberAsk …) is shown only
+	// for a server this browser does not know yet.
+	RememberTitle, RememberAsk, RememberLead, RememberWarn, RememberYes, RememberNo string
 
 	// Error pages.
 	BadCodeTitle, BadCode, UnknownTitle, Unknown, LimitedTitle, Limited string
@@ -54,6 +55,11 @@ var nl = messages{
 	EntryFooter:      "Yomi onthoudt alleen in deze browser welke servers je gebruikt. Je wachtwoord vul je in op je eigen server, niet hier.",
 
 	RememberTitle: "Even geduld…",
+	RememberAsk:   "Deze server onthouden?",
+	RememberLead:  "Dan staat hij voortaan in je lijst als je een tv koppelt of naar je server gaat.",
+	RememberWarn:  "Kies alleen Onthouden als je net zelf op deze server hebt ingelogd en het adres herkent.",
+	RememberYes:   "Onthouden",
+	RememberNo:    "Niet onthouden",
 
 	BadCodeTitle: "Code onbekend",
 	BadCode:      "Deze code klopt niet. Scan de QR-code op je tv opnieuw.",
@@ -93,6 +99,11 @@ var en = messages{
 	EntryFooter:      "Yomi only remembers, in this browser, which servers you use. You enter your password on your own server, not here.",
 
 	RememberTitle: "One moment…",
+	RememberAsk:   "Remember this server?",
+	RememberLead:  "It will then be in your list when you pair a TV or go to your server.",
+	RememberWarn:  "Only choose Remember if you just signed in to this server yourself and recognize the address.",
+	RememberYes:   "Remember",
+	RememberNo:    "Don't remember",
 
 	BadCodeTitle: "Unknown code",
 	BadCode:      "This code is not right. Scan the QR code on your TV again.",

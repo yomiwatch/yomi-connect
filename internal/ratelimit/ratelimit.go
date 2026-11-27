@@ -19,9 +19,13 @@ const DefaultMaxKeys = 100_000
 // window starts at the key's first allowed request. Safe for concurrent use.
 //
 // Memory is bounded: at most MaxKeys keys are tracked. When the map is full
-// (after removing ended windows), the limiter fails closed for new keys:
-// Allow returns false and Exhausted returns true for any key it does not
-// track yet, until windows end. Keys already tracked keep working normally.
+// (after removing ended windows), a new key evicts an arbitrary tracked key
+// (fail open). Failing closed would let anyone with enough addresses (an
+// IPv6 /48 holds 65,536 /64 keys) lock every new caller out until the
+// windows end. An evicted key starts a fresh window, which only gives its
+// owner a new budget; whoever fills the table already has that many
+// budgets. Limits that must hold regardless (the global caps) use a single
+// key and are never evicted.
 type Limiter struct {
 	// MaxKeys is the maximum number of tracked keys; set it before use.
 	// Zero or less means DefaultMaxKeys.
@@ -58,7 +62,7 @@ func (l *Limiter) Allow(key string) bool {
 
 	w, ok := l.windows[key]
 	if !ok && l.full() {
-		return false
+		l.evictOne()
 	}
 	if !ok || !now.Before(w.start.Add(l.per)) {
 		w = &window{start: now}
@@ -80,6 +84,15 @@ func (l *Limiter) full() bool {
 	return len(l.windows) >= max
 }
 
+// evictOne removes one tracked key; call with the lock held. Map iteration
+// starts at a random position, so an attacker cannot aim at one key.
+func (l *Limiter) evictOne() {
+	for k := range l.windows {
+		delete(l.windows, k)
+		return
+	}
+}
+
 // sweep removes keys whose window has ended, at most once per second. Must
 // be called with the lock held. Allow and Exhausted check the window
 // themselves, so the outcome does not depend on sweeping.
@@ -96,8 +109,8 @@ func (l *Limiter) sweep(now time.Time) {
 }
 
 // Exhausted reports whether the limit for key has been reached in the
-// current window, without counting a request. A key that cannot be tracked
-// because the limiter is full counts as exhausted (fail closed).
+// current window, without counting a request. An untracked key is never
+// exhausted.
 func (l *Limiter) Exhausted(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -106,7 +119,7 @@ func (l *Limiter) Exhausted(key string) bool {
 	l.sweep(now)
 	w, ok := l.windows[key]
 	if !ok {
-		return l.full()
+		return false
 	}
 	if !now.Before(w.start.Add(l.per)) {
 		return false

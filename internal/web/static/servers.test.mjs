@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import {
-  KEY, MAX, loadServers, addServer, normalizeAddress, pairTarget, signInTarget, nameFromHash, serverRow,
+  KEY, MAX, loadServers, addServer, isKnown, normalizeAddress, pairTarget, signInTarget, nameFromHash, serverRow,
 } from "./servers.js";
 
 const mem = (v) => ({ getItem: (k) => (k === KEY ? v : null) });
@@ -91,4 +91,11 @@ test("only the first row says last used, after its address (C11)", () => {
   assert.deepEqual(serverRow(c, 2, "last used"), { name: "c.example", detail: "" });
   assert.deepEqual(serverRow(c, 0, "last used"), { name: "c.example", detail: "last used" });
   assert.deepEqual(serverRow(a, 0, ""), { name: "Home", detail: "a.example:8098" });
+});
+
+test("isKnown matches the exact origin only", () => {
+  const list = [{ url: "https://a.example", name: "A", lastUsed: 1 }];
+  assert.equal(isKnown(list, "https://a.example"), true);
+  assert.equal(isKnown(list, "https://a.example:8443"), false);
+  assert.equal(isKnown([], "https://a.example"), false);
 });

@@ -249,6 +249,15 @@ func TestRememberAccepts(t *testing.T) {
 		!strings.Contains(body, `href="https://abc.s.yomi.watch:8098/profiles"`) {
 		t.Errorf("body %s", body)
 	}
+	// The question for a new server is in the page, hidden until pages.js
+	// finds the server is not in this browser's list yet.
+	for _, want := range []string{`<section id="remember-ask" hidden>`, "Deze server onthouden?",
+		`<button type="button" id="remember-yes">Onthouden</button>`,
+		`<a id="remember-no" class="button secondary" href="https://abc.s.yomi.watch:8098/profiles">Niet onthouden</a>`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("remember page lacks %q", want)
+		}
+	}
 	if (*asked)[0] != "https://abc.s.yomi.watch:8098" {
 		t.Errorf("Known asked %q", *asked)
 	}

@@ -32,6 +32,11 @@ export function addServer(list, { url, name }, now) {
   return [{ url, name: kept, lastUsed: now }, ...rest].slice(0, MAX);
 }
 
+/** Whether url is already in list (then /remember updates it without asking). */
+export function isKnown(list, url) {
+  return list.some((s) => s.url === url);
+}
+
 /** "abc.s.yomi.watch:8098" → "https://abc.s.yomi.watch:8098"; https only; path/query dropped; :443 dropped; garbage → null. */
 export function normalizeAddress(input) {
   let s = String(input ?? "").trim();

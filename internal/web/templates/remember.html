@@ -1,6 +1,14 @@
 {{define "meta"}}<meta name="yomi-server" content="{{.Server}}">
 <meta name="yomi-back" content="{{.Back}}">
 {{end}}
-{{define "content"}}<p class="wait">{{.T.RememberTitle}}</p>
+{{define "content"}}<p id="remember-wait" class="wait">{{.T.RememberTitle}}</p>
+<section id="remember-ask" hidden>
+<h1>{{.T.RememberAsk}}</h1>
+<p class="lead">{{.T.RememberLead}}</p>
+<div class="server"><span id="remember-name" class="server-name"></span><span id="remember-host" class="server-host"></span></div>
+<p class="step">{{.T.RememberWarn}}</p>
+<p class="actions"><button type="button" id="remember-yes">{{.T.RememberYes}}</button>
+<a id="remember-no" class="button secondary" href="{{.Back}}">{{.T.RememberNo}}</a></p>
+</section>
 <noscript><p><a class="button" href="{{.Back}}">{{.T.Continue}}</a></p></noscript>
 {{end}}

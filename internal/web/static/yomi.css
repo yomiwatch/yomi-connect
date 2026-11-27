@@ -100,6 +100,9 @@ button, .button {
   text-decoration: none;
   cursor: pointer;
 }
+.button.secondary { color: var(--text); background: transparent; border: 1px solid var(--muted); }
+.actions { display: flex; flex-wrap: wrap; gap: 0 12px; margin: 0; }
+#remember-ask .server { margin: 0 0 16px; }
 button:focus-visible, .button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .hint {
   margin: 20px 0 0;

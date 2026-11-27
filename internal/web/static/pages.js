@@ -1,7 +1,7 @@
 // Page glue for the Connect pages. Everything stays in this browser: the
 // list of servers is in localStorage and no request goes anywhere from here.
 import {
-  loadServers, addServer, normalizeAddress, pairTarget, signInTarget, nameFromHash, serverRow,
+  loadServers, addServer, isKnown, normalizeAddress, pairTarget, signInTarget, nameFromHash, serverRow,
 } from "./servers.js";
 
 // The "Back" button (#go-back) of the /remember refusal page is hidden in
@@ -95,14 +95,40 @@ if (page === "pair" || page === "entry") {
   const hint = document.getElementById("iphone-hint");
   if (hint && isApple()) hint.hidden = false;
 } else if (page === "remember") {
-  const server = meta("yomi-server");
-  const dest = meta("yomi-back");
-  try {
-    const s = store();
-    if (s && server) {
-      const next = addServer(loadServers(s), { url: server, name: nameFromHash(location.hash) }, Date.now());
-      s.setItem("yomi.servers", JSON.stringify(next));
-    }
-  } catch { /* storage unavailable: just continue */ }
-  if (dest) location.replace(dest);
+  remember(meta("yomi-server"), meta("yomi-back"));
+}
+
+// The remember pass. A server already in this browser's list is updated and
+// the page goes straight back. A new one is only added after the visitor
+// confirms it: anyone can send a /remember link for a server they run, and
+// a silent add would put it at the top of the list ("last used") for the
+// next TV pairing.
+function remember(server, dest) {
+  const s = store();
+  const name = nameFromHash(location.hash);
+  const save = () => {
+    try {
+      if (s && server) {
+        s.setItem("yomi.servers", JSON.stringify(addServer(loadServers(s), { url: server, name }, Date.now())));
+      }
+    } catch { /* storage unavailable: just continue */ }
+  };
+  const go = () => { if (dest) location.replace(dest); };
+  let known = false;
+  try { known = !!(s && server && isKnown(loadServers(s), server)); } catch { /* treat as new */ }
+  const ask = document.getElementById("remember-ask");
+  if (known || !s || !server || !ask) {
+    if (known) save();
+    go();
+    return;
+  }
+  let host = server;
+  try { host = new URL(server).host; } catch { /* keep the origin */ }
+  document.getElementById("remember-name").textContent = name || host;
+  document.getElementById("remember-host").textContent = name ? host : "";
+  const wait = document.getElementById("remember-wait");
+  if (wait) wait.hidden = true;
+  ask.hidden = false;
+  document.getElementById("remember-yes").addEventListener("click", () => { save(); go(); });
+  document.getElementById("remember-no").addEventListener("click", (e) => { e.preventDefault(); go(); });
 }

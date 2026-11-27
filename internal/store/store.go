@@ -57,6 +57,13 @@ type Server struct {
 	CustomVerifiedAt time.Time
 	CustomCheckedAt  time.Time
 	CustomCheck      string
+	// LastSeenAt is when the server last made a valid signed request (kept
+	// to within an hour; see Touch), or registered.
+	LastSeenAt time.Time
+	// DNSParked: the janitor removed the server's DNS records because it
+	// was not seen for a long time (see Park); its next signed request
+	// writes them again.
+	DNSParked bool
 }
 
 // Address returns the stored address of srv.
@@ -154,7 +161,9 @@ const schema = `CREATE TABLE IF NOT EXISTS servers (
 	blocked_reason     TEXT NOT NULL DEFAULT '',
 	custom_verified_at TEXT NOT NULL DEFAULT '',
 	custom_checked_at  TEXT NOT NULL DEFAULT '',
-	custom_check       TEXT NOT NULL DEFAULT ''
+	custom_check       TEXT NOT NULL DEFAULT '',
+	last_seen_at       TEXT NOT NULL DEFAULT '',
+	dns_parked         INTEGER NOT NULL DEFAULT 0
 )`
 
 // addedColumns are columns added after the first release, with their
@@ -178,6 +187,11 @@ var addedColumns = []struct{ name, def, then string }{
 	{"custom_verified_at", "TEXT NOT NULL DEFAULT ''", ""},
 	{"custom_checked_at", "TEXT NOT NULL DEFAULT ''", ""},
 	{"custom_check", "TEXT NOT NULL DEFAULT ''", ""},
+	// Existing servers count as seen at the upgrade, so none is parked
+	// before it has had the full inactivity period.
+	{"last_seen_at", "TEXT NOT NULL DEFAULT ''",
+		`UPDATE servers SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')`},
+	{"dns_parked", "INTEGER NOT NULL DEFAULT 0", ""},
 }
 
 // indexes are created on every Open (also on existing databases). The
@@ -265,9 +279,9 @@ func (s *Store) Ping(ctx context.Context) error {
 // registrations cannot both succeed).
 func (s *Store) CreateServer(ctx context.Context, id string, pub ed25519.PublicKey, createdAt time.Time) error {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO servers (id, public_key, created_at)
-		 SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM servers WHERE public_key = ?)`,
-		id, []byte(pub), createdAt.UTC().Format(timeFormat), []byte(pub))
+		`INSERT INTO servers (id, public_key, created_at, last_seen_at)
+		 SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM servers WHERE public_key = ?)`,
+		id, []byte(pub), createdAt.UTC().Format(timeFormat), createdAt.UTC().Format(timeFormat), []byte(pub))
 	var se *sqlite.Error
 	if errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY {
 		return ErrExists
@@ -289,15 +303,16 @@ func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 		pub                                   []byte
 		created, verified, checked, blockedAt string
 		customVerified, customChecked         string
+		lastSeen                              string
 	)
 	err := s.db.QueryRowContext(ctx,
 		`SELECT id, public_key, lan_ip, port, custom_url, public_ip, public_port, lan_dns_set,
 		        public_verified_at, public_checked_at, public_check, blocked_at, blocked_reason, created_at,
-		        custom_verified_at, custom_checked_at, custom_check
+		        custom_verified_at, custom_checked_at, custom_check, last_seen_at, dns_parked
 		 FROM servers WHERE id = ?`, id).
 		Scan(&srv.ID, &pub, &srv.LANIP, &srv.Port, &srv.CustomURL, &srv.PublicIP, &srv.PublicPort, &srv.LANRecordSet,
 			&verified, &checked, &srv.PublicCheck, &blockedAt, &srv.BlockedReason, &created,
-			&customVerified, &customChecked, &srv.CustomCheck)
+			&customVerified, &customChecked, &srv.CustomCheck, &lastSeen, &srv.DNSParked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Server{}, ErrNotFound
 	}
@@ -312,7 +327,7 @@ func (s *Store) GetServer(ctx context.Context, id string) (Server, error) {
 		raw string
 		t   *time.Time
 	}{{verified, &srv.PublicVerifiedAt}, {checked, &srv.PublicCheckedAt}, {blockedAt, &srv.BlockedAt},
-		{customVerified, &srv.CustomVerifiedAt}, {customChecked, &srv.CustomCheckedAt}} {
+		{customVerified, &srv.CustomVerifiedAt}, {customChecked, &srv.CustomCheckedAt}, {lastSeen, &srv.LastSeenAt}} {
 		if *f.t, err = parseTime(f.raw); err != nil {
 			return Server{}, err
 		}
@@ -483,4 +498,48 @@ func (s *Store) DeleteStale(ctx context.Context, id string, before time.Time) (b
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// Touch records that server id made a valid signed request at at, and
+// reports whether its DNS records are parked (the caller writes them
+// again). An unknown id gives ErrNotFound.
+func (s *Store) Touch(ctx context.Context, id string, at time.Time) (parked bool, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`UPDATE servers SET last_seen_at = ? WHERE id = ? RETURNING dns_parked`, formatTime(at), id).Scan(&parked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	return parked, err
+}
+
+// ListInactive returns up to limit ids of unblocked servers with a LAN
+// address (and so A records) whose records are not parked yet and that
+// were last seen before before, least recently seen first.
+func (s *Store) ListInactive(ctx context.Context, before time.Time, limit int) ([]string, error) {
+	return s.ids(ctx,
+		`SELECT id FROM servers WHERE lan_ip != '' AND custom_url = '' AND dns_parked = 0 AND blocked_at = '' AND last_seen_at < ?
+		 ORDER BY last_seen_at LIMIT ?`, formatTime(before), limit)
+}
+
+// Park marks the DNS records of server id as parked if it is still
+// inactive (see ListInactive), and reports whether it did. The public
+// address's verification and lan_dns_set are cleared, as with Block: the
+// caller removes the records, and Unpark writes them for the LAN IP.
+func (s *Store) Park(ctx context.Context, id string, before time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE servers SET dns_parked = 1, lan_dns_set = 0, public_verified_at = '', public_checked_at = '', public_check = ''
+		 WHERE id = ? AND lan_ip != '' AND custom_url = '' AND dns_parked = 0 AND blocked_at = '' AND last_seen_at < ?`,
+		id, formatTime(before))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// Unpark clears the parked state of server id, after the caller wrote its
+// records again; lanSet says whether lan.<id> was written.
+func (s *Store) Unpark(ctx context.Context, id string, lanSet bool) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE servers SET dns_parked = 0, lan_dns_set = ? WHERE id = ?`, lanSet, id)
+	return err
 }

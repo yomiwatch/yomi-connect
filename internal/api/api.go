@@ -297,7 +297,7 @@ func (s *Service) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
-	if !s.register.Allow(limitKey(ip)) || !s.register48.Allow(prefixKey(ip)) {
+	if !allowNested(s.register, limitKey(ip), s.register48, prefixKey(ip)) {
 		tooMany(w)
 		return
 	}
@@ -589,7 +589,7 @@ func (s *Service) handleClearChallenge(w http.ResponseWriter, r *http.Request, s
 func (s *Service) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	prefix := prefixKey(ip)
-	if !s.pairStart.Allow(limitKey(ip)) || !s.pairStart48.Allow(prefix) {
+	if !allowNested(s.pairStart, limitKey(ip), s.pairStart48, prefix) {
 		tooMany(w)
 		return
 	}

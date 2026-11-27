@@ -474,6 +474,13 @@ func TestMigrationMarksPublicRowsForReverify(t *testing.T) {
 		if ids, _ := s.ListReverify(context.Background(), time.Now().Add(-24*time.Hour), 10); len(ids) != 1 || ids[0] != "pub" {
 			t.Fatalf("ListReverify = %v", ids)
 		}
+		// Old rows count as seen at the upgrade: not inactive, not parked.
+		if time.Since(lan.LastSeenAt) > time.Hour || lan.DNSParked {
+			t.Fatalf("lan after migration: %+v", lan)
+		}
+		if ids, _ := s.ListInactive(context.Background(), time.Now().Add(-time.Minute), 10); len(ids) != 0 {
+			t.Fatalf("ListInactive right after migration = %v", ids)
+		}
 		s.Close()
 	}
 }
