@@ -58,8 +58,8 @@ test("normalizes typed addresses", () => {
 });
 
 test("builds the targets", () => {
-  assert.equal(pairTarget("https://a.example", "K7MQ2F"), "https://a.example/pair?code=K7MQ2F");
-  assert.equal(signInTarget("https://a.example"), "https://a.example/login");
+  assert.equal(pairTarget("https://a.example", "K7MQ2F"), "https://a.example/web/pair?code=K7MQ2F");
+  assert.equal(signInTarget("https://a.example"), "https://a.example/web/login");
 });
 
 test("reads the name from the fragment", () => {

@@ -55,14 +55,14 @@ export function normalizeAddress(input) {
   }
 }
 
-/** `${server}/pair?code=${code}` */
+/** `${server}/web/pair?code=${code}` */
 export function pairTarget(server, code) {
-  return `${server}/pair?code=${encodeURIComponent(code)}`;
+  return `${server}/web/pair?code=${encodeURIComponent(code)}`;
 }
 
-/** `${server}/login` */
+/** `${server}/web/login` */
 export function signInTarget(server) {
-  return `${server}/login`;
+  return `${server}/web/login`;
 }
 
 /** The name from a fragment "#name=…" (decoded, trimmed, at most 64 characters), else "". */
