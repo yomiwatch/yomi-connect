@@ -73,7 +73,7 @@ func TestSetAddressAndURL(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv, _ := s.GetServer(ctx, "abc")
-	if u := srv.URL("s.yomi.watch"); u != "" {
+	if u := srv.URL("yomi.direct"); u != "" {
 		t.Fatalf("want empty, got %q", u)
 	}
 	if err := s.SetAddress(ctx, "abc", Address{LANIP: "192.168.1.5", Port: 8920}); err != nil {
@@ -83,17 +83,17 @@ func TestSetAddressAndURL(t *testing.T) {
 	if srv.LANIP != "192.168.1.5" || srv.Port != 8920 {
 		t.Fatalf("got %+v", srv)
 	}
-	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch:8920" {
+	if u := srv.URL("yomi.direct"); u != "https://abc.yomi.direct:8920" {
 		t.Fatalf("got %q", u)
 	}
 	if err := s.SetAddress(ctx, "abc", Address{LANIP: "192.168.1.5", Port: 8920, CustomURL: "https://media.example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	srv, _ = s.GetServer(ctx, "abc")
-	if u := srv.URL("s.yomi.watch"); u != "https://media.example.com" {
+	if u := srv.URL("yomi.direct"); u != "https://media.example.com" {
 		t.Fatalf("got %q", u)
 	}
-	if u := srv.LANURL("s.yomi.watch"); u != "" {
+	if u := srv.LANURL("yomi.direct"); u != "" {
 		t.Fatalf("LANURL with custom URL: %q", u)
 	}
 }
@@ -105,7 +105,7 @@ func TestPublicAddressAndURLs(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv, _ := s.GetServer(ctx, "abc")
-	if u := srv.LANURL("s.yomi.watch"); u != "" {
+	if u := srv.LANURL("yomi.direct"); u != "" {
 		t.Fatalf("LANURL without address: %q", u)
 	}
 	if err := s.SetAddress(ctx, "abc", Address{LANIP: "192.168.1.5", Port: 8098, PublicIP: "203.0.113.7", PublicPort: 9443, PublicVerifiedAt: time.Now()}); err != nil {
@@ -115,14 +115,14 @@ func TestPublicAddressAndURLs(t *testing.T) {
 	if srv.PublicIP != "203.0.113.7" || srv.PublicPort != 9443 || srv.LANRecordSet {
 		t.Fatalf("got %+v", srv)
 	}
-	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch:9443" {
+	if u := srv.URL("yomi.direct"); u != "https://abc.yomi.direct:9443" {
 		t.Fatalf("URL %q", u)
 	}
-	if u := srv.LANURL("s.yomi.watch"); u != "https://lan.abc.s.yomi.watch:8098" {
+	if u := srv.LANURL("yomi.direct"); u != "https://lan.abc.yomi.direct:8098" {
 		t.Fatalf("LANURL %q", u)
 	}
 	srv.PublicPort = 443
-	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch" {
+	if u := srv.URL("yomi.direct"); u != "https://abc.yomi.direct" {
 		t.Fatalf("URL %q", u)
 	}
 }
@@ -310,7 +310,7 @@ func TestPublicURLNeedsVerification(t *testing.T) {
 	if srv.PublicVerified() || srv.PublicCheck != "no_proof" || !srv.PublicCheckedAt.Equal(at) || !srv.PublicVerifiedAt.IsZero() {
 		t.Fatalf("got %+v", srv)
 	}
-	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch:8098" {
+	if u := srv.URL("yomi.direct"); u != "https://abc.yomi.direct:8098" {
 		t.Fatalf("URL %q", u)
 	}
 	if ip := srv.RecordIP(); ip != "192.168.1.5" {
@@ -324,7 +324,7 @@ func TestPublicURLNeedsVerification(t *testing.T) {
 	if !srv.PublicVerified() || !srv.PublicVerifiedAt.Equal(at) {
 		t.Fatalf("got %+v", srv)
 	}
-	if u := srv.URL("s.yomi.watch"); u != "https://abc.s.yomi.watch:9443" {
+	if u := srv.URL("yomi.direct"); u != "https://abc.yomi.direct:9443" {
 		t.Fatalf("URL %q", u)
 	}
 	if ip := srv.RecordIP(); ip != "203.0.113.7" {

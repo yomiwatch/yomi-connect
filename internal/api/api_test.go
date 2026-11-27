@@ -31,7 +31,7 @@ import (
 	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
-const zone = "s.yomi.watch"
+const zone = "yomi.direct"
 
 type clock struct {
 	mu sync.Mutex
@@ -196,7 +196,7 @@ func TestSetCustomURL(t *testing.T) {
 	if srv.CustomURL != "https://media.mydomain.example" {
 		t.Fatalf("stored: %+v", srv)
 	}
-	wantError(t, c.SetCustomURL(ctx, "https://abc.s.yomi.watch"), 400, protocol.CodeInvalidCustomURL)
+	wantError(t, c.SetCustomURL(ctx, "https://abc.yomi.direct"), 400, protocol.CodeInvalidCustomURL)
 	wantError(t, c.SetCustomURL(ctx, "http://media.mydomain.example"), 400, protocol.CodeInvalidCustomURL)
 }
 
@@ -1618,7 +1618,7 @@ func TestCustomURLNormalizedAndARecordRemoved(t *testing.T) {
 	if got := d.A(c.ID + "." + zone); got != "192.168.2.6" {
 		t.Fatalf("A = %q", got)
 	}
-	for _, u := range []string{"https://abc.s.yomi．watch", "https://x.nl:", "https://localhost"} {
+	for _, u := range []string{"https://abc.yomi．direct", "https://x.nl:", "https://localhost"} {
 		wantError(t, c.SetCustomURL(ctx, u), 400, protocol.CodeInvalidCustomURL)
 	}
 }

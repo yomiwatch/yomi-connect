@@ -23,7 +23,7 @@ func TestCloudflareSetACreates(t *testing.T) {
 			t.Errorf("auth header = %q", r.Header.Get("Authorization"))
 		}
 		if r.Method == http.MethodGet {
-			if r.URL.Path != "/zones/z1/dns_records" || r.URL.Query().Get("type") != "A" || r.URL.Query().Get("name") != "a.s.yomi.watch" {
+			if r.URL.Path != "/zones/z1/dns_records" || r.URL.Query().Get("type") != "A" || r.URL.Query().Get("name") != "a.yomi.direct" {
 				t.Errorf("bad GET %s", r.URL.String())
 			}
 			w.Write([]byte(`{"success":true,"result":[]}`))
@@ -38,13 +38,13 @@ func TestCloudflareSetACreates(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := NewCloudflare("tok", "z1", srv.URL)
-	if err := c.SetA(context.Background(), "a.s.yomi.watch", "192.168.1.5"); err != nil {
+	if err := c.SetA(context.Background(), "a.yomi.direct", "192.168.1.5"); err != nil {
 		t.Fatal(err)
 	}
 	if gotMethod != "POST" {
 		t.Fatalf("method = %s", gotMethod)
 	}
-	if gotBody["type"] != "A" || gotBody["name"] != "a.s.yomi.watch" || gotBody["content"] != "192.168.1.5" || gotBody["ttl"] != float64(60) || gotBody["proxied"] != false {
+	if gotBody["type"] != "A" || gotBody["name"] != "a.yomi.direct" || gotBody["content"] != "192.168.1.5" || gotBody["ttl"] != float64(60) || gotBody["proxied"] != false {
 		t.Fatalf("body = %v", gotBody)
 	}
 }
@@ -53,7 +53,7 @@ func TestCloudflareSetAUpdates(t *testing.T) {
 	var gotMethod, gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			w.Write([]byte(`{"success":true,"result":[{"id":"rec9","type":"A","name":"a.s.yomi.watch","content":"10.0.0.1"}]}`))
+			w.Write([]byte(`{"success":true,"result":[{"id":"rec9","type":"A","name":"a.yomi.direct","content":"10.0.0.1"}]}`))
 			return
 		}
 		gotMethod, gotPath = r.Method, r.URL.Path
@@ -61,7 +61,7 @@ func TestCloudflareSetAUpdates(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := NewCloudflare("tok", "z1", srv.URL)
-	if err := c.SetA(context.Background(), "a.s.yomi.watch", "10.0.0.2"); err != nil {
+	if err := c.SetA(context.Background(), "a.yomi.direct", "10.0.0.2"); err != nil {
 		t.Fatal(err)
 	}
 	if gotMethod != "PUT" || gotPath != "/zones/z1/dns_records/rec9" {
@@ -79,7 +79,7 @@ func TestCloudflareTXTAddDelete(t *testing.T) {
 			w.Write([]byte(`{"success":true,"result":{"id":"t1"}}`))
 		case http.MethodGet:
 			q := r.URL.Query()
-			if q.Get("type") != "TXT" || q.Get("name") != "_acme-challenge.a.s.yomi.watch" {
+			if q.Get("type") != "TXT" || q.Get("name") != "_acme-challenge.a.yomi.direct" {
 				t.Errorf("bad GET %s", r.URL.String())
 			}
 			if posted == nil { // SetTXT first checks what is already there
@@ -98,13 +98,13 @@ func TestCloudflareTXTAddDelete(t *testing.T) {
 	defer srv.Close()
 	c := NewCloudflare("tok", "z1", srv.URL)
 	ctx := context.Background()
-	if err := c.SetTXT(ctx, "_acme-challenge.a.s.yomi.watch", "val ue"); err != nil {
+	if err := c.SetTXT(ctx, "_acme-challenge.a.yomi.direct", "val ue"); err != nil {
 		t.Fatal(err)
 	}
 	if posted["type"] != "TXT" || posted["content"] != "val ue" || posted["ttl"] != float64(60) {
 		t.Fatalf("posted = %v", posted)
 	}
-	if err := c.DeleteTXT(ctx, "_acme-challenge.a.s.yomi.watch", "val ue"); err != nil {
+	if err := c.DeleteTXT(ctx, "_acme-challenge.a.yomi.direct", "val ue"); err != nil {
 		t.Fatal(err)
 	}
 	if deleted != "/zones/z1/dns_records/t1" {
@@ -131,7 +131,7 @@ func fakeTXT(t *testing.T, existing string, posts *int) *httptest.Server {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			if q := r.URL.Query(); q.Get("type") != "TXT" || q.Get("name") != "n.s.yomi.watch" {
+			if q := r.URL.Query(); q.Get("type") != "TXT" || q.Get("name") != "n.yomi.direct" {
 				t.Errorf("bad GET %s", r.URL.String())
 			}
 			w.Write([]byte(`{"success":true,"result":[` + existing + `]}`))
@@ -148,18 +148,18 @@ func fakeTXT(t *testing.T, existing string, posts *int) *httptest.Server {
 
 func TestCloudflareSetTXTIdempotent(t *testing.T) {
 	posts := 0
-	srv := fakeTXT(t, `{"id":"t1","type":"TXT","name":"n.s.yomi.watch","content":"one"}`, &posts)
+	srv := fakeTXT(t, `{"id":"t1","type":"TXT","name":"n.yomi.direct","content":"one"}`, &posts)
 	c := NewCloudflare("tok", "z1", srv.URL)
-	if err := c.SetTXT(context.Background(), "n.s.yomi.watch", "one"); err != nil {
+	if err := c.SetTXT(context.Background(), "n.yomi.direct", "one"); err != nil {
 		t.Fatal(err)
 	}
 	if posts != 0 {
 		t.Fatalf("created twice: %d POSTs", posts)
 	}
 	// Cloudflare may return TXT content wrapped in quotes.
-	srv = fakeTXT(t, `{"id":"t1","type":"TXT","name":"n.s.yomi.watch","content":"\"two\""}`, &posts)
+	srv = fakeTXT(t, `{"id":"t1","type":"TXT","name":"n.yomi.direct","content":"\"two\""}`, &posts)
 	c = NewCloudflare("tok", "z1", srv.URL)
-	if err := c.SetTXT(context.Background(), "n.s.yomi.watch", "two"); err != nil || posts != 0 {
+	if err := c.SetTXT(context.Background(), "n.yomi.direct", "two"); err != nil || posts != 0 {
 		t.Fatalf("err %v, posts %d", err, posts)
 	}
 }
@@ -168,14 +168,14 @@ func TestCloudflareSetTXTMax(t *testing.T) {
 	posts := 0
 	var recs []string
 	for _, v := range []string{"a", "b", "c", "d"} {
-		recs = append(recs, `{"id":"`+v+`","type":"TXT","name":"n.s.yomi.watch","content":"`+v+`"}`)
+		recs = append(recs, `{"id":"`+v+`","type":"TXT","name":"n.yomi.direct","content":"`+v+`"}`)
 	}
 	srv := fakeTXT(t, strings.Join(recs, ","), &posts)
 	c := NewCloudflare("tok", "z1", srv.URL)
-	if err := c.SetTXT(context.Background(), "n.s.yomi.watch", "e"); !errors.Is(err, ErrTooManyTXT) {
+	if err := c.SetTXT(context.Background(), "n.yomi.direct", "e"); !errors.Is(err, ErrTooManyTXT) {
 		t.Fatalf("fifth value: %v", err)
 	}
-	if err := c.SetTXT(context.Background(), "n.s.yomi.watch", "d"); err != nil {
+	if err := c.SetTXT(context.Background(), "n.yomi.direct", "d"); err != nil {
 		t.Fatalf("existing value: %v", err)
 	}
 	if posts != 0 {
@@ -190,9 +190,9 @@ func TestCloudflareSetARemovesExtras(t *testing.T) {
 		switch r.Method {
 		case http.MethodGet:
 			w.Write([]byte(`{"success":true,"result":[` +
-				`{"id":"r1","type":"A","name":"a.s.yomi.watch","content":"10.0.0.1"},` +
-				`{"id":"r2","type":"A","name":"a.s.yomi.watch","content":"10.0.0.2"},` +
-				`{"id":"r3","type":"A","name":"a.s.yomi.watch","content":"10.0.0.3"}]}`))
+				`{"id":"r1","type":"A","name":"a.yomi.direct","content":"10.0.0.1"},` +
+				`{"id":"r2","type":"A","name":"a.yomi.direct","content":"10.0.0.2"},` +
+				`{"id":"r3","type":"A","name":"a.yomi.direct","content":"10.0.0.3"}]}`))
 		case http.MethodPut:
 			put = r.URL.Path
 			w.Write([]byte(`{"success":true,"result":{"id":"r1"}}`))
@@ -205,7 +205,7 @@ func TestCloudflareSetARemovesExtras(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := NewCloudflare("tok", "z1", srv.URL)
-	if err := c.SetA(context.Background(), "a.s.yomi.watch", "10.0.0.9"); err != nil {
+	if err := c.SetA(context.Background(), "a.yomi.direct", "10.0.0.9"); err != nil {
 		t.Fatal(err)
 	}
 	if put != "/zones/z1/dns_records/r1" {
@@ -294,7 +294,7 @@ func TestCloudflareConcurrentSetTXTRespectsMax(t *testing.T) {
 	tooMany := 0
 	for i := 0; i < 8; i++ {
 		wg.Go(func() {
-			err := c.SetTXT(context.Background(), "n.s.yomi.watch", "v"+strconv.Itoa(i))
+			err := c.SetTXT(context.Background(), "n.yomi.direct", "v"+strconv.Itoa(i))
 			if errors.Is(err, ErrTooManyTXT) {
 				mu.Lock()
 				tooMany++
@@ -305,7 +305,7 @@ func TestCloudflareConcurrentSetTXTRespectsMax(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if n := state.count("TXT", "n.s.yomi.watch"); n != MaxTXT || tooMany != 8-MaxTXT {
+	if n := state.count("TXT", "n.yomi.direct"); n != MaxTXT || tooMany != 8-MaxTXT {
 		t.Fatalf("%d TXT records, %d refused", n, tooMany)
 	}
 }
@@ -318,13 +318,13 @@ func TestCloudflareConcurrentSetAKeepsOne(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Go(func() {
-			if err := c.SetA(context.Background(), "a.s.yomi.watch", "10.0.0."+strconv.Itoa(i+1)); err != nil {
+			if err := c.SetA(context.Background(), "a.yomi.direct", "10.0.0."+strconv.Itoa(i+1)); err != nil {
 				t.Error(err)
 			}
 		})
 	}
 	wg.Wait()
-	if n := state.count("A", "a.s.yomi.watch"); n != 1 {
+	if n := state.count("A", "a.yomi.direct"); n != 1 {
 		t.Fatalf("%d A records", n)
 	}
 }
@@ -335,19 +335,19 @@ func TestCloudflareDeleteAAndClearTXT(t *testing.T) {
 	defer srv.Close()
 	c := NewCloudflare("tok", "z1", srv.URL)
 	ctx := context.Background()
-	c.SetA(ctx, "a.s.yomi.watch", "10.0.0.1")
-	c.SetTXT(ctx, "_acme-challenge.a.s.yomi.watch", "one")
-	c.SetTXT(ctx, "_acme-challenge.a.s.yomi.watch", "two")
-	if err := c.DeleteA(ctx, "a.s.yomi.watch"); err != nil {
+	c.SetA(ctx, "a.yomi.direct", "10.0.0.1")
+	c.SetTXT(ctx, "_acme-challenge.a.yomi.direct", "one")
+	c.SetTXT(ctx, "_acme-challenge.a.yomi.direct", "two")
+	if err := c.DeleteA(ctx, "a.yomi.direct"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ClearTXT(ctx, "_acme-challenge.a.s.yomi.watch"); err != nil {
+	if err := c.ClearTXT(ctx, "_acme-challenge.a.yomi.direct"); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(state.recs); n != 0 {
 		t.Fatalf("%d records left", n)
 	}
-	if err := c.DeleteA(ctx, "a.s.yomi.watch"); err != nil {
+	if err := c.DeleteA(ctx, "a.yomi.direct"); err != nil {
 		t.Fatalf("absent: %v", err)
 	}
 }

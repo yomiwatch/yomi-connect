@@ -66,16 +66,16 @@ func TestValidPrivateIPv4(t *testing.T) {
 }
 
 func TestValidCustomURL(t *testing.T) {
-	const zone = "s.yomi.watch"
+	const zone = "yomi.direct"
 	ok := []string{"https://media.mydomain.example", "https://media.mydomain.example:8443", "https://media.mydomain.example/",
 		"https://192.168.1.5:8443", "https://[2001:db8::1]:8443", "https://xn--bcher-kva.example"}
-	bad := []string{"http://media.mydomain.example", "https://x.nl/path", "https://abc.s.yomi.watch", "https://s.yomi.watch",
-		"https://abc.s.yomi.watch.", "https://s.yomi.watch.", "https://ABC.S.YOMI.WATCH", "https://.", "https://user@x.nl", "https://x.nl?a=1", "https://x.nl#f", "", "https://",
+	bad := []string{"http://media.mydomain.example", "https://x.nl/path", "https://abc.yomi.direct", "https://yomi.direct",
+		"https://abc.yomi.direct.", "https://yomi.direct.", "https://ABC.YOMI.DIRECT", "https://.", "https://user@x.nl", "https://x.nl?a=1", "https://x.nl#f", "", "https://",
 		// Non-ASCII dots and letters that IDNA would map onto the zone
 		// (U+FF0E fullwidth full stop, U+3002 ideographic full stop, U+FF41
 		// fullwidth a).
-		"https://abc.s.yomi\uff0ewatch", "https://abc.s.yomi\u3002watch", "https://abc\uff0es\uff0eyomi\uff0ewatch", "https://\uff41bc.s.yomi.watch",
-		"https://b\u00fccher.example", "https://abc.s.yomi%2Ewatch", "https://x.nl%2F",
+		"https://abc.yomi\uff0edirect", "https://abc.yomi\u3002direct", "https://abc\uff0eyomi\uff0edirect", "https://\uff41bc.yomi.direct",
+		"https://b\u00fccher.example", "https://abc.yomi%2Edirect", "https://x.nl%2F",
 		// Ports.
 		"https://x.nl:", "https://x.nl:99999", "https://x.nl:0", "https://x.nl:65536", "https://x.nl:+1", "https://x.nl:8a", "https://[2001:db8::1]:",
 		// This machine.
@@ -108,7 +108,7 @@ func TestNormalizeCustomURL(t *testing.T) {
 		"https://[2001:DB8::1]:8443":           "https://[2001:db8::1]:8443",
 		"https://[2001:db8::1]":                "https://[2001:db8::1]",
 	} {
-		got, err := NormalizeCustomURL(in, "s.yomi.watch")
+		got, err := NormalizeCustomURL(in, "yomi.direct")
 		if err != nil || got != want {
 			t.Errorf("NormalizeCustomURL(%q) = %q, %v; want %q", in, got, err, want)
 		}
@@ -139,7 +139,7 @@ func TestFormatCode(t *testing.T) {
 
 func TestNormalizeOrigin(t *testing.T) {
 	for in, want := range map[string]string{
-		"https://ABC.s.yomi.watch:8098": "https://abc.s.yomi.watch:8098",
+		"https://ABC.yomi.direct:8098": "https://abc.yomi.direct:8098",
 		"https://media.example:443":     "https://media.example",
 		"https://Media.Example.:0443/":  "https://media.example",
 		"https://media.example:8443":    "https://media.example:8443",

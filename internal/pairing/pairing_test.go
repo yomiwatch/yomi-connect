@@ -40,10 +40,10 @@ func TestStartPending(t *testing.T) {
 func TestClaimThenPoll(t *testing.T) {
 	m, _ := newM()
 	code, tok, _, _ := m.Start("p", "")
-	if _, err := m.Claim(code, Claimed{ServerURL: "https://a.s.yomi.watch"}); err != nil {
+	if _, err := m.Claim(code, Claimed{ServerURL: "https://a.yomi.direct"}); err != nil {
 		t.Fatal(err)
 	}
-	if u, err := m.Poll(tok); err != nil || u.ServerURL != "https://a.s.yomi.watch" {
+	if u, err := m.Poll(tok); err != nil || u.ServerURL != "https://a.yomi.direct" {
 		t.Fatalf("got %+v %v", u, err)
 	}
 	if _, err := m.Claim(code, Claimed{ServerURL: "https://b"}); err != ErrClaimed {
@@ -274,7 +274,7 @@ func TestRunningCountsMatch(t *testing.T) {
 func TestPollGivesBothURLs(t *testing.T) {
 	m, _ := newM()
 	code, tok, _, _ := m.Start("p", "")
-	want := Claimed{ServerURL: "https://a.s.yomi.watch:8098", LANURL: "https://lan.a.s.yomi.watch:8098"}
+	want := Claimed{ServerURL: "https://a.yomi.direct:8098", LANURL: "https://lan.a.yomi.direct:8098"}
 	if _, err := m.Claim(code, want); err != nil {
 		t.Fatal(err)
 	}

@@ -184,11 +184,11 @@ func TestPutAddressDecodesResponse(t *testing.T) {
 			t.Errorf("%s %s", r.Method, r.URL.Path)
 		}
 		json.NewDecoder(r.Body).Decode(&got)
-		w.Write([]byte(`{"hostname":"abc234defg.s.yomi.watch","lanHostname":"lan.abc234defg.s.yomi.watch","publicIP":"203.0.113.7"}`))
+		w.Write([]byte(`{"hostname":"abc234defg.yomi.direct","lanHostname":"lan.abc234defg.yomi.direct","publicIP":"203.0.113.7"}`))
 	})
 	req := protocol.AddressRequest{LANIP: "192.168.2.6", Port: 8098, PublicPort: 9443}
 	res, err := c.PutAddress(context.Background(), req)
-	want := protocol.AddressResponse{Hostname: "abc234defg.s.yomi.watch", LANHostname: "lan.abc234defg.s.yomi.watch", PublicIP: "203.0.113.7"}
+	want := protocol.AddressResponse{Hostname: "abc234defg.yomi.direct", LANHostname: "lan.abc234defg.yomi.direct", PublicIP: "203.0.113.7"}
 	if err != nil || res != want || got != req {
 		t.Fatalf("got %+v %v, sent %+v", res, err, got)
 	}

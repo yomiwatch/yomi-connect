@@ -37,7 +37,7 @@ export function isKnown(list, url) {
   return list.some((s) => s.url === url);
 }
 
-/** "abc.s.yomi.watch:8098" → "https://abc.s.yomi.watch:8098"; https only; path/query dropped; :443 dropped; garbage → null. */
+/** "abc.yomi.direct:8098" → "https://abc.yomi.direct:8098"; https only; path/query dropped; :443 dropped; garbage → null. */
 export function normalizeAddress(input) {
   let s = String(input ?? "").trim();
   if (!s) return null;

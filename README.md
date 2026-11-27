@@ -1,8 +1,8 @@
 # yomi-connect
 
-Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a code and gives every server its own address `<id>.s.yomi.watch` with a valid certificate. **No video ever passes through this service**: it only manages pairing codes, DNS records (two A records per server: `lan.<id>.s.yomi.watch` always points to the server's private IPv4 address, and `<id>.s.yomi.watch` to its public IPv4 address while internet access is on and verified, otherwise to the same private address) and ACME DNS-01 challenges. The public address is the source address of the server's own signed update, never a value the server names, and it is only published after Yomi Connect has checked that this Yomi server answers there ([Public addresses and abuse](#public-addresses-and-abuse)). Nothing is stored about viewers.
+Yomi Connect: the Yomi pairing service (Go). It pairs a TV with a server using a code and gives every server its own address `<id>.yomi.direct` with a valid certificate. **No video ever passes through this service**: it only manages pairing codes, DNS records (two A records per server: `lan.<id>.yomi.direct` always points to the server's private IPv4 address, and `<id>.yomi.direct` to its public IPv4 address while internet access is on and verified, otherwise to the same private address) and ACME DNS-01 challenges. The public address is the source address of the server's own signed update, never a value the server names, and it is only published after Yomi Connect has checked that this Yomi server answers there ([Public addresses and abuse](#public-addresses-and-abuse)). Nothing is stored about viewers.
 
-Abuse of a name under `s.yomi.watch` (phishing, malware): report it to **abuse@yomi.watch**. The operator can block a server at once ([Operations](#operations)).
+Abuse of a name under `yomi.direct` (phishing, malware): report it to **abuse@yomi.watch**. The operator can block a server at once ([Operations](#operations)).
 
 - Design (central document): [yomi-server/docs/superpowers/specs/2026-11-21-yomi-design.md](https://github.com/yomiwatch/yomi-server/blob/main/docs/superpowers/specs/2026-11-21-yomi-design.md)
 - Server: [yomi-server](https://github.com/yomiwatch/yomi-server)
@@ -200,7 +200,7 @@ Everything is configured via environment variables.
 |---|---|---|
 | `YOMI_CONNECT_ADDR` | `:8080` | Listen address |
 | `YOMI_CONNECT_DB` | `yomi-connect.db` | Path to the SQLite database (`/data/yomi-connect.db` in Docker) |
-| `YOMI_CONNECT_ZONE` | `s.yomi.watch` | DNS zone under which server addresses are created |
+| `YOMI_CONNECT_ZONE` | `yomi.direct` | DNS zone under which server addresses are created |
 | `YOMI_CONNECT_ORIGINS` | `*` | CORS origins for the TV endpoints, comma-separated |
 | `YOMI_CONNECT_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | CIDRs of proxies whose `X-Forwarded-For` is trusted |
 | `YOMI_DNS` | `memory` | `powerdns`, `cloudflare` or `memory` (development only) |
@@ -234,7 +234,7 @@ Yomi Connect runs natively on one Debian 12 or 13 VPS, without Docker:
 |---|---|---|
 | Caddy (TLS for `connect.yomi.watch`, reverse proxy; optionally the static TV app at `tv-app.yomi.watch`) | Caddy's apt repository | 80, 443 (tcp + udp) |
 | yomi-connect (static binary under systemd, hardened unit) | GitHub release, `/opt/yomi-connect/releases/<version>/` | 127.0.0.1:8080 |
-| PowerDNS Authoritative **4.9 or newer** (SQLite backend, authoritative for `s.yomi.watch`) | `repo.powerdns.com` (`auth-49` series, pinned in `/etc/apt/preferences.d/yomi-powerdns`); Debian 12's own 4.7 is too old for the API's rrset filtering | 53 (tcp + udp); API on 127.0.0.1:8081 |
+| PowerDNS Authoritative **4.9 or newer** (SQLite backend, authoritative for `yomi.direct`) | `repo.powerdns.com` (`auth-49` series, pinned in `/etc/apt/preferences.d/yomi-powerdns`); Debian 12's own 4.7 is too old for the API's rrset filtering | 53 (tcp + udp); API on 127.0.0.1:8081 |
 
 Everything lives in `deploy/`:
 
@@ -299,7 +299,7 @@ sshd allows 4 authentication attempts (`MaxAuthTries 4`). If your SSH agent hold
 - A per-source rate limit on port 53 (a managed block in `/etc/ufw/before.rules` and `before6.rules`, hashlimit): `DNS_RATELIMIT_QPS` UDP queries per second per address (IPv6 per /64), burst twice that, and new TCP connections at a fifth of it (at least 2 per second). Loopback and the secondary, NOTIFY and unsigned-AXFR addresses are exempt. If ufw rejects the rules, the files are restored and setup stops.
 - journald keeps logs for at most 30 days (`/etc/systemd/journald.conf.d/50-yomi-retention.conf`).
 - SSH hardening (`/etc/ssh/sshd_config.d/10-yomi-hardening.conf`: keys only, no root login, `AllowUsers` the admin and the deploy user): only after checking that your key is installed and the admin can sudo, and after you confirm in a second terminal that `ssh <admin>@<ip> sudo -n true && echo OK` works (with `ADMIN_SUDO=password`: `ssh -t <admin>@<ip> 'sudo -v && echo OK'`). The new config is checked with `sshd -t` (and rolled back if it fails) before sshd is reloaded; the current session stays open. Answering anything but `yes` skips this step; re-run later.
-- PowerDNS: SQLite database `/var/lib/powerdns/pdns.sqlite3`, config `/etc/powerdns/pdns.d/yomi.conf`, API key generated once, zone `s.yomi.watch` (kind primary, `SOA-EDIT-API=DEFAULT`, NS records for this VPS and the secondaries, `_psl` TXT if `PSL_TXT` is set). PowerDNS only gets scrypt hashes of the API key and of a generated `webserver-password`; the plain API key lives only in `/etc/yomi-connect/env`. Zone transfers (AXFR) always require the TSIG key, from any address (`allow-axfr-ips` stays empty); only addresses listed in `AXFR_ALLOW_UNSIGNED_IPS`, meant for a secondary provider without TSIG support, may transfer without it. NOTIFY goes to the NS names and `SECONDARY_NOTIFY_IPS` (default: the plain addresses in `SECONDARY_AXFR_IPS`). TCP is limited to 512 connections, 4 per client and 20 s per connection (PowerDNS cannot exempt the secondaries from this; 4 still leaves room for AXFR). Beyond the firewall limit above PowerDNS has no response rate limiting; put dnsdist in front if abuse ever becomes a problem.
+- PowerDNS: SQLite database `/var/lib/powerdns/pdns.sqlite3`, config `/etc/powerdns/pdns.d/yomi.conf`, API key generated once, zone `yomi.direct` (kind primary, `SOA-EDIT-API=DEFAULT`, NS records for this VPS and the secondaries, `_psl` TXT if `PSL_TXT` is set). PowerDNS only gets scrypt hashes of the API key and of a generated `webserver-password`; the plain API key lives only in `/etc/yomi-connect/env`. Zone transfers (AXFR) always require the TSIG key, from any address (`allow-axfr-ips` stays empty); only addresses listed in `AXFR_ALLOW_UNSIGNED_IPS`, meant for a secondary provider without TSIG support, may transfer without it. NOTIFY goes to the NS names and `SECONDARY_NOTIFY_IPS` (default: the plain addresses in `SECONDARY_AXFR_IPS`). TCP is limited to 512 connections, 4 per client and 20 s per connection (PowerDNS cannot exempt the secondaries from this; 4 still leaves room for AXFR). Beyond the firewall limit above PowerDNS has no response rate limiting; put dnsdist in front if abuse ever becomes a problem.
 - Caddy with `/etc/caddy/Caddyfile` (compression, security headers, JSON access log in the journal: `journalctl -u caddy`; requests to `/v1/pair/{token}` are not logged, whatever the method, since the token gives access to the pairing result; `/healthz` answers 404 from outside). Caddy's admin API listens on the unix socket `/run/caddy/admin.sock` (directory 0750, via the drop-in `/etc/systemd/system/caddy.service.d/10-yomi-admin-socket.conf`) instead of `localhost:2019`. With `TV_APP_HOST` set, a second site serves the TV app from `/var/www/yomi-tv/current` (see [TV app](#tv-app-optional)).
 - The `yomi-connect` system user, `/etc/yomi-connect/env` (root only, read by systemd), the systemd unit (sandboxed; it may only bind its listen port and, with PowerDNS, only talk to localhost and public addresses, never to private, link-local, CGNAT or multicast networks: the reachability check and the check of a public address dial servers on the internet), and the backup and watchdog timers (their units are sandboxed too).
 - `/etc/yomi-connect/release-signers` (root, 0644): the `RELEASE_SIGNING_PUBKEYS` in `allowed_signers` format, namespace `yomi-connect-release`; each key's comment names the signer in the logs.
@@ -316,15 +316,13 @@ In the `yomi.watch` zone at the registrar (mijn.host), with the VPS address:
 |---|---|---|
 | `connect.yomi.watch` | A (and AAAA) | VPS |
 | `ns1.yomi.watch` | A (and AAAA) | VPS |
-| `s.yomi.watch` | NS | `ns1.yomi.watch` |
-| `s.yomi.watch` | NS | each secondary's name server (e.g. `ns2.he.net`) |
 | `tv-app.yomi.watch` | A (and AAAA) | VPS (only with `TV_APP_HOST`) |
 
-`ns1.yomi.watch` lies outside `s.yomi.watch`, so its plain A record in `yomi.watch` is all the "glue" needed.
+For the domain `yomi.direct`, at its registrar: set its name servers to `ns1.yomi.watch` and each secondary's name server (e.g. `ns2.he.net`), and remove any records or parking the registrar put in it (it only holds what PowerDNS serves). No glue is needed: `ns1.yomi.watch` lies outside `yomi.direct`, so its plain A record in `yomi.watch` is enough. The server names live on a domain of their own, apart from `yomi.watch`, so a blocklist that acts on a whole domain after abuse of one server never hits the website, `connect.yomi.watch` or its mail.
 
 ### 3. Secondary DNS (optional, recommended)
 
-Any service that does AXFR + NOTIFY with TSIG works (Hurricane Electric, BuddyNS, ClouDNS, a second server of your own). Add `s.yomi.watch` there as a secondary zone with this VPS as primary and the TSIG key (`TSIG_KEY_NAME`, `TSIG_ALGORITHM`, secret), and put its name servers in `SECONDARY_NS`, its transfer addresses in `SECONDARY_AXFR_IPS` and (if different) its NOTIFY addresses in `SECONDARY_NOTIFY_IPS`. Re-run `setup-vps.sh`.
+Any service that does AXFR + NOTIFY with TSIG works (Hurricane Electric, BuddyNS, ClouDNS, a second server of your own). Add `yomi.direct` there as a secondary zone with this VPS as primary and the TSIG key (`TSIG_KEY_NAME`, `TSIG_ALGORITHM`, secret), and put its name servers in `SECONDARY_NS`, its transfer addresses in `SECONDARY_AXFR_IPS` and (if different) its NOTIFY addresses in `SECONDARY_NOTIFY_IPS`. Re-run `setup-vps.sh`.
 
 ### 4. GitHub
 
@@ -366,9 +364,9 @@ On the VPS, `sudo yomi-connect-activate --list` lists the installed releases and
 ### 6. Verify
 
 ```sh
-dig +norecurse @203.0.113.10 s.yomi.watch SOA    # "aa" flag, serial
-dig +norecurse @ns2.he.net s.yomi.watch SOA      # each secondary: same serial
-dig +trace s.yomi.watch NS                       # delegation from yomi.watch
+dig +norecurse @203.0.113.10 yomi.direct SOA    # "aa" flag, serial
+dig +norecurse @ns2.he.net yomi.direct SOA      # each secondary: same serial
+dig +trace yomi.direct NS                       # delegation from .direct
 ssh admin@203.0.113.10 curl -fsS 127.0.0.1:8080/healthz   # {"status":"ok","version":"v1.2.3"} (public /healthz is 404)
 ssh admin@203.0.113.10 'sudo systemctl status yomi-connect pdns caddy; sudo ufw status; sudo fail2ban-client status sshd; systemctl list-timers "yomi-connect-*"'
 ```
@@ -461,14 +459,14 @@ For a VPS set up with the first TV app version (`deploy-tv.sh` as the admin with
 ### Operations
 
 - Logs: `journalctl -u yomi-connect`, `-u pdns`, `-u caddy`, `-u yomi-connect-watchdog`, `-t yomi-connect-activate`, `-t yomi-tv-activate`.
-- Watchdog (every minute): `curl 127.0.0.1:8080/healthz` and `dig @127.0.0.1 s.yomi.watch SOA`; after 3 consecutive failures it restarts that service. Services stopped on purpose (`systemctl stop`) are left alone, and yomi-connect is not checked during a deploy.
+- Watchdog (every minute): `curl 127.0.0.1:8080/healthz` and `dig @127.0.0.1 yomi.direct SOA`; after 3 consecutive failures it restarts that service. Services stopped on purpose (`systemctl stop`) are left alone, and yomi-connect is not checked during a deploy.
 - Backups (daily around 03:30): `sqlite3 .backup` of `/var/lib/yomi-connect/yomi-connect.db` and `/var/lib/powerdns/pdns.sqlite3`, checked with `PRAGMA integrity_check`, gzipped into `/var/backups/yomi-connect/<YYYY-MM-DD>/`, 14 days kept (`BACKUP_DIR`, `BACKUP_KEEP_DAYS`). With `BACKUP_AGE_RECIPIENTS` set they are encrypted with age (`<name>.sqlite3.gz.age`, recipients in `/etc/yomi-connect/backup-recipients`) and no plaintext copy is kept; without it setup warns loudly. The PowerDNS backup contains the TSIG secret (and both contain all server records).
 - Off-site copies: the backups are on the same disk, so pull them from a machine you control. Simplest: `rsync -a --rsync-path='sudo rsync' admin@203.0.113.10:/var/backups/yomi-connect/ ./yomi-backups/` (the backups are root-only). Better: a dedicated `backup-pull` user with read access to the `.age` files and `restrict,command="rrsync -ro /var/backups/yomi-connect"` in its `authorized_keys`, pulled by cron or launchd with `rsync -a backup-pull@203.0.113.10: ./yomi-backups/`; the VPS then holds no credentials for the off-site store and the age private key never touches it. Keep more than 14 days off-site, so that a compromise noticed late still leaves clean backups.
 - Restore: stop the service (`yomi-connect` or `pdns`), remove stale `-wal` and `-shm` files next to the database, write the backup over the database (`age -d -i ~/yomi-backup.agekey <file>.age | gunzip -c > <db>` on your machine and copy it over, or `gunzip -c` for an unencrypted one), `chown` it to `yomi-connect` or `pdns`, start the service.
 - Deploys and the watchdog share the lock `/run/yomi-connect-activate.lock`.
 - Revoking a key: remove it from `RELEASE_SIGNING_PUBKEYS`, `DEPLOY_PUBKEYS`, `TV_RELEASE_SIGNING_PUBKEYS` or `TV_DEPLOY_PUBKEYS` and re-run setup. Emptying `TV_APP_HOST` removes the `deploy-tv` user's keys and sudo rule.
 - Changing settings: edit `vps.env` and re-run `setup-vps.sh` as the admin (see step 1) (TMDB key, secondaries, PSL record, backups).
-- Abuse (reports to abuse@yomi.watch; see [Public addresses and abuse](#public-addresses-and-abuse)): block a server by its id, the first label of `<id>.s.yomi.watch`, with the service's configuration:
+- Abuse (reports to abuse@yomi.watch; see [Public addresses and abuse](#public-addresses-and-abuse)): block a server by its id, the first label of `<id>.yomi.direct`, with the service's configuration:
 
   ```sh
   sudo systemd-run --pipe --wait --quiet -p User=yomi-connect -p UMask=0077 -p EnvironmentFile=/etc/yomi-connect/env \
@@ -488,16 +486,16 @@ An existing VPS and yomi-server need these one-time steps, in this order:
 3. GitHub (step 4): create the `release-signing` environment with `RELEASE_SIGNING_KEY`, restrict it and `production` to `v*` tags with required reviewers, and add the tag ruleset for `v*`.
 4. Merge the new `release.yml` and re-run `setup-vps.sh` on the VPS together: after the re-run `yomi-connect-activate` refuses unsigned releases, so the old workflow can no longer deploy, and before it the old activate script does not understand the signature. The re-run asks again to confirm the admin login because the sshd config changed (`AllowUsers`); afterwards only the admin and deploy users can log in. Save the known_hosts lines for `deploy.sh`.
 5. Release yomi-server with the updated `client` package at the same time as this service: the signature format (`nonce`, id in the signed message) is a hard cut-over, so old servers get 401 from the new service and new servers get 401 from the old one.
-6. Before launch: submit `s.yomi.watch` to the Public Suffix List (set `PSL_TXT` and re-run setup for the `_psl` record).
+6. Before launch: submit `yomi.direct` to the Public Suffix List (set `PSL_TXT` and re-run setup for the `_psl` record).
 
 ## Setting up the DNS provider
 
 ### PowerDNS (recommended)
 
-Yomi Connect is the authoritative source for `s.yomi.watch` through PowerDNS Authoritative and its HTTP API (on the VPS this is set up by the deployment scripts). Requirements:
+Yomi Connect is the authoritative source for `yomi.direct` through PowerDNS Authoritative and its HTTP API (on the VPS this is set up by the deployment scripts). Requirements:
 
 - The API is enabled and only reachable locally: `api=yes`, `api-key=<secret>`, `webserver-address=127.0.0.1`, `webserver-port=8081`.
-- The zone exists before Yomi Connect starts: `s.yomi.watch.`, kind `Master`, with SOA and NS records, and the zone metadata `SOA-EDIT-API` set to `DEFAULT` so every API change bumps the SOA serial and secondaries get a NOTIFY.
+- The zone exists before Yomi Connect starts: `yomi.direct.`, kind `Master`, with SOA and NS records, and the zone metadata `SOA-EDIT-API` set to `DEFAULT` so every API change bumps the SOA serial and secondaries get a NOTIFY.
 - PowerDNS Authoritative 4.8 or newer (Yomi Connect uses the API's rrset filtering); the VPS setup installs 4.9 from the official PowerDNS repository.
 - Set `YOMI_DNS=powerdns` and `POWERDNS_API_KEY`; `POWERDNS_URL` and `POWERDNS_SERVER_ID` default to `http://127.0.0.1:8081` and `localhost`.
 
@@ -514,7 +512,7 @@ The test creates and removes its own throwaway zone; without the variables it is
 
 ### Cloudflare (alternative)
 
-Note that Cloudflare limits the number of records per zone (200 on the free plan), which a public deployment outgrows. Create an API token with the permission Zone, DNS, Edit for the zone of `s.yomi.watch` and set `CLOUDFLARE_API_TOKEN`; the zone ID is on the zone's overview page (`CLOUDFLARE_ZONE_ID`). Set `YOMI_DNS=cloudflare`.
+Note that Cloudflare limits the number of records per zone (200 on the free plan), which a public deployment outgrows. Create an API token with the permission Zone, DNS, Edit for the zone of `yomi.direct` and set `CLOUDFLARE_API_TOKEN`; the zone ID is on the zone's overview page (`CLOUDFLARE_ZONE_ID`). Set `YOMI_DNS=cloudflare`.
 
 ### Other providers
 
@@ -522,7 +520,7 @@ Implement `dns.Provider` (`SetA`, `DeleteA`, `SetTXT`, `DeleteTXT`, `ClearTXT`) 
 
 ## Public addresses and abuse
 
-Every server that turns on internet access gets a public name under `yomi.watch` with a valid certificate. To keep that from becoming free hosting for phishing (which could get `s.yomi.watch`, or `yomi.watch` itself, onto blocklists):
+Every server that turns on internet access gets a public name under `yomi.direct` with a valid certificate. To keep that from becoming free hosting for phishing (which could get `yomi.direct` onto blocklists; it is a domain of its own, so `yomi.watch` is kept out of that):
 
 - Only servers that really run Yomi are published: the public A record is written after the check described under the address update, and checked again daily.
 - Abuse contact: **abuse@yomi.watch** (the operator must create this mailbox and watch it). Yomi Connect's few pages ([Pages](#pages)) are only for pairing and signing in; this README and the `server_blocked` error message name the address.
@@ -540,7 +538,7 @@ A server may give a custom `https://` URL instead of a LAN address (behind its o
 
 ## Public Suffix List
 
-Because all servers live under `s.yomi.watch`, request that `s.yomi.watch` be added to the [Public Suffix List](https://publicsuffix.org/submit/) (pull request on `public_suffix_list.dat` in the private section, with a `_psl.s.yomi.watch` TXT record as proof). Then servers do not share cookies and certificate rate limits count per server. Until it is listed, all servers share Let's Encrypt's limit of about 50 new certificates per week for `yomi.watch`, so get the entry in before launch.
+Because all servers live under `yomi.direct`, request that `yomi.direct` be added to the [Public Suffix List](https://publicsuffix.org/submit/) (pull request on `public_suffix_list.dat` in the private section, with a `_psl.yomi.direct` TXT record as proof, which must stay in place). Then servers do not share cookies and certificate rate limits count per server. Until it is listed, all servers share Let's Encrypt's limit of about 50 new certificates per week for `yomi.direct`, so get the entry in before launch. Base the request on isolation (every name under `yomi.direct` belongs to a different, untrusted owner), not on the rate limit: the PSL maintainers turn down requests made only for Let's Encrypt's limits. Never rely on the entry for security: old TV browsers ship old copies of the list.
 
 ## Client package
 

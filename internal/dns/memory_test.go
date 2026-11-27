@@ -10,9 +10,9 @@ import (
 func TestMemorySetAReplaces(t *testing.T) {
 	m := NewMemory()
 	ctx := context.Background()
-	m.SetA(ctx, "a.s.yomi.watch", "192.168.1.2")
-	m.SetA(ctx, "a.s.yomi.watch", "10.0.0.5")
-	if got := m.A("a.s.yomi.watch"); got != "10.0.0.5" {
+	m.SetA(ctx, "a.yomi.direct", "192.168.1.2")
+	m.SetA(ctx, "a.yomi.direct", "10.0.0.5")
+	if got := m.A("a.yomi.direct"); got != "10.0.0.5" {
 		t.Fatalf("A = %q", got)
 	}
 }

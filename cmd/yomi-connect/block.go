@@ -36,7 +36,7 @@ func runCommand(args []string, stdout io.Writer, getenv func(string) string, log
 	}
 	id := strings.ToLower(strings.TrimSpace(args[1]))
 	if !ids.ValidServerID(id) {
-		return fmt.Errorf("%q is not a server id (the first label of <id>.s.yomi.watch)", args[1])
+		return fmt.Errorf("%q is not a server id (the first label of <id>.yomi.direct)", args[1])
 	}
 	cfg, err := loadConfig(getenv)
 	if err != nil {

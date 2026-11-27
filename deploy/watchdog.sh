@@ -11,7 +11,7 @@
 # and so is yomi-connect while a deploy is running. Output goes to the journal.
 set -euo pipefail
 
-ZONE="${YOMI_ZONE:-s.yomi.watch}"
+ZONE="${YOMI_ZONE:-yomi.direct}"
 STATE_DIR="${RUNTIME_DIRECTORY:-/run/yomi-connect-watchdog}"
 ACTIVATE_LOCK="${YOMI_ACTIVATE_LOCK:-/run/yomi-connect-activate.lock}"
 HEALTH_URL="http://127.0.0.1:8080/healthz"

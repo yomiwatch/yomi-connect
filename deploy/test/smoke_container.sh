@@ -24,7 +24,7 @@ fi
 # ---- inside the container -------------------------------------------------
 export DEBIAN_FRONTEND=noninteractive
 IP=203.0.113.10
-ZONE=s.yomi.watch
+ZONE=yomi.direct
 failures=0
 check() {
 	local what=$1

@@ -35,7 +35,7 @@ func TestNewProvider(t *testing.T) {
 	cases := map[string]config{
 		"memory":     {DNS: "memory"},
 		"cloudflare": {DNS: "cloudflare", CloudflareToken: "t", CloudflareZoneID: "z"},
-		"powerdns":   {DNS: "powerdns", PowerDNSURL: "http://127.0.0.1:8081", PowerDNSAPIKey: "k", PowerDNSServerID: "localhost", Zone: "s.yomi.watch"},
+		"powerdns":   {DNS: "powerdns", PowerDNSURL: "http://127.0.0.1:8081", PowerDNSAPIKey: "k", PowerDNSServerID: "localhost", Zone: "yomi.direct"},
 	}
 	for name, cfg := range cases {
 		p := newProvider(cfg, slog.Default())

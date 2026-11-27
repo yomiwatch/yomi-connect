@@ -14,7 +14,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Addr != ":8080" || c.DB != "yomi-connect.db" || c.Zone != "s.yomi.watch" || c.DNS != "memory" {
+	if c.Addr != ":8080" || c.DB != "yomi-connect.db" || c.Zone != "yomi.direct" || c.DNS != "memory" {
 		t.Fatalf("defaults: %+v", c)
 	}
 	if len(c.Origins) != 1 || c.Origins[0] != "*" {

@@ -101,7 +101,7 @@ func (f *fakeYomi) certificate(h *tls.ClientHelloInfo) (*tls.Certificate, error)
 	defer f.mu.Unlock()
 	name := h.ServerName
 	if f.mode == "wrong_cert" {
-		name = "other.s.yomi.watch"
+		name = "other.yomi.direct"
 	}
 	if c, ok := f.certs[name]; ok {
 		return c, nil

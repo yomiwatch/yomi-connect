@@ -32,7 +32,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 	c := config{
 		Addr:             def("YOMI_CONNECT_ADDR", ":8080"),
 		DB:               def("YOMI_CONNECT_DB", "yomi-connect.db"),
-		Zone:             def("YOMI_CONNECT_ZONE", "s.yomi.watch"),
+		Zone:             def("YOMI_CONNECT_ZONE", "yomi.direct"),
 		DNS:              def("YOMI_DNS", "memory"),
 		CloudflareToken:  strings.TrimSpace(getenv("CLOUDFLARE_API_TOKEN")),
 		CloudflareZoneID: strings.TrimSpace(getenv("CLOUDFLARE_ZONE_ID")),

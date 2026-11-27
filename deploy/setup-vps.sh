@@ -230,7 +230,7 @@ apply_defaults() {
 	: "${VPS_IPV4:=}" "${VPS_IPV6:=}" "${ACME_EMAIL:=}" "${PSL_TXT:=}" "${TMDB_KEY:=}"
 	: "${ADMIN_SUDO:=nopasswd}"
 	: "${API_HOST:=connect.yomi.watch}" "${TV_APP_HOST:=}"
-	: "${ZONE:=s.yomi.watch}"
+	: "${ZONE:=yomi.direct}"
 	: "${NS_HOST:=ns1.yomi.watch}"
 	: "${HOSTMASTER_EMAIL:=hostmaster@yomi.watch}"
 	: "${SECONDARY_NS:=}" "${SECONDARY_AXFR_IPS:=}" "${SECONDARY_NOTIFY_IPS:=}"
@@ -1440,7 +1440,8 @@ print_summary() {
  Setup finished.
 ==============================================================================
 
-1. DNS records at the registrar (in the yomi.watch zone):
+1. DNS at the registrar.
+   Records in the zone of these host names (e.g. yomi.watch):
 
 EOF
 	record "$API_HOST." A "$VPS_IPV4"
@@ -1451,6 +1452,13 @@ EOF
 		record "$TV_APP_HOST." A "$VPS_IPV4"
 		[[ -z $VPS_IPV6 ]] || record "$TV_APP_HOST." AAAA "$VPS_IPV6"
 	fi
+	cat <<EOF
+
+   Delegation of $ZONE: these name servers (for a domain of its own like
+   yomi.direct, as its name servers at its registrar; for a subdomain, as NS
+   records in its parent zone):
+
+EOF
 	for ns in $NS_RECORDS; do
 		record "$ZONE." NS "$ns"
 	done
@@ -1525,7 +1533,7 @@ EOF
     dig +norecurse @$VPS_IPV4 $ZONE SOA        # answer with the aa flag
     dig +norecurse @$VPS_IPV4 $ZONE NS
     dig $NS_HOST A                              # after the registrar records
-    dig +trace $ZONE NS                         # delegation from yomi.watch
+    dig +trace $ZONE NS                         # delegation from the parent zone
 EOF
 	for ns in $SECONDARY_NS; do
 		printf '    dig +norecurse @%s %s SOA   # same serial as on %s\n' "${ns%.}" "$ZONE" "$NS_HOST"

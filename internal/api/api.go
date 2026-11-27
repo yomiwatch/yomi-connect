@@ -27,7 +27,7 @@ import (
 
 // Config configures the API.
 type Config struct {
-	Zone    string // e.g. "s.yomi.watch"
+	Zone    string // e.g. "yomi.direct"
 	TMDBKey string
 	// AllowedOrigins are the CORS origins for the TV's pairing endpoints;
 	// "*" allows any origin. Empty: no CORS headers.

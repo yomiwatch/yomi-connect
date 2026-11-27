@@ -19,7 +19,7 @@ import (
 const (
 	pdnsKey    = "secret-key"
 	pdnsServer = "localhost"
-	pdnsZone   = "s.yomi.watch."
+	pdnsZone   = "yomi.direct."
 )
 
 type pdnsRecord struct {
@@ -183,7 +183,7 @@ func (f *fakePDNS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func newTestPowerDNS(srvURL string) *PowerDNS {
-	return NewPowerDNS(srvURL, pdnsKey, pdnsServer, "s.yomi.watch")
+	return NewPowerDNS(srvURL, pdnsKey, pdnsServer, "yomi.direct")
 }
 
 func TestPowerDNSNotifiesAfterTXTChange(t *testing.T) {
@@ -252,10 +252,10 @@ func TestPowerDNSRefusesRedirects(t *testing.T) {
 }
 
 const (
-	aName   = "abc.s.yomi.watch"
-	aFQDN   = "abc.s.yomi.watch."
-	txtName = "_acme-challenge.abc.s.yomi.watch"
-	txtFQDN = "_acme-challenge.abc.s.yomi.watch."
+	aName   = "abc.yomi.direct"
+	aFQDN   = "abc.yomi.direct."
+	txtName = "_acme-challenge.abc.yomi.direct"
+	txtFQDN = "_acme-challenge.abc.yomi.direct."
 )
 
 func TestPowerDNSSetACreates(t *testing.T) {
@@ -341,7 +341,7 @@ func TestPowerDNSDeleteTXTAbsentIsNoop(t *testing.T) {
 	if err := p.DeleteTXT(ctx, txtName, "gone"); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.DeleteTXT(ctx, "_acme-challenge.other.s.yomi.watch", "gone"); err != nil {
+	if err := p.DeleteTXT(ctx, "_acme-challenge.other.yomi.direct", "gone"); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.patches) != 0 {
@@ -404,7 +404,7 @@ func TestPowerDNSErrorSurfaces(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	// Errors on the write path carry the status and message too.
-	bad := NewPowerDNS(srv.URL, "wrong", pdnsServer, "s.yomi.watch")
+	bad := NewPowerDNS(srv.URL, "wrong", pdnsServer, "yomi.direct")
 	err = bad.SetA(context.Background(), aName, "10.0.0.1")
 	if err == nil || !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "Unauthorized") {
 		t.Fatalf("err = %v", err)

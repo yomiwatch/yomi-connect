@@ -175,14 +175,14 @@ invalid "VPS_IPV4=203.0.113.300" "VPS_IPV4 must be"
 invalid "VPS_IPV4=192.168.1.5" "private"
 invalid "VPS_IPV6=2001:db8::zz" "VPS_IPV6"
 invalid "API_HOST=Connect.Yomi.Watch" "API_HOST"
-invalid "NS_HOST=ns1.s.yomi.watch" "NS_HOST must be outside ZONE"
+invalid "NS_HOST=ns1.yomi.direct" "NS_HOST must be outside ZONE"
 invalid "HOSTMASTER_EMAIL=host.master@yomi.watch" "HOSTMASTER_EMAIL"
 invalid "ACME_EMAIL=not-an-email" "ACME_EMAIL"
 invalid "TV_APP_HOST=TV-App.yomi.watch" "TV_APP_HOST must be a lowercase DNS name"
 invalid "TV_APP_HOST=https://tv-app.yomi.watch" "TV_APP_HOST must be a lowercase DNS name"
 invalid "TV_APP_HOST=connect.yomi.watch" "TV_APP_HOST must differ"
 invalid "TV_APP_HOST=ns1.yomi.watch" "TV_APP_HOST must differ"
-invalid "TV_APP_HOST=tv.s.yomi.watch" "TV_APP_HOST must be outside ZONE"
+invalid "TV_APP_HOST=tv.yomi.direct" "TV_APP_HOST must be outside ZONE"
 TV=TV_APP_HOST=tv-app.yomi.watch
 invalid "$TV" 'TV_DEPLOY_PUBKEYS=' "TV_DEPLOY_PUBKEYS is required with TV_APP_HOST"
 invalid "$TV" 'TV_RELEASE_SIGNING_PUBKEYS=' "TV_RELEASE_SIGNING_PUBKEYS is required with TV_APP_HOST"
@@ -338,7 +338,7 @@ fi
 test_case "yomi-connect env file matches the shared contract"
 env=$(rendered render_env)
 for line in YOMI_CONNECT_ADDR=127.0.0.1:8080 YOMI_CONNECT_DB=/var/lib/yomi-connect/yomi-connect.db \
-	YOMI_CONNECT_ZONE=s.yomi.watch YOMI_CONNECT_TRUSTED_PROXIES=127.0.0.1/32,::1/128 \
+	YOMI_CONNECT_ZONE=yomi.direct YOMI_CONNECT_TRUSTED_PROXIES=127.0.0.1/32,::1/128 \
 	"YOMI_CONNECT_ORIGINS=*" YOMI_DNS=powerdns POWERDNS_URL=http://127.0.0.1:8081 \
 	POWERDNS_API_KEY=test-api-key POWERDNS_SERVER_ID=localhost TMDB_KEY=abc123; do
 	grep -qxF "$line" <<<"$env" || fail_test "env file lacks the line $line"

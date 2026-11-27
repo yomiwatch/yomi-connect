@@ -138,7 +138,7 @@ func TestPairPageShowsCode(t *testing.T) {
 			// Without script (and so without a list) the field is the only choice.
 			`<label id="address-label" for="address" data-with-servers="Andere server">Adres van je server</label>`,
 			`aria-describedby="address-hint"`,
-			`<p id="address-hint" class="field-hint">Plak de link uit je uitnodiging, of typ het adres, bijvoorbeeld abc123.s.yomi.watch:8098.</p>`,
+			`<p id="address-hint" class="field-hint">Plak de link uit je uitnodiging, of typ het adres, bijvoorbeeld abc123.yomi.direct:8098.</p>`,
 			`<p id="address-empty" class="error" role="alert" hidden>Vul het adres van je server in.</p>`,
 			`<p id="address-error" class="error" role="alert" hidden>Dit is geen geldig adres.</p>`,
 			"Verder", "Yomi Connect", "connect.yomi.watch",
@@ -165,7 +165,7 @@ func TestPairPageEnglish(t *testing.T) {
 		"Choose the Yomi server your TV belongs to. You sign in there and confirm the pairing.",
 		"<h2>Choose your server</h2>",
 		`data-with-servers="Another server">Your server&#39;s address</label>`,
-		"Paste the link from your invitation, or type the address, for example abc123.s.yomi.watch:8098.",
+		"Paste the link from your invitation, or type the address, for example abc123.yomi.direct:8098.",
 		"Enter your server&#39;s address.", "That is not a valid address.", "Continue",
 		"<footer><p>Yomi Connect only remembers, in this browser, which servers you use.</p></footer>",
 		"Already signed in to the Yomi app on your home screen? Open the app and choose <strong>Devices › Scan QR code</strong> there."} {
@@ -234,33 +234,33 @@ func remember(server, back string) string {
 }
 
 func TestRememberAccepts(t *testing.T) {
-	h, asked := newHandler(known{"https://abc.s.yomi.watch:8098": true, "https://media.example": true}, true)
-	resp, body := get(t, h, remember("https://ABC.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/profiles"), "nl")
+	h, asked := newHandler(known{"https://abc.yomi.direct:8098": true, "https://media.example": true}, true)
+	resp, body := get(t, h, remember("https://ABC.yomi.direct:8098", "https://abc.yomi.direct:8098/profiles"), "nl")
 	if resp.StatusCode != 200 {
 		t.Fatalf("status %d: %s", resp.StatusCode, body)
 	}
 	pageHeaders(t, resp)
 	noInline(t, body)
-	if s, _ := meta(body, "yomi-server"); s != "https://abc.s.yomi.watch:8098" {
+	if s, _ := meta(body, "yomi-server"); s != "https://abc.yomi.direct:8098" {
 		t.Errorf("yomi-server %q", s)
 	}
-	if b, _ := meta(body, "yomi-back"); b != "https://abc.s.yomi.watch:8098/profiles" {
+	if b, _ := meta(body, "yomi-back"); b != "https://abc.yomi.direct:8098/profiles" {
 		t.Errorf("yomi-back %q", b)
 	}
 	if !strings.Contains(body, "Even geduld…") || !strings.Contains(body, "<noscript>") ||
-		!strings.Contains(body, `href="https://abc.s.yomi.watch:8098/profiles"`) {
+		!strings.Contains(body, `href="https://abc.yomi.direct:8098/profiles"`) {
 		t.Errorf("body %s", body)
 	}
 	// The question for a new server is in the page, hidden until pages.js
 	// finds the server is not in this browser's list yet.
 	for _, want := range []string{`<section id="remember-ask" hidden>`, "Deze server onthouden?",
 		`<button type="button" id="remember-yes">Onthouden</button>`,
-		`<a id="remember-no" class="button secondary" href="https://abc.s.yomi.watch:8098/profiles">Niet onthouden</a>`} {
+		`<a id="remember-no" class="button secondary" href="https://abc.yomi.direct:8098/profiles">Niet onthouden</a>`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("remember page lacks %q", want)
 		}
 	}
-	if (*asked)[0] != "https://abc.s.yomi.watch:8098" {
+	if (*asked)[0] != "https://abc.yomi.direct:8098" {
 		t.Errorf("Known asked %q", *asked)
 	}
 
@@ -292,28 +292,28 @@ func TestRememberAccepts(t *testing.T) {
 }
 
 func TestRememberRefuses(t *testing.T) {
-	h, _ := newHandler(known{"https://abc.s.yomi.watch:8098": true, "https://media.example": true}, true)
-	good := "https://abc.s.yomi.watch:8098"
+	h, _ := newHandler(known{"https://abc.yomi.direct:8098": true, "https://media.example": true}, true)
+	good := "https://abc.yomi.direct:8098"
 	cases := []struct{ server, back string }{
 		{"https://unknown.example", "https://unknown.example/x"},
-		{"http://abc.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/profiles"},
-		{"http://abc.s.yomi.watch:8098", "http://abc.s.yomi.watch:8098/profiles"},
+		{"http://abc.yomi.direct:8098", "https://abc.yomi.direct:8098/profiles"},
+		{"http://abc.yomi.direct:8098", "http://abc.yomi.direct:8098/profiles"},
 		{good + "/profiles", good + "/profiles"},
 		{good + "?x=1", good + "/profiles"},
 		{good + "#x", good + "/profiles"},
-		{"https://user@abc.s.yomi.watch:8098", good + "/profiles"},
+		{"https://user@abc.yomi.direct:8098", good + "/profiles"},
 		{good, "https://evil.example/x"},
 		{good, "//evil.example"},
-		{good, "//abc.s.yomi.watch:8098/x"},
+		{good, "//abc.yomi.direct:8098/x"},
 		{good, "/profiles"},
 		{good, "javascript:alert(1)"},
-		{good, "http://abc.s.yomi.watch:8098/profiles"},
-		{good, "https://abc.s.yomi.watch:8099/profiles"},
-		{good, "https://abc.s.yomi.watch/profiles"},
-		{good, "https://user@abc.s.yomi.watch:8098/profiles"},
-		{good, "https://abc.s.yomi.watch:8098"},
-		{good, "https://abc.s.yomi.watch:8098\\@evil.example/"},
-		{good, "https://abc.s.yomi.watch:8098/a\nb"},
+		{good, "http://abc.yomi.direct:8098/profiles"},
+		{good, "https://abc.yomi.direct:8099/profiles"},
+		{good, "https://abc.yomi.direct/profiles"},
+		{good, "https://user@abc.yomi.direct:8098/profiles"},
+		{good, "https://abc.yomi.direct:8098"},
+		{good, "https://abc.yomi.direct:8098\\@evil.example/"},
+		{good, "https://abc.yomi.direct:8098/a\nb"},
 		{good, ""},
 		{"", good + "/profiles"},
 		{"", ""},
@@ -335,7 +335,7 @@ func TestRememberRefuses(t *testing.T) {
 		if c.back != "" && strings.Contains(body, c.back) {
 			t.Errorf("%q %q: back in the body", c.server, c.back)
 		}
-		if strings.Contains(body, "evil") || strings.Contains(body, "yomi-back") || strings.Contains(body, "abc.s.yomi.watch") {
+		if strings.Contains(body, "evil") || strings.Contains(body, "yomi-back") || strings.Contains(body, "abc.yomi.direct") {
 			t.Errorf("%q %q: body echoes the request: %s", c.server, c.back, body)
 		}
 	}
@@ -347,13 +347,13 @@ func TestRememberRefuses(t *testing.T) {
 }
 
 func TestRememberLimited(t *testing.T) {
-	h, asked := newHandler(known{"https://abc.s.yomi.watch:8098": true}, false)
-	resp, body := get(t, h, remember("https://abc.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/x"), "nl")
+	h, asked := newHandler(known{"https://abc.yomi.direct:8098": true}, false)
+	resp, body := get(t, h, remember("https://abc.yomi.direct:8098", "https://abc.yomi.direct:8098/x"), "nl")
 	if resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
 	pageHeaders(t, resp)
-	if resp.Header.Get("Retry-After") != "60" || strings.Contains(body, "abc.s.yomi.watch") {
+	if resp.Header.Get("Retry-After") != "60" || strings.Contains(body, "abc.yomi.direct") {
 		t.Errorf("Retry-After %q, body %s", resp.Header.Get("Retry-After"), body)
 	}
 	if len(*asked) != 0 {
@@ -366,8 +366,8 @@ func TestRememberLimited(t *testing.T) {
 }
 
 func TestNoViewerDataInRemember(t *testing.T) {
-	h, asked := newHandler(known{"https://abc.s.yomi.watch:8098": true}, true)
-	resp, body := get(t, h, remember("https://abc.s.yomi.watch:8098", "https://abc.s.yomi.watch:8098/x")+"&naam=Familie+Jansen&email=a%40b.example", "nl")
+	h, asked := newHandler(known{"https://abc.yomi.direct:8098": true}, true)
+	resp, body := get(t, h, remember("https://abc.yomi.direct:8098", "https://abc.yomi.direct:8098/x")+"&naam=Familie+Jansen&email=a%40b.example", "nl")
 	if resp.StatusCode != 200 {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -376,7 +376,7 @@ func TestNoViewerDataInRemember(t *testing.T) {
 			t.Errorf("body echoes %q", bad)
 		}
 	}
-	if len(*asked) != 1 || (*asked)[0] != "https://abc.s.yomi.watch:8098" {
+	if len(*asked) != 1 || (*asked)[0] != "https://abc.yomi.direct:8098" {
 		t.Errorf("Known asked %q", *asked)
 	}
 }
