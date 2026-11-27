@@ -32,6 +32,7 @@ body {
   gap: 10px;
   padding: 20px 0 12px;
 }
+.brand-logo { display: block; height: 28px; width: auto; }
 .brand-name { font-weight: 700; }
 .brand-host { color: var(--muted); font-size: 14px; margin-left: auto; }
 main, footer { width: 100%; max-width: 480px; }

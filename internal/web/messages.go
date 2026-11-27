@@ -27,7 +27,7 @@ type messages struct {
 
 var nl = messages{
 	Lang:           "nl",
-	Brand:          "Yomi Connect",
+	Brand:          "Connect",
 	BrandHost:      "connect.yomi.watch",
 	Continue:       "Verder",
 	EmptyAddress:   "Vul het adres van je server in.",
@@ -71,7 +71,7 @@ var nl = messages{
 
 var en = messages{
 	Lang:           "en",
-	Brand:          "Yomi Connect",
+	Brand:          "Connect",
 	BrandHost:      "connect.yomi.watch",
 	Continue:       "Continue",
 	EmptyAddress:   "Enter your server's address.",

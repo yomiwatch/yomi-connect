@@ -25,7 +25,7 @@ Abuse of a name under `s.yomi.watch` (phishing, malware): report it to **abuse@y
 | `GET /go` | browser | Entry page: go to your own server ([Pages](#pages)) |
 | `GET /p/{code}` | browser (TV QR code) | Pair page for the code (lower case, spaces and one dash accepted); an invalid code gives a 404 page ([Pages](#pages); **stable URL**) |
 | `GET /remember?server=<origin>&back=<url>` | browser (from a Yomi server) | Remember pass: remembers a known server in this browser and goes back to `back`; anything else gives a 400 page ([Pages](#pages)) |
-| `GET /static/{file}` | browser | The pages' `yomi.css`, `servers.js`, `pages.js` and `mark.svg` (`Cache-Control: public, max-age=3600`) |
+| `GET /static/{file}` | browser | The pages' `yomi.css`, `servers.js`, `pages.js`, `mark.svg`, `logo.svg`, `favicon.svg` and `icon.png` (`Cache-Control: public, max-age=3600`) |
 | `GET /healthz` | deploy check, watchdog | `200 {"status":"ok","version":"<v>"}` when the database answers, else `503 {"status":"unavailable"}`; no rate limit, no CORS, no auth. On the VPS it is only reachable locally (Caddy answers 404) |
 
 Signed requests use Ed25519: `Authorization: Yomi-Sig id=<id>,ts=<unix seconds>,nonce=<nonce>,sig=<signature>`, maximum clock skew 300 s. The nonce is 16–64 base64url characters, random and unique per request (`protocol.SignRequest` makes a fresh one); the signature is base64url (unpadded) over

@@ -44,7 +44,11 @@ var staticTypes = map[string]string{
 	"yomi.css":   "text/css; charset=utf-8",
 	"servers.js": "text/javascript; charset=utf-8",
 	"pages.js":   "text/javascript; charset=utf-8",
-	"mark.svg":   "image/svg+xml",
+	// mark.svg, logo.svg and favicon.svg are copies of yomi-tv/assets/brand
+	// (yomi-mark.svg, yomi-logo.svg, favicon.svg).
+	"mark.svg":    "image/svg+xml",
+	"logo.svg":    "image/svg+xml",
+	"favicon.svg": "image/svg+xml",
 	// icon.png: the app icon (512×512, from yomi-tv/assets/brand/web-icon-512.png),
 	// for the Unraid template, which needs a public image URL.
 	"icon.png": "image/png",

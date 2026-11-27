@@ -113,7 +113,9 @@ func TestEntryPage(t *testing.T) {
 		`<p id="address-error" class="error" role="alert" hidden>Dit is geen geldig adres.</p>`,
 		"Verder",
 		"Yomi onthoudt alleen in deze browser welke servers je gebruikt. Je wachtwoord vul je in op je eigen server, niet hier.",
-		`href="/static/yomi.css"`, `src="/static/pages.js"`, `type="module"`, `src="/static/mark.svg"`,
+		`href="/static/yomi.css"`, `src="/static/pages.js"`, `type="module"`,
+		`<img class="brand-logo" src="/static/logo.svg" alt="Yomi"`, `<span class="brand-name">Connect</span>`,
+		`<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body lacks %q", want)
@@ -382,11 +384,13 @@ func TestNoViewerDataInRemember(t *testing.T) {
 func TestStaticFiles(t *testing.T) {
 	h, _ := newHandler(nil, true)
 	for file, ctype := range map[string]string{
-		"yomi.css":   "text/css; charset=utf-8",
-		"pages.js":   "text/javascript; charset=utf-8",
-		"servers.js": "text/javascript; charset=utf-8",
-		"mark.svg":   "image/svg+xml",
-		"icon.png":   "image/png",
+		"yomi.css":    "text/css; charset=utf-8",
+		"pages.js":    "text/javascript; charset=utf-8",
+		"servers.js":  "text/javascript; charset=utf-8",
+		"mark.svg":    "image/svg+xml",
+		"icon.png":    "image/png",
+		"logo.svg":    "image/svg+xml",
+		"favicon.svg": "image/svg+xml",
 	} {
 		resp, _ := get(t, h, "/static/"+file, "")
 		if resp.StatusCode != 200 {
