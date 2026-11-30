@@ -413,6 +413,18 @@ func (s *Service) handleAddress(w http.ResponseWriter, r *http.Request, srv stor
 			a.PublicIP, a.PublicPort = ip.String(), req.PublicPort
 		}
 		s.setLANAddress(w, r, srv.ID, a)
+	case req.PublicPort > 0:
+		// No LAN IP: a server on a VPS, reachable on its public address only.
+		if req.Port != req.PublicPort || req.Port < 1 || req.Port > 65535 {
+			writeError(w, http.StatusBadRequest, protocol.CodeInvalidAddressRequest, "a server without a LAN address needs the same port and public port")
+			return
+		}
+		ip := s.clientIP(r)
+		if !protocol.PublicIPv4(ip) {
+			writeError(w, http.StatusBadRequest, protocol.CodeNoPublicIP, "the request did not come from a public IPv4 address")
+			return
+		}
+		s.setLANAddress(w, r, srv.ID, store.Address{Port: req.Port, PublicIP: ip.String(), PublicPort: req.PublicPort})
 	default:
 		writeError(w, http.StatusBadRequest, protocol.CodeInvalidAddressRequest, "provide either a LAN address with a port or a custom URL")
 	}
@@ -466,16 +478,33 @@ func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id strin
 	}
 	// Servers registered before the LAN name have no lan.<id> record yet:
 	// write it on their first update, even with an unchanged LAN IP.
-	if a.LANIP != cur.LANIP || !cur.LANRecordSet {
-		if err := s.dns.SetA(r.Context(), s.lanHostname(id), a.LANIP); err != nil {
-			s.dnsFailed("set-a", id, err)
-			writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
-			return
+	if a.LANIP == "" {
+		// No LAN (a VPS): there is no lan.<id> name, and a former one goes.
+		if cur.LANRecordSet {
+			if err := s.dns.DeleteA(r.Context(), s.lanHostname(id)); err != nil {
+				s.dnsFailed("delete-a", id, err)
+				writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be deleted")
+				return
+			}
 		}
+	} else {
+		if a.LANIP != cur.LANIP || !cur.LANRecordSet {
+			if err := s.dns.SetA(r.Context(), s.lanHostname(id), a.LANIP); err != nil {
+				s.dnsFailed("set-a", id, err)
+				writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
+				return
+			}
+		}
+		a.LANRecordSet = true
 	}
-	a.LANRecordSet = true
 	if target := addressRecordIP(a); target != cur.RecordIP() {
-		if err := s.dns.SetA(r.Context(), s.hostname(id), target); err != nil {
+		var err error
+		if target == "" {
+			err = s.dns.DeleteA(r.Context(), s.hostname(id))
+		} else {
+			err = s.dns.SetA(r.Context(), s.hostname(id), target)
+		}
+		if err != nil {
 			s.dnsFailed("set-a", id, err)
 			writeError(w, http.StatusBadGateway, protocol.CodeDNSFailed, "DNS record could not be set")
 			return
@@ -488,7 +517,10 @@ func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusInternalServerError, protocol.CodeInternal, "internal error")
 		return
 	}
-	res := protocol.AddressResponse{Hostname: s.hostname(id), LANHostname: s.lanHostname(id)}
+	res := protocol.AddressResponse{Hostname: s.hostname(id)}
+	if a.LANIP != "" {
+		res.LANHostname = s.lanHostname(id)
+	}
 	if a.PublicPort > 0 {
 		res.PublicCheck = a.PublicCheck
 		if !a.PublicVerifiedAt.IsZero() {

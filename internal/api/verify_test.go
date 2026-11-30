@@ -373,3 +373,28 @@ func TestReverifySkipsBlocked(t *testing.T) {
 		t.Fatalf("A = %q", got)
 	}
 }
+
+func TestPublicOnlyVerifiedBeforePublishing(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	if res.PublicIP != "203.0.113.7" || res.PublicCheck != protocol.PublicCheckOK || res.LANHostname != "" {
+		t.Fatalf("response %+v", res)
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "203.0.113.7" {
+		t.Fatalf("A = %q", got)
+	}
+}
+
+func TestPublicOnlyUnverifiedHasNoRecord(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	e.yomi.setMode("no_proof")
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	if res.PublicCheck == protocol.PublicCheckOK || res.PublicIP != "" {
+		t.Fatalf("response %+v", res)
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "" {
+		t.Fatalf("A = %q", got)
+	}
+}

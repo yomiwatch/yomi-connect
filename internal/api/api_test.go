@@ -2222,3 +2222,60 @@ func TestJanitorParksOnlyLANServers(t *testing.T) {
 		t.Fatalf("parked %d, err %v", parked, err)
 	}
 }
+
+// A server on a VPS has no LAN IP: the request names only the ports, and
+// only the public name exists.
+const publicOnlyBody = `{"port":8098,"publicPort":8098}`
+
+func TestPublicOnlyAddressAccepted(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	if res.LANHostname != "" || res.Hostname != c.ID+"."+zone {
+		t.Fatalf("response %+v", res)
+	}
+	if got := e.mem.A("lan." + c.ID + "." + zone); got != "" {
+		t.Fatalf("lan A = %q", got)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.LANIP != "" || srv.PublicIP != "203.0.113.7" || srv.LANRecordSet {
+		t.Fatalf("stored %+v", srv)
+	}
+}
+
+func TestPublicOnlyRequiresMatchingPorts(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	for _, body := range []string{`{"port":8098,"publicPort":9000}`, `{"port":8098}`} {
+		rec := e.addressRec(priv, c.ID, "203.0.113.7:4000", "", body)
+		if rec.Code != 400 || errorCode(rec) != protocol.CodeInvalidAddressRequest {
+			t.Errorf("%s: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestPublicOnlyRefusesPrivateSource(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	rec := e.addressRec(priv, c.ID, "192.168.1.5:4000", "", publicOnlyBody)
+	if rec.Code != 400 || errorCode(rec) != protocol.CodeNoPublicIP {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestLANToPublicOnlyRemovesLANName(t *testing.T) {
+	e := newEnv(t)
+	c, priv := e.newServerKey(t)
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicBody))
+	if got := e.mem.A("lan." + c.ID + "." + zone); got != "192.168.2.6" {
+		t.Fatalf("lan A = %q", got)
+	}
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	if got := e.mem.A("lan." + c.ID + "." + zone); got != "" {
+		t.Fatalf("lan A = %q", got)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.LANIP != "" || srv.LANRecordSet {
+		t.Fatalf("stored %+v", srv)
+	}
+}
