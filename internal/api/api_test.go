@@ -2279,3 +2279,68 @@ func TestLANToPublicOnlyRemovesLANName(t *testing.T) {
 		t.Fatalf("stored %+v", srv)
 	}
 }
+
+// A public-only server (a VPS) has an address, so it is not stale however
+// old it is.
+func TestPublicOnlyNotStale(t *testing.T) {
+	e := newStrictEnv(t)
+	c, priv := e.newServerKey(t)
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	e.clock.Add(8 * 24 * time.Hour)
+	removed, failed, err := e.svc.CleanupStale(ctx)
+	if err != nil || removed != 0 || failed != 0 {
+		t.Fatalf("removed %d, failed %d, err %v", removed, failed, err)
+	}
+	if _, err := e.st.GetServer(ctx, c.ID); err != nil {
+		t.Fatalf("server removed: %v", err)
+	}
+}
+
+func TestPublicOnlyParkAndUnpark(t *testing.T) {
+	e := newStrictEnv(t)
+	c, priv := e.newServerKey(t)
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	e.clock.Add(91 * 24 * time.Hour)
+	parked, failed, err := e.svc.ParkInactive(ctx)
+	if err != nil || parked != 1 || failed != 0 {
+		t.Fatalf("parked %d, failed %d, err %v", parked, failed, err)
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "" {
+		t.Fatalf("A = %q after parking", got)
+	}
+	// Any signed request unparks; the public check starts over, so the name
+	// stays absent (and is never set to "") until the next address update.
+	if rec := e.signedRec(priv, c.ID, "GET", "/v1/config", ""); rec.Code != 200 {
+		t.Fatalf("config: %d %s", rec.Code, rec.Body)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.DNSParked || srv.LANRecordSet {
+		t.Fatalf("row after return: %+v", srv)
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "" {
+		t.Fatalf("A = %q after unpark", got)
+	}
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	if res.PublicIP != "203.0.113.7" || e.mem.A(c.ID+"."+zone) != "203.0.113.7" {
+		t.Fatalf("response %+v", res)
+	}
+}
+
+// strictDNS refuses an A record without an IP, as a real provider would:
+// the memory provider would store it and hide the bug.
+type strictDNS struct{ *dns.Memory }
+
+func (d strictDNS) SetA(ctx context.Context, name, ip string) error {
+	if ip == "" {
+		return errors.New("SetA " + name + " without an IP")
+	}
+	return d.Memory.SetA(ctx, name, ip)
+}
+
+func newStrictEnv(t *testing.T) *env {
+	t.Helper()
+	m := dns.NewMemory()
+	e := newEnvWith(t, strictDNS{m})
+	e.mem = m
+	return e
+}

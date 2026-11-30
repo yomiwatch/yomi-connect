@@ -247,14 +247,22 @@ func (s *Service) reverify(ctx context.Context, id string, before time.Time) (ch
 		return true, false, s.storeAddress(ctx, id, a)
 	}
 	a.PublicVerifiedAt = time.Time{}
-	if err := s.dns.SetA(ctx, s.hostname(id), a.LANIP); err != nil {
-		s.dnsFailed("set-a", id, err)
-		return true, false, err
+	// Without a LAN IP (a server on a VPS) there is nothing to fall back to:
+	// the name goes.
+	var dnsErr error
+	if a.LANIP == "" {
+		dnsErr = s.dns.DeleteA(ctx, s.hostname(id))
+	} else {
+		dnsErr = s.dns.SetA(ctx, s.hostname(id), a.LANIP)
+	}
+	if dnsErr != nil {
+		s.dnsFailed("set-a", id, dnsErr)
+		return true, false, dnsErr
 	}
 	if err := s.storeAddress(ctx, id, a); err != nil {
 		return true, false, err
 	}
-	s.cfg.Logger.Info("public address no longer verified; the name points at the LAN IP again",
+	s.cfg.Logger.Info("public address no longer verified; the name points at the LAN IP again (or is removed without one)",
 		"server", id, "publicIP", srv.PublicIP, "publicPort", srv.PublicPort, "result", result)
 	return true, true, nil
 }

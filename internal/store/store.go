@@ -479,11 +479,11 @@ func (s *Store) ids(ctx context.Context, q string, args ...any) ([]string, error
 }
 
 // ListStale returns up to limit ids of servers that never set an address
-// (no LAN IP and no custom URL), are not blocked and were registered before
+// (no LAN IP, no public IP and no custom URL), are not blocked and were registered before
 // before.
 func (s *Store) ListStale(ctx context.Context, before time.Time, limit int) ([]string, error) {
 	return s.ids(ctx,
-		`SELECT id FROM servers WHERE lan_ip = '' AND custom_url = '' AND blocked_at = '' AND created_at < ? ORDER BY created_at LIMIT ?`,
+		`SELECT id FROM servers WHERE lan_ip = '' AND public_ip = '' AND custom_url = '' AND blocked_at = '' AND created_at < ? ORDER BY created_at LIMIT ?`,
 		before.UTC().Format(timeFormat), limit)
 }
 
@@ -491,7 +491,7 @@ func (s *Store) ListStale(ctx context.Context, before time.Time, limit int) ([]s
 // reports whether it did.
 func (s *Store) DeleteStale(ctx context.Context, id string, before time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM servers WHERE id = ? AND lan_ip = '' AND custom_url = '' AND blocked_at = '' AND created_at < ?`,
+		`DELETE FROM servers WHERE id = ? AND lan_ip = '' AND public_ip = '' AND custom_url = '' AND blocked_at = '' AND created_at < ?`,
 		id, before.UTC().Format(timeFormat))
 	if err != nil {
 		return false, err
@@ -513,11 +513,11 @@ func (s *Store) Touch(ctx context.Context, id string, at time.Time) (parked bool
 }
 
 // ListInactive returns up to limit ids of unblocked servers with a LAN
-// address (and so A records) whose records are not parked yet and that
+// or public address (and so A records) whose records are not parked yet and that
 // were last seen before before, least recently seen first.
 func (s *Store) ListInactive(ctx context.Context, before time.Time, limit int) ([]string, error) {
 	return s.ids(ctx,
-		`SELECT id FROM servers WHERE lan_ip != '' AND custom_url = '' AND dns_parked = 0 AND blocked_at = '' AND last_seen_at < ?
+		`SELECT id FROM servers WHERE (lan_ip != '' OR public_ip != '') AND custom_url = '' AND dns_parked = 0 AND blocked_at = '' AND last_seen_at < ?
 		 ORDER BY last_seen_at LIMIT ?`, formatTime(before), limit)
 }
 
@@ -528,7 +528,7 @@ func (s *Store) ListInactive(ctx context.Context, before time.Time, limit int) (
 func (s *Store) Park(ctx context.Context, id string, before time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE servers SET dns_parked = 1, lan_dns_set = 0, public_verified_at = '', public_checked_at = '', public_check = ''
-		 WHERE id = ? AND lan_ip != '' AND custom_url = '' AND dns_parked = 0 AND blocked_at = '' AND last_seen_at < ?`,
+		 WHERE id = ? AND (lan_ip != '' OR public_ip != '') AND custom_url = '' AND dns_parked = 0 AND blocked_at = '' AND last_seen_at < ?`,
 		id, formatTime(before))
 	if err != nil {
 		return false, err

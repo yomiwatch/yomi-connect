@@ -398,3 +398,53 @@ func TestPublicOnlyUnverifiedHasNoRecord(t *testing.T) {
 		t.Fatalf("A = %q", got)
 	}
 }
+
+// Without a LAN IP there is nothing to fall back to: a failing re-check
+// deletes the name instead of setting it to "".
+func TestPublicOnlyReverifyFailureDeletesRecord(t *testing.T) {
+	e := newStrictEnv(t)
+	c, priv := e.newServerKey(t)
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	if got := e.mem.A(c.ID + "." + zone); got != "203.0.113.7" {
+		t.Fatalf("A = %q", got)
+	}
+	e.clock.Add(25 * time.Hour)
+	e.yomi.add(c.ID, newKey(t)) // now answers with another key
+	checked, unpublished, err := e.svc.ReverifyDue(ctx)
+	if checked != 1 || unpublished != 1 || err != nil {
+		t.Fatalf("ReverifyDue = %d, %d, %v", checked, unpublished, err)
+	}
+	if got := e.mem.A(c.ID + "." + zone); got != "" {
+		t.Fatalf("A = %q", got)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.PublicVerified() || srv.PublicCheck != protocol.PublicCheckNoProof {
+		t.Fatalf("stored %+v", srv)
+	}
+}
+
+func TestPublicOnlyUnblock(t *testing.T) {
+	e := newStrictEnv(t)
+	c, priv := e.newServerKey(t)
+	addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	if err := e.svc.Block(ctx, c.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Unblock(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{c.ID + "." + zone, "lan." + c.ID + "." + zone} {
+		if got := e.mem.A(name); got != "" {
+			t.Fatalf("%s A = %q", name, got)
+		}
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.LANRecordSet || srv.PublicVerified() || srv.Blocked() {
+		t.Fatalf("stored %+v", srv)
+	}
+	// The next update brings the check and the name back.
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicOnlyBody))
+	if res.PublicIP != "203.0.113.7" || e.mem.A(c.ID+"."+zone) != "203.0.113.7" {
+		t.Fatalf("response %+v", res)
+	}
+}

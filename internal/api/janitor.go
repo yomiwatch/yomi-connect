@@ -201,7 +201,7 @@ func (s *Service) removeStale(ctx context.Context, id string, before time.Time) 
 	if err != nil {
 		return false, err
 	}
-	if srv.LANIP != "" || srv.CustomURL != "" || !srv.CreatedAt.Before(before) {
+	if srv.LANIP != "" || srv.PublicIP != "" || srv.CustomURL != "" || !srv.CreatedAt.Before(before) {
 		return false, nil
 	}
 	if err := s.dns.DeleteA(ctx, s.hostname(id)); err != nil {
