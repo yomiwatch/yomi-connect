@@ -14,7 +14,9 @@ import (
 //   - https://<id>.<zone>[:<port>] as srv.URL(zone) gives it (the public
 //     port while internet access is on and verified), or
 //     https://<id>.<zone>:<LAN port>, with internet access off and also
-//     while it is on (the same registered server);
+//     while it is on (the same registered server); a server without a LAN
+//     (on a VPS) only by its verified public address, the only time its
+//     name exists;
 //   - its custom URL, once verified (see verifyCustom).
 //
 // Never lan.<id>.<zone>, which always points at a private address. origin
@@ -35,11 +37,15 @@ func (s *Service) KnownOrigin(ctx context.Context, origin string) bool {
 			return false
 		}
 		srv, err := s.st.GetServer(ctx, id)
-		if err != nil || srv.Blocked() || srv.CustomURL != "" || srv.LANIP == "" {
+		if err != nil || srv.Blocked() || srv.CustomURL != "" {
 			return false
 		}
-		for _, c := range []string{srv.URL(s.cfg.Zone), fmt.Sprintf("https://%s:%d", s.hostname(id), srv.Port)} {
-			if got, err := protocol.NormalizeOrigin(c); err == nil && got == want {
+		tries := []string{srv.URL(s.cfg.Zone)} // "" without an address
+		if srv.LANIP != "" {
+			tries = append(tries, fmt.Sprintf("https://%s:%d", s.hostname(id), srv.Port))
+		}
+		for _, c := range tries {
+			if got, err := protocol.NormalizeOrigin(c); c != "" && err == nil && got == want {
 				return true
 			}
 		}

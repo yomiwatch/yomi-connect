@@ -29,6 +29,10 @@ func TestKnownOrigin(t *testing.T) {
 	lan := e.storedServer(t, store.Address{LANIP: "192.168.2.6", Port: 8098, LANRecordSet: true})
 	public := e.storedServer(t, store.Address{LANIP: "192.168.2.7", Port: 8098, PublicIP: "203.0.113.7", PublicPort: 443, PublicVerifiedAt: time.Now()})
 	pending := e.storedServer(t, store.Address{LANIP: "192.168.2.8", Port: 8098, PublicIP: "203.0.113.8", PublicPort: 9443})
+	// Servers without a LAN (on a VPS): only the verified public address.
+	vps := e.storedServer(t, store.Address{Port: 8443, PublicIP: "203.0.113.10", PublicPort: 8443, PublicVerifiedAt: time.Now()})
+	vps443 := e.storedServer(t, store.Address{Port: 443, PublicIP: "203.0.113.11", PublicPort: 443, PublicVerifiedAt: time.Now()})
+	vpsPending := e.storedServer(t, store.Address{Port: 8443, PublicIP: "203.0.113.12", PublicPort: 8443})
 	verified := store.Address{CustomVerifiedAt: time.Now(), CustomCheckedAt: time.Now(), CustomCheck: "ok"}
 	withURL := func(u string) store.Address { a := verified; a.CustomURL = u; return a }
 	custom := e.storedServer(t, withURL("https://media.example"))
@@ -43,27 +47,31 @@ func TestKnownOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	for origin, want := range map[string]bool{
-		"https://" + lan + "." + zone + ":8098":     true,
-		"https://lan." + lan + "." + zone + ":8098": false,
-		"https://" + lan + "." + zone + ":8099":     false,
-		"https://" + lan + "." + zone:               false,
-		"http://" + lan + "." + zone + ":8098":      false,
-		"https://" + public + "." + zone:            true, // internet on, verified, port 443
-		"https://" + public + "." + zone + ":8098":  true, // its LAN port
-		"https://" + pending + "." + zone + ":8098": true, // not verified: still on the LAN
-		"https://" + pending + "." + zone + ":9443": false,
-		"https://media.example":                     true,
-		"https://media.example:8443":                false,
-		"https://" + custom + "." + zone:            false, // custom URL servers have no name of their own
-		"https://port.example":                      true,
-		"https://port.example:443":                  true,
-		"https://unverified.example":                false, // no proof from the URL yet
-		"https://" + blocked + "." + zone + ":8098": false,
-		"https://blocked.example":                   false,
-		"https://zzzzzzzzzz." + zone + ":8098":      false, // unknown id
-		"https://other.example":                     false,
-		"https://" + zone:                           false,
-		"":                                          false,
+		"https://" + lan + "." + zone + ":8098":        true,
+		"https://lan." + lan + "." + zone + ":8098":    false,
+		"https://" + lan + "." + zone + ":8099":        false,
+		"https://" + lan + "." + zone:                  false,
+		"http://" + lan + "." + zone + ":8098":         false,
+		"https://" + public + "." + zone:               true, // internet on, verified, port 443
+		"https://" + public + "." + zone + ":8098":     true, // its LAN port
+		"https://" + pending + "." + zone + ":8098":    true, // not verified: still on the LAN
+		"https://" + pending + "." + zone + ":9443":    false,
+		"https://" + vps + "." + zone + ":8443":        true,
+		"https://lan." + vps + "." + zone + ":8443":    false,
+		"https://" + vps443 + "." + zone:               true,
+		"https://" + vpsPending + "." + zone + ":8443": false, // not verified: the name does not exist
+		"https://media.example":                        true,
+		"https://media.example:8443":                   false,
+		"https://" + custom + "." + zone:               false, // custom URL servers have no name of their own
+		"https://port.example":                         true,
+		"https://port.example:443":                     true,
+		"https://unverified.example":                   false, // no proof from the URL yet
+		"https://" + blocked + "." + zone + ":8098":    false,
+		"https://blocked.example":                      false,
+		"https://zzzzzzzzzz." + zone + ":8098":         false, // unknown id
+		"https://other.example":                        false,
+		"https://" + zone:                              false,
+		"":                                             false,
 	} {
 		if got := e.svc.KnownOrigin(ctx, origin); got != want {
 			t.Errorf("KnownOrigin(%q) = %v, want %v", origin, got, want)
