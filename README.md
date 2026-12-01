@@ -12,7 +12,6 @@ Abuse of a name under `yomi.direct` (phishing, malware): report it to **abuse@yo
 
 - [docs/api.md](docs/api.md): the API, its errors and limits, the pages and the Go `client` package that yomi-server uses.
 - [docs/operations.md](docs/operations.md): the live installation, deploys, backups, DNS and blocking servers.
-- Design: [yomi-server/docs/superpowers/specs/2026-11-21-yomi-design.md](https://github.com/yomiwatch/yomi-server/blob/main/docs/superpowers/specs/2026-11-21-yomi-design.md)
 - Related repositories: [yomi-server](https://github.com/yomiwatch/yomi-server), [yomi-tv](https://github.com/yomiwatch/yomi-tv)
 
 ## Development
