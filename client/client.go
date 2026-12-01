@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +45,14 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("yomi connect: %d %s: %s", e.Status, e.Code, e.Message)
 }
 
+// IsServerTooOld reports whether err (or an error it wraps) is Connect's
+// 426 server_too_old: this server's API level is below the minimum and
+// the server needs an update.
+func IsServerTooOld(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == protocol.CodeServerTooOld
+}
+
 // Client talks to Yomi Connect on behalf of one home server.
 type Client struct {
 	// ID is the server id; empty before registration. Register sets it.
@@ -51,6 +60,11 @@ type Client struct {
 	ID string
 	// Now provides the time for signatures; time.Now by default.
 	Now func() time.Time
+	// APILevel is this server's API level, sent as X-Yomi-Api-Level on
+	// every request (outside the signature). 0 sends no header, which
+	// Connect counts as level 1. Connect answers 426 server_too_old
+	// when the level is below its minimum; see IsServerTooOld.
+	APILevel int
 
 	base string
 	err  error // set by New for an unacceptable baseURL; returned by every call
@@ -321,6 +335,9 @@ func (c *Client) sendVia(ctx context.Context, hc *http.Client, method, path stri
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	if c.APILevel > 0 {
+		req.Header.Set(protocol.HeaderAPILevel, strconv.Itoa(c.APILevel))
+	}
 	now := time.Now
 	if c.Now != nil {
 		now = c.Now

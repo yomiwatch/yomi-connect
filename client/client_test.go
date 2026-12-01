@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -251,5 +252,56 @@ func TestErrorWithoutDateHeader(t *testing.T) {
 	var ce *client.Error
 	if !errors.As(err, &ce) || ce.ClockKnown || ce.ClockOffset != 0 {
 		t.Fatalf("got %+v", ce)
+	}
+}
+
+func TestClientSendsAPILevel(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	var level string
+	var verr error
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		level = r.Header.Get("X-Yomi-Api-Level")
+		a, err := protocol.ParseAuth(r.Header.Get("Authorization"))
+		if err != nil {
+			verr = err
+		} else {
+			verr = protocol.VerifyRequest(pub, a, r.Method, r.URL.Path, nil, time.Now())
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	c := client.New(srv.URL, priv, "abc234defg")
+	c.APILevel = 7
+	if _, err := c.Config(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if level != "7" || verr != nil {
+		t.Fatalf("level %q, signature error %v", level, verr)
+	}
+	// Level 0 (unset): no header.
+	c.APILevel = 0
+	level = "x"
+	if _, err := c.Config(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if level != "" {
+		t.Fatalf("header %q with APILevel 0", level)
+	}
+}
+
+func TestIsServerTooOld(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUpgradeRequired)
+		w.Write([]byte(`{"error":"update","code":"server_too_old"}`))
+	})
+	_, err := c.Config(context.Background())
+	if !client.IsServerTooOld(err) || !client.IsServerTooOld(fmt.Errorf("wrapped: %w", err)) {
+		t.Fatalf("not recognised: %v", err)
+	}
+	if client.IsServerTooOld(nil) || client.IsServerTooOld(errors.New("x")) ||
+		client.IsServerTooOld(&client.Error{Status: 403, Code: protocol.CodeServerBlocked}) {
+		t.Fatal("false positive")
 	}
 }

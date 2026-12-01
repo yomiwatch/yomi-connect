@@ -230,4 +230,13 @@ const (
 	// server (abuse); its names are removed and every signed request,
 	// including pairing claims, is refused.
 	CodeServerBlocked = "server_blocked"
+	// CodeServerTooOld (426): this Yomi server's API level
+	// (X-Yomi-Api-Level, see HeaderAPILevel) is below the minimum that
+	// Yomi Connect supports; the server has to be updated.
+	CodeServerTooOld = "server_too_old"
 )
+
+// HeaderAPILevel is the request header in which a Yomi server sends its API
+// level (a positive integer, 1 and up). It is not part of the signed data.
+// A missing or unparsable header counts as level 1.
+const HeaderAPILevel = "X-Yomi-Api-Level"

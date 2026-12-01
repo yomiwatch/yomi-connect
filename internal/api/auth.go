@@ -80,6 +80,11 @@ func (s *Service) signed(pathID bool, next signedHandler) http.HandlerFunc {
 			unauthorized(w)
 			return
 		}
+		// Only a valid signature learns of the minimum API level.
+		if apiLevel(r) < minServerAPILevel {
+			writeError(w, http.StatusUpgradeRequired, protocol.CodeServerTooOld, "this Yomi server is too old for Yomi Connect; update it")
+			return
+		}
 		// Only a valid signature learns of the block.
 		if srv.Blocked() {
 			serverBlocked(w)
@@ -92,6 +97,16 @@ func (s *Service) signed(pathID bool, next signedHandler) http.HandlerFunc {
 		}
 		next(w, r, srv, body)
 	}
+}
+
+// apiLevel is the level in X-Yomi-Api-Level; missing, unparsable or below 1
+// counts as 1 (servers from before the header existed).
+func apiLevel(r *http.Request) int {
+	n, err := strconv.Atoi(strings.TrimSpace(r.Header.Get(protocol.HeaderAPILevel)))
+	if err != nil || n < 1 {
+		return 1
+	}
+	return n
 }
 
 func unauthorized(w http.ResponseWriter) {

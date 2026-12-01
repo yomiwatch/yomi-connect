@@ -70,6 +70,11 @@ Errors are returned as JSON:
 | `pairing_code_claimed` | 409 | `CodePairingCodeClaimed` | Pairing code has already been used |
 | `no_address` | 412 | `CodeNoAddress` | The server has no address yet; call `PUT /v1/servers/{id}/address` first |
 | `server_blocked` | 403 | `CodeServerBlocked` | The operator blocked this server for abuse (`yomi-connect block`); every signed request, pairing claims included, is refused and its names are gone. Only a request with a valid signature gets this code. Contact abuse@yomi.watch ([operations](operations.md#abuse)) |
+| `server_too_old` | 426 | `CodeServerTooOld` | The server's API level (`X-Yomi-Api-Level`) is below the minimum this Connect supports; the Yomi server has to be updated. Only a request with a valid signature gets this code. `client.IsServerTooOld(err)` recognises it |
+
+### API level
+
+Every request of a Yomi server can carry `X-Yomi-Api-Level: <n>` (`protocol.HeaderAPILevel`; `client.Client.APILevel` sets it, 0 sends nothing). It is not part of the signed data, so the signature format is unchanged. A missing or unparsable header counts as level 1 (servers from before the header). A signed request below the minimum (currently 1) gets 426 `server_too_old` once its signature is valid. Compatibility rule: a change that breaks older servers ships only together with raising the minimum, and the minimum may only be raised to a level whose last lower server release is at least 12 months old.
 
 ### Status codes per endpoint
 
@@ -86,6 +91,7 @@ The body is `{"lanIP": "192.168.2.6", "port": 8098}` (`protocol.AddressRequest`)
 | 400 | `invalid_json`, `invalid_address_request`, `invalid_custom_url`, `invalid_lan_ip`, `invalid_port` or `no_public_ip` |
 | 401 | `invalid_signature` |
 | 403 | `forbidden`: signed for a different server's `{id}`, or `server_blocked` |
+| 426 | `server_too_old` (every signed endpoint) |
 | 429 | Too many updates (40 per hour per server) |
 | 502 | `dns_failed`: nothing was stored; retry |
 
@@ -197,4 +203,4 @@ A server may give a custom `https://` URL instead of a LAN address (behind its o
 
 ## Client package
 
-`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `PutAddress` (returns a `protocol.AddressResponse`; with `PublicPort` set it connects over IPv4 only, so Connect sees the public IPv4 address), `SetAddress` and `SetCustomURL` (wrappers around `PutAddress` that drop the response), `SetChallenge`, `ClearChallenge`, `CheckReachability` (over IPv4 only, like `PutAddress` with `PublicPort`; returns a `protocol.ReachabilityResponse`), `ClaimPairing` and `Config`. `ClaimPairing` returns a `protocol.ClaimResponse` whose `SecretHash` is empty for unbound codes. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants. The base URL must be `https://` (plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`, for tests); otherwise every call returns the error that `Client.Err()` reports. The client does not follow redirects. The shared types and signing live in `protocol`.
+`github.com/yomiwatch/yomi-connect/client` is the Go package that `yomi-server` uses: `client.New(baseURL, privateKey, id)` with `Register`, `PutAddress` (returns a `protocol.AddressResponse`; with `PublicPort` set it connects over IPv4 only, so Connect sees the public IPv4 address), `SetAddress` and `SetCustomURL` (wrappers around `PutAddress` that drop the response), `SetChallenge`, `ClearChallenge`, `CheckReachability` (over IPv4 only, like `PutAddress` with `PublicPort`; returns a `protocol.ReachabilityResponse`), `ClaimPairing` and `Config`. `ClaimPairing` returns a `protocol.ClaimResponse` whose `SecretHash` is empty for unbound codes. Error responses are returned as `*client.Error{Status, Code, Message}`; compare `Code` with the `protocol.Code*` constants, or use `client.IsServerTooOld(err)` for `server_too_old`. Set `Client.APILevel` to send the server's API level. The base URL must be `https://` (plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`, for tests); otherwise every call returns the error that `Client.Err()` reports. The client does not follow redirects. The shared types and signing live in `protocol`.
