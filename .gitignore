@@ -3,3 +3,5 @@
 # Local deploy configuration (secrets); only the example is tracked.
 deploy/*.env
 !deploy/vps.env.example
+# Superpowers specs and plans stay local; lasting decisions go in docs/design.md.
+docs/superpowers/
