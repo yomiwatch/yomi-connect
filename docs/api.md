@@ -74,7 +74,7 @@ Errors are returned as JSON:
 
 ### API level
 
-Every request of a Yomi server can carry `X-Yomi-Api-Level: <n>` (`protocol.HeaderAPILevel`; `client.Client.APILevel` sets it, 0 sends nothing). It is not part of the signed data, so the signature format is unchanged. A missing or unparsable header counts as level 1 (servers from before the header). A signed request below the minimum (currently 1) gets 426 `server_too_old` once its signature is valid. Compatibility rule: a change that breaks older servers ships only together with raising the minimum, and the minimum may only be raised to a level whose last lower server release is at least 12 months old.
+Every request of a Yomi server can carry `X-Yomi-Api-Level: <n>` (`protocol.HeaderAPILevel`; `client.Client.APILevel` sets it, 0 sends nothing). It is not part of the signed data, so the signature format is unchanged. A missing or unparsable header counts as level 1 (servers from before the header). A signed request below the minimum (currently 1) gets 426 `server_too_old` once its signature is valid. Compatibility rule (also in [design](design.md)): the minimum may only be raised to level L when the newest server release below L is at least 12 months old. Announce the raise first in versions.json (`connect.planned` with `from`) at least 3 months ahead; ship the raised constant only on or after `from`. A change that breaks servers below some level is only allowed together with raising the minimum above that level.
 
 ### Status codes per endpoint
 
