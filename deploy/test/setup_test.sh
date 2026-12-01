@@ -344,7 +344,7 @@ for line in YOMI_CONNECT_ADDR=127.0.0.1:8080 YOMI_CONNECT_DB=/var/lib/yomi-conne
 	grep -qxF "$line" <<<"$env" || fail_test "env file lacks the line $line"
 done
 
-test_case "yomi-connect unit: listen port only, no private networks with PowerDNS"
+test_case "yomi-connect unit: listen port only, no private networks"
 unit=$(rendered render_service)
 assert_contains "$unit" "SocketBindAllow=tcp:8080"$'\n'"SocketBindDeny=any"
 assert_contains "$unit" "IPAddressAllow=localhost"$'\n'"IPAddressDeny=link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7"
@@ -353,8 +353,6 @@ assert_not_contains "$unit" "IPAddressDeny=any" "yomi-connect.service with Power
 for d in PrivateUsers=yes PrivateIPC=yes "SystemCallFilter=@system-service" "SystemCallFilter=~@privileged @resources" SystemCallErrorNumber=EPERM; do
 	assert_contains "$unit" "$d"$'\n' "yomi-connect.service"
 done
-unit=$(rendered render_service DNS_PROVIDER=cloudflare)
-assert_not_contains "$unit" "IPAddressDeny" "yomi-connect.service with a remote DNS API"
 [[ ! $unit =~ @[A-Z_]+@ ]] || fail_test "yomi-connect.service has an unreplaced placeholder ${BASH_REMATCH[0]}"
 
 test_case "backup unit can write only BACKUP_DIR and the database directories"

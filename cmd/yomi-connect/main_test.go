@@ -33,9 +33,8 @@ func TestUnknownFlag(t *testing.T) {
 
 func TestNewProvider(t *testing.T) {
 	cases := map[string]config{
-		"memory":     {DNS: "memory"},
-		"cloudflare": {DNS: "cloudflare", CloudflareToken: "t", CloudflareZoneID: "z"},
-		"powerdns":   {DNS: "powerdns", PowerDNSURL: "http://127.0.0.1:8081", PowerDNSAPIKey: "k", PowerDNSServerID: "localhost", Zone: "yomi.direct"},
+		"memory":   {DNS: "memory"},
+		"powerdns": {DNS: "powerdns", PowerDNSURL: "http://127.0.0.1:8081", PowerDNSAPIKey: "k", PowerDNSServerID: "localhost", Zone: "yomi.direct"},
 	}
 	for name, cfg := range cases {
 		p := newProvider(cfg, slog.Default())
@@ -43,8 +42,6 @@ func TestNewProvider(t *testing.T) {
 		switch name {
 		case "memory":
 			_, ok = p.(*dns.Memory)
-		case "cloudflare":
-			_, ok = p.(*dns.Cloudflare)
 		case "powerdns":
 			_, ok = p.(*dns.PowerDNS)
 		}

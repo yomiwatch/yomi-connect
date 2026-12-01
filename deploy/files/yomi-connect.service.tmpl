@@ -38,7 +38,11 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # Only the listen port (YOMI_CONNECT_ADDR) may be bound.
 SocketBindAllow=tcp:@LISTEN_PORT@
 SocketBindDeny=any
-@IP_ACCESS@
+# Loopback and public addresses only: Caddy connects in, PowerDNS on 127.0.0.1,
+# and the checks of servers on their public addresses dial out. Never private,
+# link-local (cloud metadata), CGNAT or multicast networks.
+IPAddressAllow=localhost
+IPAddressDeny=link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

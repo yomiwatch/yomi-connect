@@ -51,8 +51,6 @@ func main() {
 
 func newProvider(cfg config, log *slog.Logger) dns.Provider {
 	switch cfg.DNS {
-	case "cloudflare":
-		return dns.NewCloudflare(cfg.CloudflareToken, cfg.CloudflareZoneID, "")
 	case "powerdns":
 		p := dns.NewPowerDNS(cfg.PowerDNSURL, cfg.PowerDNSAPIKey, cfg.PowerDNSServerID, cfg.Zone)
 		p.Logger = log

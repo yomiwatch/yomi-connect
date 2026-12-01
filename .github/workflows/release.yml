@@ -11,7 +11,7 @@ name: Release
 # Release assets are never overwritten: a run fails if an asset with the same
 # name but other content exists.
 #
-# Settings (see README, "Deployment"):
+# Settings (see docs/operations.md, "GitHub"):
 #   environment "release-signing" with secret RELEASE_SIGNING_KEY (private SSH
 #     key whose public half is in RELEASE_SIGNING_PUBKEYS on the VPS)
 #   environment "production" with secrets VPS_SSH_KEY and VPS_KNOWN_HOSTS

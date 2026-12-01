@@ -13,7 +13,7 @@
 # encrypted with age (<name>.sqlite3.gz.age) and no plaintext copy is kept.
 #
 # These backups live on the same disk: copy $BACKUP_DIR off the VPS
-# regularly (see README, "Backups").
+# regularly (see docs/operations.md, "Backups").
 set -euo pipefail
 
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/yomi-connect}"

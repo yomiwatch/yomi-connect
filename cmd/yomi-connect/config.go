@@ -14,8 +14,6 @@ type config struct {
 	Origins          []string
 	TrustedProxies   []netip.Prefix
 	DNS              string
-	CloudflareToken  string
-	CloudflareZoneID string
 	PowerDNSURL      string
 	PowerDNSAPIKey   string
 	PowerDNSServerID string
@@ -34,8 +32,6 @@ func loadConfig(getenv func(string) string) (config, error) {
 		DB:               def("YOMI_CONNECT_DB", "yomi-connect.db"),
 		Zone:             def("YOMI_CONNECT_ZONE", "yomi.direct"),
 		DNS:              def("YOMI_DNS", "memory"),
-		CloudflareToken:  strings.TrimSpace(getenv("CLOUDFLARE_API_TOKEN")),
-		CloudflareZoneID: strings.TrimSpace(getenv("CLOUDFLARE_ZONE_ID")),
 		PowerDNSURL:      def("POWERDNS_URL", "http://127.0.0.1:8081"),
 		PowerDNSAPIKey:   strings.TrimSpace(getenv("POWERDNS_API_KEY")),
 		PowerDNSServerID: def("POWERDNS_SERVER_ID", "localhost"),
@@ -51,10 +47,6 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	switch c.DNS {
 	case "memory":
-	case "cloudflare":
-		if c.CloudflareToken == "" || c.CloudflareZoneID == "" {
-			return config{}, fmt.Errorf("YOMI_DNS=cloudflare requires CLOUDFLARE_API_TOKEN and CLOUDFLARE_ZONE_ID")
-		}
 	case "powerdns":
 		if c.PowerDNSAPIKey == "" {
 			return config{}, fmt.Errorf("YOMI_DNS=powerdns requires POWERDNS_API_KEY")
@@ -63,7 +55,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 			return config{}, fmt.Errorf("POWERDNS_URL: invalid URL %q (expected e.g. http://127.0.0.1:8081)", c.PowerDNSURL)
 		}
 	default:
-		return config{}, fmt.Errorf("YOMI_DNS: unknown value %q (choose memory, cloudflare or powerdns)", c.DNS)
+		return config{}, fmt.Errorf("YOMI_DNS: unknown value %q (choose memory or powerdns)", c.DNS)
 	}
 	return c, nil
 }

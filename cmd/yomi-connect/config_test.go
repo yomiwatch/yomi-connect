@@ -48,23 +48,6 @@ func TestLoadConfigInvalidCIDR(t *testing.T) {
 	}
 }
 
-func TestLoadConfigCloudflare(t *testing.T) {
-	for _, m := range []map[string]string{
-		{"YOMI_DNS": "cloudflare"},
-		{"YOMI_DNS": "cloudflare", "CLOUDFLARE_API_TOKEN": "t"},
-		{"YOMI_DNS": "cloudflare", "CLOUDFLARE_ZONE_ID": "z"},
-	} {
-		_, err := loadConfig(env(m))
-		if err == nil || !strings.Contains(err.Error(), "CLOUDFLARE") {
-			t.Fatalf("%v: err = %v", m, err)
-		}
-	}
-	c, err := loadConfig(env(map[string]string{"YOMI_DNS": "cloudflare", "CLOUDFLARE_API_TOKEN": "t", "CLOUDFLARE_ZONE_ID": "z"}))
-	if err != nil || c.CloudflareToken != "t" || c.CloudflareZoneID != "z" {
-		t.Fatalf("%+v %v", c, err)
-	}
-}
-
 func TestLoadConfigUnknownDNS(t *testing.T) {
 	if _, err := loadConfig(env(map[string]string{"YOMI_DNS": "route53"})); err == nil {
 		t.Fatal("expected error")
@@ -113,7 +96,7 @@ func TestLoadConfigUnknownDNSListsChoices(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	for _, s := range []string{"memory", "cloudflare", "powerdns"} {
+	for _, s := range []string{"memory", "powerdns"} {
 		if !strings.Contains(err.Error(), s) {
 			t.Fatalf("error %q does not list %s", err, s)
 		}

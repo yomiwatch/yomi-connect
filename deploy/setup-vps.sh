@@ -57,9 +57,6 @@ TV_DEPLOY_SUDOERS=/etc/sudoers.d/yomi-tv-deploy
 JOURNALD_DROPIN=/etc/systemd/journald.conf.d/50-yomi-retention.conf
 UFW_BEGIN="# BEGIN yomi-connect DNS rate limit (managed by setup-vps.sh)"
 UFW_END="# END yomi-connect DNS rate limit"
-# The setup always configures PowerDNS on this VPS; yomi-connect then only
-# talks to 127.0.0.1, which lets its unit deny all other IP traffic.
-DNS_PROVIDER=powerdns
 LISTEN_PORT=8080
 
 NO_SYSTEMD="${YOMI_SETUP_NO_SYSTEMD:-0}"
@@ -545,15 +542,6 @@ derive_values() {
 	SSH_ALLOW_USERS=$ADMIN_USER
 	((${#DEPLOY_KEYS[@]} == 0)) || SSH_ALLOW_USERS+=" $DEPLOY_USER"
 	[[ -z $TV_APP_HOST ]] || SSH_ALLOW_USERS+=" $TV_DEPLOY_USER"
-	if [[ $DNS_PROVIDER == powerdns ]]; then
-		# Loopback (Caddy connects in, yomi-connect calls PowerDNS on 127.0.0.1) and
-		# public addresses (the reachability check and the check of a server's
-		# public address dial the server); never private, link-local (cloud
-		# metadata), CGNAT or multicast networks.
-		IP_ACCESS=$'# Loopback and public addresses only: Caddy connects in, PowerDNS on 127.0.0.1,\n# and the checks of servers on their public addresses dial out.\nIPAddressAllow=localhost\nIPAddressDeny=link-local multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7'
-	else
-		IP_ACCESS="# No IP restriction: the DNS provider's API ($DNS_PROVIDER) is remote."
-	fi
 }
 
 render_pdns_conf() {
@@ -587,7 +575,7 @@ EOF
 
 render_sshd() { render_template "$FILES/sshd-hardening.conf.tmpl" SSH_ALLOW_USERS; }
 
-render_service() { render_template "$FILES/yomi-connect.service.tmpl" LISTEN_PORT IP_ACCESS; }
+render_service() { render_template "$FILES/yomi-connect.service.tmpl" LISTEN_PORT; }
 
 render_backup_service() { render_template "$FILES/yomi-connect-backup.service.tmpl" BACKUP_DIR; }
 
@@ -683,7 +671,7 @@ YOMI_CONNECT_DB=/var/lib/yomi-connect/yomi-connect.db
 YOMI_CONNECT_ZONE=$ZONE
 YOMI_CONNECT_TRUSTED_PROXIES=127.0.0.1/32,::1/128
 YOMI_CONNECT_ORIGINS=*
-YOMI_DNS=$DNS_PROVIDER
+YOMI_DNS=powerdns
 POWERDNS_URL=http://127.0.0.1:8081
 POWERDNS_API_KEY=$POWERDNS_API_KEY
 POWERDNS_SERVER_ID=localhost
