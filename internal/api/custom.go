@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 	"github.com/yomiwatch/yomi-connect/internal/store"
-	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 // Verifying a custom URL. Any registered server can name any https URL as

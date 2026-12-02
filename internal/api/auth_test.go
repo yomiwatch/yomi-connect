@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 	"github.com/yomiwatch/yomi-connect/internal/api"
-	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 func (e *env) signedLevel(t *testing.T, level string) *httptest.ResponseRecorder {

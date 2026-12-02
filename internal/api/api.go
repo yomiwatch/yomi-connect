@@ -16,13 +16,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 	"github.com/yomiwatch/yomi-connect/internal/dns"
 	"github.com/yomiwatch/yomi-connect/internal/ids"
 	"github.com/yomiwatch/yomi-connect/internal/pairing"
 	"github.com/yomiwatch/yomi-connect/internal/ratelimit"
 	"github.com/yomiwatch/yomi-connect/internal/store"
 	"github.com/yomiwatch/yomi-connect/internal/web"
-	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 // Config configures the API.

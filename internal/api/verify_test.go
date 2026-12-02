@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 	"github.com/yomiwatch/yomi-connect/internal/api"
 	"github.com/yomiwatch/yomi-connect/internal/dns"
 	"github.com/yomiwatch/yomi-connect/internal/store"
-	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 // The public A record is only written after Connect connected to the

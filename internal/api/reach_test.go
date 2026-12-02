@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yomiwatch/yomi-connect/client"
+	"github.com/yomiwatch/yomi-connect-sdk-go/client"
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 	"github.com/yomiwatch/yomi-connect/internal/api"
 	"github.com/yomiwatch/yomi-connect/internal/dns"
-	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 // dialRecorder is a DialReach that records its calls and hands them to dial.

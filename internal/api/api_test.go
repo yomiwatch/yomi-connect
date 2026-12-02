@@ -22,13 +22,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yomiwatch/yomi-connect/client"
+	"github.com/yomiwatch/yomi-connect-sdk-go/client"
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 	"github.com/yomiwatch/yomi-connect/internal/api"
 	"github.com/yomiwatch/yomi-connect/internal/dns"
 	"github.com/yomiwatch/yomi-connect/internal/ids"
 	"github.com/yomiwatch/yomi-connect/internal/pairing"
 	"github.com/yomiwatch/yomi-connect/internal/store"
-	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 const zone = "yomi.direct"

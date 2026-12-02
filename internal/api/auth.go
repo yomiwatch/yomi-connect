@@ -9,10 +9,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 	"github.com/yomiwatch/yomi-connect/internal/ids"
 	"github.com/yomiwatch/yomi-connect/internal/ratelimit"
 	"github.com/yomiwatch/yomi-connect/internal/store"
-	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 const maxBody = 64 << 10

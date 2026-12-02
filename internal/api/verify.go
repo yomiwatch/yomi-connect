@@ -16,8 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 	"github.com/yomiwatch/yomi-connect/internal/store"
-	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 // Verifying the public address. A name under the zone with a valid

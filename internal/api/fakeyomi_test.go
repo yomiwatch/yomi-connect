@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yomiwatch/yomi-connect/protocol"
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 )
 
 // fakeYomi stands in for Yomi servers on their public address: a TLS server

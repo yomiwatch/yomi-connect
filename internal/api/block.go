@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/yomiwatch/yomi-connect/protocol"
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 )
 
 // Block is the operator's kill switch for abuse (yomi-connect block): it

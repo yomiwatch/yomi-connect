@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yomiwatch/yomi-connect/protocol"
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 )
 
 // customIP is what the custom URL hosts in the tests resolve to.

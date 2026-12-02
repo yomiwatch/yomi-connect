@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yomiwatch/yomi-connect/protocol"
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 )
 
 // replayCache remembers accepted signed requests for as long as their

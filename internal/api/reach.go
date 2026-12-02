@@ -10,8 +10,8 @@ import (
 	"net/netip"
 	"syscall"
 
+	"github.com/yomiwatch/yomi-connect-sdk-go/protocol"
 	"github.com/yomiwatch/yomi-connect/internal/store"
-	"github.com/yomiwatch/yomi-connect/protocol"
 )
 
 // handleReachability connects back to the server, so the owner learns
