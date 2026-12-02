@@ -1525,11 +1525,11 @@ EOF
                           (~/.ssh/yomi-tv-release-ci; its .pub is in TV_RELEASE_SIGNING_PUBKEYS)
     Variables: VPS_HOST $VPS_IPV4$([[ $port == 22 ]] || printf ', VPS_SSH_PORT %s' "$port")
    Publish a yomi-tv release (tag like v0.1.0) to build, sign and deploy it.
-   Manual TV deploy from this checkout (yomi-tv next to it):
-     deploy/deploy-tv.sh --host $VPS_IPV4 --build
+   Manual TV deploy from a yomi-tv checkout:
+     scripts/deploy-tv.sh --host $VPS_IPV4 --build
    Releases and rollback (as $ADMIN_USER, with sudo):
-     deploy/deploy-tv.sh --host $VPS_IPV4 --list
-     deploy/deploy-tv.sh --host $VPS_IPV4 --switch <version>
+     scripts/deploy-tv.sh --host $VPS_IPV4 --list
+     scripts/deploy-tv.sh --host $VPS_IPV4 --switch <version>
 EOF
 	fi
 	cat <<EOF

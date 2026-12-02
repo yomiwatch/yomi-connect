@@ -2,13 +2,13 @@
 # Tests for deploy/tv-activate.sh against a temporary root with fake curl and
 # logger. The fake curl "is Caddy": it serves current/index.html of the
 # temporary root, unless $ROOT/caddy-broken exists. Releases are packed with
-# deploy-tv.sh's pack_dist and signed with throwaway keys listed in the
+# tv_pack.sh's pack_dist (yomi-tv's format) and signed with throwaway keys listed in the
 # root's etc/yomi-connect/tv-release-signers. Runs as root (the container of
 # deploy/test/run.sh) or not (CI; the chown to root is then skipped).
 # shellcheck source=deploy/test/lib.sh
 source "$(dirname "$0")/lib.sh"
-# shellcheck source=deploy/deploy-tv.sh
-source "$DEPLOY_DIR/deploy-tv.sh"
+# shellcheck source=deploy/test/tv_pack.sh
+source "$DEPLOY_DIR/test/tv_pack.sh"
 
 ACTIVATE="$DEPLOY_DIR/tv-activate.sh"
 WORK=$(mktemp -d)

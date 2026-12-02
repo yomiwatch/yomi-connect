@@ -146,8 +146,8 @@ caddy_start() {
 }
 caddy_stop() { caddy stop --config /root/Caddyfile.local --adapter caddyfile >>/root/caddy.log 2>&1; }
 check "Caddy starts with the generated Caddyfile" caddy_start
-# shellcheck source=deploy/deploy-tv.sh
-source /src/deploy/deploy-tv.sh
+# shellcheck source=deploy/test/tv_pack.sh
+source /src/deploy/test/tv_pack.sh
 # tv_release <version> <marker> [key] [namespace]: packs, signs and streams a
 # release as the deploy-tv user, through sudo, like the forced command.
 tv_release() {
@@ -166,7 +166,7 @@ tv_release() {
 }
 served() { curl -fsS -k --max-time 5 --resolve tv-app.yomi.watch:443:127.0.0.1 "https://tv-app.yomi.watch$1"; }
 tv_current() { readlink /var/www/yomi-tv/current; }
-# A release as the old admin path (deploy-tv.sh with sudo) left it.
+# A release as the first admin path (deploy-tv.sh with sudo) left it.
 mkdir -p /var/www/yomi-tv/releases/20261126T190400Z-5217a6f
 printf '<!doctype html><title>legacy</title>\n' >/var/www/yomi-tv/releases/20261126T190400Z-5217a6f/index.html
 ln -sfn releases/20261126T190400Z-5217a6f /var/www/yomi-tv/current

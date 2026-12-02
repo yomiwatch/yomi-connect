@@ -93,7 +93,7 @@ Known limitation: the signature covers the binary, not the version string, so wh
 | `~/.ssh/yomi-connect-manual-deploy` | `deploy.sh` logs in as `deploy` | `DEPLOY_PUBKEYS` |
 | `~/.ssh/yomi-connect-release` | Your own release signatures (Connect and TV app) | `RELEASE_SIGNING_PUBKEYS`, `TV_RELEASE_SIGNING_PUBKEYS` |
 | `~/.ssh/yomi-connect-release-ci` (no passphrase) | CI release signatures | `RELEASE_SIGNING_PUBKEYS` |
-| `~/.ssh/yomi-tv-deploy`, `~/.ssh/yomi-tv-manual-deploy` | yomi-tv's Actions and `deploy-tv.sh` log in as `deploy-tv` | `TV_DEPLOY_PUBKEYS` |
+| `~/.ssh/yomi-tv-deploy`, `~/.ssh/yomi-tv-manual-deploy` | yomi-tv's Actions and its `scripts/deploy-tv.sh` log in as `deploy-tv` | `TV_DEPLOY_PUBKEYS` |
 | `~/.ssh/yomi-tv-release-ci` (no passphrase) | yomi-tv's CI release signatures | `TV_RELEASE_SIGNING_PUBKEYS` |
 | `~/yomi-backup.agekey` | Decrypting backups | its public key in `BACKUP_AGE_RECIPIENTS` |
 
@@ -129,15 +129,7 @@ A yomi-tv release (its `.github/workflows/release.yml`) builds `yomi-tv-<tag>.ta
 4. fetches `https://tv-app.yomi.watch/` from Caddy on 127.0.0.1 and compares it with the release's `index.html`; if it does not match within 10 s it switches back and exits non-zero;
 5. keeps the 5 newest releases plus the one that was live before.
 
-Manual deploy, from this checkout next to the yomi-tv one:
-
-```sh
-deploy/deploy-tv.sh --host 46.225.188.65 --build [--skip-tests] [--version v0.1.1] [--force-dirty]
-deploy/deploy-tv.sh --host 46.225.188.65 --list                 # * marks the live release
-deploy/deploy-tv.sh --host 46.225.188.65 --switch v0.1.0        # rollback (as the admin)
-```
-
-`--build` runs `npm test` and `npm run build` in `../yomi-tv` first (`--tv-dir` or `YOMI_TV_DIR` to change); without it the existing `dist/` is deployed. The version defaults to `git describe` plus `manual.<UTC time>`, so it never collides with a release tag. It logs in with `~/.ssh/yomi-tv-manual-deploy` and signs with `~/.ssh/yomi-connect-release`. Nothing needs restarting: Caddy follows the symlink.
+Manual deploys and rollbacks run from a yomi-tv checkout with its `scripts/deploy-tv.sh` (`--build`, `--list`, `--switch <version>`; see yomi-tv's `docs/operations.md`). It logs in as `deploy-tv` with `~/.ssh/yomi-tv-manual-deploy`, signs with `~/.ssh/yomi-connect-release`, and for `--list` and `--switch` logs in as the admin and runs `sudo yomi-tv-activate`. The archive and header format is defined here by `tv-activate.sh`; a change to it needs yomi-tv too (its tests pack with a copy in `deploy/test/tv_pack.sh`). Nothing needs restarting: Caddy follows the symlink.
 
 Caching: `/` and `/index.html` get `Cache-Control: no-cache`, `/assets/` (Vite's hashed names) `public, max-age=31536000, immutable`. There is no fallback to `index.html`. The site deliberately has no Content-Security-Policy (the app talks to any home server) and no `X-Frame-Options` (the TV platform may embed it).
 
@@ -173,7 +165,7 @@ Everything lives in `deploy/`:
 | `remote-setup.sh` | Runs either setup on its machine from this checkout |
 | `activate.sh`, `tv-activate.sh` | Installed as `yomi-connect-activate` and `yomi-tv-activate` (see above) |
 | `backup.sh`, `watchdog.sh` | Daily backup; restart a service that stops answering |
-| `deploy.sh`, `deploy-tv.sh` | Manual deploys from the Mac |
+| `deploy.sh` | Manual Connect deploys from the Mac (the TV app's is yomi-tv's `scripts/deploy-tv.sh`) |
 | `files/` | systemd units and timers, Caddyfile and PowerDNS templates, sshd/fail2ban/unattended-upgrades config |
 | `test/` | Script tests: `deploy/test/run.sh` (shellcheck plus all `*_test.sh`; uses Docker on macOS, runs in CI). With Docker also `smoke_container.sh`, `smoke_secondary.sh` and `e2e_systemd.sh` |
 
