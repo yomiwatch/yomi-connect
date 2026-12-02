@@ -24,3 +24,10 @@ deploy/test/run.sh                           # deploy scripts (Docker on macOS)
 YOMI_DNS=memory go run ./cmd/yomi-connect    # DNS records only in memory
 curl -s -X POST localhost:8080/v1/pair
 ```
+
+## License
+
+Yomi Connect is licensed under the [GNU Affero General Public License v3.0](LICENSE)
+(AGPL-3.0). If you run a modified version of the service for others over a network, you must
+offer them its source code. The protocol and the Go client that servers use are in
+[yomi-connect-sdk-go](https://github.com/yomiwatch/yomi-connect-sdk-go) (MPL-2.0).
