@@ -11,6 +11,10 @@ name: Release
 # Release assets are never overwritten: a run fails if an asset with the same
 # name but other content exists.
 #
+# A release published with an empty description gets notes drafted from the
+# commits since the previous release (scripts/release-notes.sh, the notes
+# job); a description you wrote yourself is left alone.
+#
 # Settings (see docs/operations.md, "GitHub"):
 #   environment "release-signing" with secret RELEASE_SIGNING_KEY (private SSH
 #     key whose public half is in RELEASE_SIGNING_PUBKEYS on the VPS)
@@ -33,6 +37,30 @@ env:
   VERSION: ${{ github.event.release.tag_name }}
 
 jobs:
+  # Independent of the other jobs: failing here stops none of them.
+  notes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # edit the release description
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }} # the commit the release tag points to
+          fetch-depth: 0 # all history and tags, to find the previous release
+          persist-credentials: false
+      - name: Draft the notes when the description is empty
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          body=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""')
+          if [ -n "$(printf '%s' "$body" | tr -d '[:space:]')" ]; then
+            echo "$VERSION already has a description; leaving it"
+            exit 0
+          fi
+          scripts/release-notes.sh --to "$VERSION" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+          gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
+
   test:
     runs-on: ubuntu-latest
     steps:

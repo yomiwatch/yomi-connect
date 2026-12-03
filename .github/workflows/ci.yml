@@ -35,10 +35,11 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck -x deploy/*.sh deploy/test/*.sh
+        run: shellcheck -x deploy/*.sh deploy/test/*.sh scripts/*.sh scripts/test/*.sh
       - name: script tests
         run: |
           for t in deploy/test/*_test.sh; do
             echo "== $t"
             bash "$t"
           done
+          bash scripts/test/release_notes_test.sh

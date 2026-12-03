@@ -73,6 +73,8 @@ Publishing a GitHub release (tag `v1.2.3`; the format `v?MAJOR.MINOR.PATCH[-suff
 4. on failure switches back to the previous release, restarts it and exits non-zero (the workflow fails, with the service log in its output);
 5. keeps the last 5 releases.
 
+GitHub's "Generate release notes" lists merged pull requests only, and this repository commits to `main` directly, so the release workflow drafts them from the commits instead: publish a release with an empty description and its `notes` job fills it in with the output of `scripts/release-notes.sh` (Markdown, grouped by the `Area:` prefix of the commit subjects, since the previous release tag; prereleases do not count as one). Edit the description afterwards if you like. A description you wrote yourself is left alone; to start from the draft, run `scripts/release-notes.sh --tag v0.4.0 > notes.md` locally and publish with `gh release create v0.4.0 --notes-file notes.md`.
+
 Manual deploy from the Mac (emergencies; runs vet and tests, builds, signs with your own release key and uses the same activate command):
 
 ```sh
