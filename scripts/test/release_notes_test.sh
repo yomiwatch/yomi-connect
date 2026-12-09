@@ -81,6 +81,10 @@ out=$("$SCRIPT" --from v0.3.0-rc.1 --to v0.3.0)
 assert_contains "$out" "compare/v0.3.0-rc.1...v0.3.0"
 [[ $out != *"release notes"* ]] || fail_test "commits before --from are listed"
 
+test_case "--link-only prints only the link"
+out=$("$SCRIPT" --link-only --from v0.3.0-rc.1 --to v0.3.0)
+assert_eq "**Full Changelog**: https://github.com/example/tv/compare/v0.3.0-rc.1...v0.3.0" "$out" "link"
+
 test_case "no link for an untagged HEAD"
 commit "Grid: wider posters"
 out=$("$SCRIPT")

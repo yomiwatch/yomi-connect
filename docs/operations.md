@@ -73,8 +73,6 @@ Publishing a GitHub release (tag `v1.2.3`; the format `v?MAJOR.MINOR.PATCH[-suff
 4. on failure switches back to the previous release, restarts it and exits non-zero (the workflow fails, with the service log in its output);
 5. keeps the last 5 releases.
 
-GitHub's "Generate release notes" lists merged pull requests only, and this repository commits to `main` directly, so the release workflow drafts them from the commits instead: publish a release with an empty description and its `notes` job fills it in with the output of `scripts/release-notes.sh` (Markdown, grouped by the `Area:` prefix of the commit subjects, since the previous release tag; prereleases do not count as one). Edit the description afterwards if you like. A description you wrote yourself is left alone; to start from the draft, run `scripts/release-notes.sh --tag v0.4.0 > notes.md` locally and publish with `gh release create v0.4.0 --notes-file notes.md`.
-
 Manual deploy from the Mac (emergencies; runs vet and tests, builds, signs with your own release key and uses the same activate command):
 
 ```sh
@@ -86,6 +84,21 @@ It uses `~/.ssh/yomi-connect-release` to sign, `~/.ssh/yomi-connect-manual-deplo
 Rollback, on the VPS: `sudo yomi-connect-activate --list` and `sudo yomi-connect-activate --switch v1.2.2`.
 
 Known limitation: the signature covers the binary, not the version string, so whoever holds a deploy key can reinstall an older signed release (a downgrade, never unsigned code).
+
+### Release notes
+
+`CHANGELOG.md` holds them, written while working: each change a user notices gets an entry under `## [Unreleased]` in the same commit (rules in `CLAUDE.md`). The `notes` job of the release workflow uses it:
+
+| Step | What happens |
+|------|--------------|
+| While working | entries under `[Unreleased]`: New Features, Changes & Improvements, Bug Fixes, Security |
+| Release or prerelease published, description empty | `scripts/changelog.sh notes vX.Y.Z` becomes the description (headings one level up), plus the *Full Changelog* link |
+| `released` (a release, or a promoted prerelease) | `scripts/changelog.sh release vX.Y.Z` moves `[Unreleased]` under `[X.Y.Z] - date` and commits `Changelog: vX.Y.Z` to main |
+| No entries | `scripts/release-notes.sh` drafts the notes from the commits since the previous release, grouped by `Area:` prefix |
+| A description you wrote yourself | left alone |
+
+- A prerelease (`-rc.1`) shows the `[Unreleased]` entries and leaves them there for the release.
+- `notes` warns "could not push the changelog": run `scripts/changelog.sh release vX.Y.Z` on main and commit `CHANGELOG.md`.
 
 ### Keys
 

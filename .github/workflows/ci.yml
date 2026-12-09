@@ -43,3 +43,4 @@ jobs:
             bash "$t"
           done
           bash scripts/test/release_notes_test.sh
+          bash scripts/test/changelog_test.sh

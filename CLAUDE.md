@@ -1,0 +1,24 @@
+# yomi-connect
+
+## Changelog
+
+`CHANGELOG.md` is the source of the release notes (`docs/operations.md`, "Release notes"). Keep it
+current while working:
+
+- **Every change a user can notice** gets an entry under `## [Unreleased]`, **in the same commit**
+  as the change. Users are the people who run a Yomi server and use Connect for pairing, their
+  `yomi.direct` address and certificate, and internet access, plus their viewers on the TV app.
+  Not for tests, refactoring, CI, tooling, deploy scripts, VPS setup or internal docs.
+- **Sections**, in this order, only when they have entries: `### New Features`,
+  `### Changes & Improvements`, `### Bug Fixes`, `### Security`. With more than a few entries in a
+  section, group them under `#### <topic>` (Pairing, Addresses & certificates, Internet access,
+  Pages, TV app, …).
+- **One entry** = `- **One-line summary.** One or two sentences for users: what changes and where
+  they notice it (the pairing page, the server's address).` Bug fixes start with "Fixed". Write
+  for the people who run Yomi, not for developers: no package names, no endpoints or schema
+  details unless a server admin needs them.
+- **Upgrading:** in bold inside the entry when a server admin must act (for example update
+  yomi-server first).
+- **Update, don't stack:** a later change to something still under `[Unreleased]` edits that
+  entry; a fix of something new in this release is not a separate bug fix.
+- Never edit the section of a released version; the release workflow rolls `[Unreleased]`.
