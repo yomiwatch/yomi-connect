@@ -1,5 +1,16 @@
 # yomi-connect
 
+## SDK first
+
+The Connect protocol is shared through `github.com/yomiwatch/yomi-connect-sdk-go` (repo
+`../yomi-connect-sdk-go`), which yomi-server uses too. Before you build a new feature, check whether
+part of it belongs in the SDK, and do that part there first:
+
+- **In the SDK:** message types, the protocol and logic the server side needs as well. Add it there
+  with its changelog entry, tag a new version, then move this service to that version.
+- **Never a local copy** of a type or protocol detail that the SDK has or should have.
+- **Here:** only what is this service's own.
+
 ## Changelog
 
 `CHANGELOG.md` is the source of the release notes (`docs/operations.md`, "Release notes"). Keep it
