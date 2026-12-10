@@ -127,7 +127,7 @@ Older versions of Yomi Connect answer 404 `not_found`.
 
 `POST /v1/pair` (request a pairing code):
 
-The body is optional. A TV that binds the code to itself generates a random secret and sends only its hash, `{"secretHash": "<base64url without padding of SHA-256(secret)>"}` (`protocol.PairStartRequest`). Yomi Connect stores the hash with the code and hands it to the server that claims the code; the server then requires the secret itself when the TV exchanges the code, so a code read off the screen by someone else is useless to them. Yomi Connect never sees the secret. Without a body (or with `{}`) the code is not bound, as for older TVs. A non-empty body must be JSON whatever its `Content-Type` (`text/plain` avoids a CORS preflight; `application/json` is allowed by the preflight).
+The body is optional. A TV that binds the code to itself generates a random secret and sends only its hash, `{"secretHash": "<base64url without padding of SHA-256(secret)>"}` (`protocol.PairStartRequest`). Yomi Connect stores the hash with the code and hands it to the server that claims the code; the server then requires the secret itself when the TV exchanges the code, so a code read off the screen by someone else is useless to them. Yomi Connect never sees the secret. Without a body (or with `{}`) the code is not bound, as for older TVs; yomi-server from the release after 0.7.0 refuses to claim such a code (`tv_app_too_old`: the TV app has to be updated), since anyone who learns it could redeem it. A non-empty body must be JSON whatever its `Content-Type` (`text/plain` avoids a CORS preflight; `application/json` is allowed by the preflight).
 
 | Status | Meaning |
 |---|---|
@@ -152,7 +152,7 @@ The body is optional. A TV that binds the code to itself generates a random secr
 
 | Status | Meaning |
 |---|---|
-| 200 | Paired; `{"secretHash": ...}` (`protocol.ClaimResponse`) with the hash the TV sent when it requested the code, or `{}` if the code is not bound. Older versions of Yomi Connect answered 204 without a body; `client.ClaimPairing` treats that as an unbound code |
+| 200 | Paired; `{"secretHash": ...}` (`protocol.ClaimResponse`) with the hash the TV sent when it requested the code, or `{}` if the code is not bound (which yomi-server from the release after 0.7.0 refuses, see `POST /v1/pair`). Older versions of Yomi Connect answered 204 without a body; `client.ClaimPairing` treats that as an unbound code |
 | 404 | Unknown or malformed code |
 | 409 | Code has already been used |
 | 410 | Code expired |
