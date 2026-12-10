@@ -19,6 +19,10 @@ StateDirectory=yomi-connect
 StateDirectoryMode=0750
 UMask=0077
 LimitNOFILE=65536
+# A runaway service is killed (and restarted) instead of taking the VPS
+# with it.
+MemoryMax=512M
+TasksMax=512
 
 # Hardening
 NoNewPrivileges=yes
