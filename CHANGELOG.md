@@ -6,6 +6,10 @@ use it. New entries go under [Unreleased]; a release moves them under its versio
 
 ## [Unreleased]
 
+### Security
+
+- **Internet access checks can no longer be crowded out.** Connect now also limits the checks of a public address, custom URL or open port per internet address (20 per hour), so a single address with many registered servers can no longer use up the shared budget and delay the setup of internet access for everyone else.
+
 ## [0.4.0] - 2026-12-03
 
 ### Changes & Improvements

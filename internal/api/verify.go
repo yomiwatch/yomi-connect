@@ -29,6 +29,10 @@ import (
 // nonce with the key the server registered.
 const (
 	verifyPerServer, verifyGlobal = 10, 1000 // checks per hour, like reachability checks
+	// verifyPerIP bounds the checks per hour asked for from one source
+	// (prefixKey), so one address with many registered servers cannot use
+	// up verifyGlobal for everyone.
+	verifyPerIP = 20
 	// verifyRetry is how long an update for the same public address waits
 	// after a failed check before Connect checks again.
 	verifyRetry = 10 * time.Minute
@@ -37,16 +41,19 @@ const (
 	reverifyAge = 24 * time.Hour
 	// reverifyBatch bounds the servers checked again per ReverifyDue.
 	reverifyBatch = 500
-	// maxProofBody bounds the proof route's answer.
-	maxProofBody = 4 << 10
+	// maxProofBody bounds the body of the proof route's answer, and
+	// maxProofAnswer the whole answer (status line and headers included).
+	maxProofBody   = 4 << 10
+	maxProofAnswer = 16 << 10
 )
 
 // verifyAddress decides whether a's public address is published, based on
 // cur (the stored state, which matches DNS): a verification of the same
 // address is kept; after a failed check of the same address the result
 // stands for verifyRetry; otherwise Connect checks now, within the
-// per-server and global limits.
-func (s *Service) verifyAddress(ctx context.Context, cur store.Server, a store.Address) store.Address {
+// per-server, per-source (sourceKey, the requester's prefixKey) and global
+// limits.
+func (s *Service) verifyAddress(ctx context.Context, cur store.Server, a store.Address, sourceKey string) store.Address {
 	now := s.cfg.Now()
 	if cur.PublicIP == a.PublicIP && cur.PublicPort == a.PublicPort {
 		switch {
@@ -58,9 +65,7 @@ func (s *Service) verifyAddress(ctx context.Context, cur store.Server, a store.A
 			return a
 		}
 	}
-	// The global cap is counted last, so only checks within a server's own
-	// budget can use it up.
-	if !s.verify.Allow(cur.ID) || !s.verifyAll.Allow(globalKey) {
+	if !s.allowCheck(cur.ID, sourceKey) {
 		a.PublicCheck = protocol.PublicCheckRateLimited
 		return a
 	}
@@ -70,6 +75,13 @@ func (s *Service) verifyAddress(ctx context.Context, cur store.Server, a store.A
 		a.PublicVerifiedAt = now
 	}
 	return a
+}
+
+// allowCheck counts a check of a public address or custom URL for server id
+// asked for from sourceKey. The global cap is counted last, so only checks
+// within the server's and the source's own budgets can use it up.
+func (s *Service) allowCheck(id, sourceKey string) bool {
+	return s.verify.Allow(id) && s.verifyIP.Allow(sourceKey) && s.verifyAll.Allow(globalKey)
 }
 
 // addressRecordIP is the IP <id>.<zone> points at for a: the public IP once
@@ -94,7 +106,7 @@ func dialResult(err error) string {
 // checkPublic checks that ip:port is srv over IPv4, within ReachTimeout, and
 // returns a protocol.PublicCheck* result. It sends one GET to the proof
 // route over a TLS connection whose certificate must be valid for
-// <id>.<zone>, and reads at most maxProofBody of the answer.
+// <id>.<zone>, and reads at most maxProofAnswer of the answer.
 func (s *Service) checkPublic(ctx context.Context, srv store.Server, ip string, port int) string {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil || port < 1 || port > 65535 {
@@ -143,7 +155,9 @@ func (s *Service) checkProof(ctx context.Context, srv store.Server, addr netip.A
 	if err := req.Write(tc); err != nil {
 		return protocol.PublicCheckNoProof
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(tc), req)
+	// Bound the whole answer: http.ReadResponse puts no limit on the status
+	// line and headers.
+	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(tc, maxProofAnswer)), req)
 	if err != nil {
 		return protocol.PublicCheckNoProof
 	}

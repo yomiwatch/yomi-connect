@@ -85,6 +85,7 @@ const (
 	configPerServer, configPer64                 = 30, 60     // per hour
 	signedPer64                                  = 600        // signed requests, per minute
 	reachPerServer, reachGlobal                  = 10, 1000   // reachability checks, per hour
+	reachPerIP                                   = 20         // reachability checks, per hour per source (prefixKey)
 	rememberPer64                                = 60         // GET /remember, per minute
 
 	// newServerAge is how long a server counts as new for the global pools
@@ -115,8 +116,8 @@ type Service struct {
 	acme, acmeSetIP, acmeSetAll       *ratelimit.Limiter
 	address, configServer, configIP   *ratelimit.Limiter
 	signedIP                          *ratelimit.Limiter
-	reach, reachAll                   *ratelimit.Limiter
-	verify, verifyAll                 *ratelimit.Limiter // checks of public addresses
+	reach, reachIP, reachAll          *ratelimit.Limiter
+	verify, verifyIP, verifyAll       *ratelimit.Limiter // checks of public addresses and custom URLs
 	remember                          *ratelimit.Limiter // GET /remember
 }
 
@@ -174,8 +175,10 @@ func New(cfg Config, st *store.Store, d dns.Provider, p *pairing.Manager) *Servi
 	s.configIP = lim(configPer64, time.Hour)
 	s.signedIP = lim(signedPer64, time.Minute)
 	s.reach = lim(reachPerServer, time.Hour)
+	s.reachIP = lim(reachPerIP, time.Hour)
 	s.reachAll = lim(reachGlobal, time.Hour)
 	s.verify = lim(verifyPerServer, time.Hour)
+	s.verifyIP = lim(verifyPerIP, time.Hour)
 	s.verifyAll = lim(verifyGlobal, time.Hour)
 	s.remember = lim(rememberPer64, time.Minute)
 	s.routes()
@@ -444,7 +447,7 @@ func (s *Service) setCustomURL(w http.ResponseWriter, r *http.Request, id, u str
 		return
 	}
 	defer unlock()
-	if err := s.st.SetAddress(r.Context(), id, s.verifyCustom(r.Context(), cur, u)); errors.Is(err, store.ErrBlocked) {
+	if err := s.st.SetAddress(r.Context(), id, s.verifyCustom(r.Context(), cur, u, prefixKey(s.clientIP(r)))); errors.Is(err, store.ErrBlocked) {
 		serverBlocked(w)
 		return
 	} else if err != nil {
@@ -474,7 +477,7 @@ func (s *Service) setLANAddress(w http.ResponseWriter, r *http.Request, id strin
 	}
 	defer unlock()
 	if a.PublicIP != "" {
-		a = s.verifyAddress(r.Context(), cur, a)
+		a = s.verifyAddress(r.Context(), cur, a, prefixKey(s.clientIP(r)))
 	}
 	// Servers registered before the LAN name have no lan.<id> record yet:
 	// write it on their first update, even with an unchanged LAN IP.

@@ -38,8 +38,9 @@ func (s *Service) handleReachability(w http.ResponseWriter, r *http.Request, srv
 		writeError(w, http.StatusBadRequest, protocol.CodeNoPublicIP, "the request did not come from a public IPv4 address")
 		return
 	}
-	// The global cap is counted last, so only valid checks can use it up.
-	if !s.reachAll.Allow(globalKey) {
+	// The global cap is counted last, so only valid checks within the
+	// source's own budget can use it up.
+	if !s.reachIP.Allow(prefixKey(ip)) || !s.reachAll.Allow(globalKey) {
 		tooMany(w)
 		return
 	}

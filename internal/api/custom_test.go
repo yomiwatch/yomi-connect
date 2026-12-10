@@ -244,3 +244,20 @@ func TestCheckCustomDue(t *testing.T) {
 		t.Fatal("still known after a failed daily check")
 	}
 }
+
+// Checks of custom URLs share the per-address budget with checks of public
+// addresses.
+func TestCustomURLCheckLimitPerIP(t *testing.T) {
+	e := newEnv(t)
+	e.useChecks(t, "203.0.113.7:4000")
+	c, priv := e.newServerKey(t)
+	e.yomi.addHost("media.mydomain.example", c.ID)
+	body := `{"customURL":"https://media.mydomain.example"}`
+	if rec := e.addressRec(priv, c.ID, "203.0.113.7:4000", "", body); rec.Code != 204 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	srv, _ := e.st.GetServer(ctx, c.ID)
+	if srv.CustomVerified() || srv.CustomCheck != protocol.PublicCheckRateLimited || e.dials.n() != 20 {
+		t.Fatalf("dials %d, stored %+v", e.dials.n(), srv)
+	}
+}

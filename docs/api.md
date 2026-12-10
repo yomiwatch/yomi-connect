@@ -121,7 +121,7 @@ The body is `{"port": 8098}` (`protocol.ReachabilityRequest`). Yomi Connect conn
 | 400 | `invalid_json`, `invalid_port` (not between 1 and 65535) or `no_public_ip` (the request did not come from a public IPv4 address) |
 | 401 | `invalid_signature` |
 | 403 | `forbidden`: signed for a different server's `{id}` |
-| 429 | Too many checks (10 per hour per server, 1000 per hour in total) |
+| 429 | Too many checks (10 per hour per server, 20 per hour per source address, 1000 per hour in total) |
 
 Older versions of Yomi Connect answer 404 `not_found`.
 
@@ -169,8 +169,8 @@ Per-IP limits count IPv4 addresses one by one and IPv6 per /64, unless they say 
 - Claiming: 10 per minute per server and per IP. Failed claims (unknown or malformed code): 20 per hour per server and 20 per hour per IP (IPv6 per /48); after that 429 until the hour is up. On top of that there are two global pools of 3000 failed claims per hour: one shared by servers registered less than 24 hours ago, one shared by older servers. When a pool is used up, the servers of that class get 429 for every claim (also with a valid code) until the window ends; the other class is not affected.
 - Configuration (`GET /v1/config`): 30 per hour per server and 60 per hour per IP.
 - Changing the address (`PUT /v1/servers/{id}/address`): 40 per hour per server (429). DNS is only called for a record whose IP changes (a new port alone is still stored). Switching to a custom URL deletes both of the server's A records. Updates for one server are serialized, so DNS and the database cannot diverge.
-- Reachability checks (`POST /v1/servers/{id}/reachability`): 10 per hour per server (every request counts) and 1000 per hour in total (only valid requests from a public IPv4 address count).
-- Checks of a public address (with `publicPort`) or a custom URL: 10 per hour per server and 1000 per hour in total, shared with the daily re-checks and the hourly retries of custom URLs; beyond that the update answers `publicCheck: rate_limited` and the name stays on the LAN IP (a custom URL stays unverified until a later check).
+- Reachability checks (`POST /v1/servers/{id}/reachability`): 10 per hour per server (every request counts), 20 per hour per source address and 1000 per hour in total (only valid requests from a public IPv4 address within their source's budget count), so one address with many registered servers cannot use up the total.
+- Checks of a public address (with `publicPort`) or a custom URL: 10 per hour per server, 20 per hour per source address of the update (IPv6 per /48) and 1000 per hour in total, shared with the daily re-checks and the hourly retries of custom URLs; beyond that the update answers `publicCheck: rate_limited` and the name stays on the LAN IP (a custom URL stays unverified until a later check).
 - ACME (`PUT`/`DELETE /v1/servers/{id}/acme-challenge`): 20 per hour per server; setting a challenge is also limited to 60 per hour per IP (IPv6 per /48) and 500 per hour in total, to protect the Let's Encrypt rate limit that all servers share until the zone is on the Public Suffix List. At most 4 distinct TXT values at a time on `_acme-challenge.<id>.<zone>`; a fifth returns 409 (clear old values first). Setting the same value again does not create a second record.
 - Remember pass (`GET /remember`): 60 per minute per IP; beyond that a 429 page with `Retry-After: 60`. The other pages have no limit (they never touch the database).
 - Every rate limiter tracks at most 100,000 keys; when it is full, a new key evicts an arbitrary tracked one (which then starts a fresh window), so filling the table from many addresses (an IPv6 /48 holds 65,536 /64s) cannot lock out new callers. The global caps use a single key and are never evicted. Where a /64 limit and a /48 limit both apply (registration, `POST /v1/pair`), the /48 is checked before the /64 key is stored, and a /64 over its own limit does not count against its /48.

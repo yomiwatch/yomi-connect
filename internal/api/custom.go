@@ -34,9 +34,9 @@ const (
 // verifyCustom returns the address to store for custom URL u, based on cur
 // (the stored state): the verification of the same URL is kept; after a
 // failed check of the same URL the result stands for verifyRetry;
-// otherwise Connect checks now, within the per-server and global limits.
-// A new URL starts unverified.
-func (s *Service) verifyCustom(ctx context.Context, cur store.Server, u string) store.Address {
+// otherwise Connect checks now, within the per-server, per-source
+// (sourceKey) and global limits. A new URL starts unverified.
+func (s *Service) verifyCustom(ctx context.Context, cur store.Server, u, sourceKey string) store.Address {
 	a := store.Address{CustomURL: u}
 	now := s.cfg.Now()
 	if cur.CustomURL == u {
@@ -49,7 +49,7 @@ func (s *Service) verifyCustom(ctx context.Context, cur store.Server, u string) 
 			return a
 		}
 	}
-	if !s.verify.Allow(cur.ID) || !s.verifyAll.Allow(globalKey) {
+	if !s.allowCheck(cur.ID, sourceKey) {
 		a.CustomCheck = protocol.PublicCheckRateLimited
 		return a
 	}

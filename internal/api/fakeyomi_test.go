@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -37,7 +38,7 @@ type fakeYomi struct {
 	keys   map[string]ed25519.PrivateKey
 	hosts  map[string]string // custom URL host -> server id
 	certs  map[string]*tls.Certificate
-	mode   string   // "", "wrong_cert", "no_proof" (404), "bad_sig", "garbage"
+	mode   string   // "", "wrong_cert", "no_proof" (404), "bad_sig", "garbage", "huge_header"
 	proofs []string // Host + nonce of each proof request
 }
 
@@ -152,6 +153,19 @@ func (f *fakeYomi) serve(w http.ResponseWriter, r *http.Request) {
 	sig, err := protocol.SignProof(priv, id, nonce)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if mode == "huge_header" {
+		// A valid proof behind a 1 MB header line.
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		body, _ := json.Marshal(protocol.ProofResponse{Signature: sig})
+		fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nX-Pad: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			strings.Repeat("a", 1<<20), len(body), body)
+		buf.Flush()
 		return
 	}
 	json.NewEncoder(w).Encode(protocol.ProofResponse{Signature: sig})

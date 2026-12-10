@@ -448,3 +448,51 @@ func TestPublicOnlyUnblock(t *testing.T) {
 		t.Fatalf("response %+v", res)
 	}
 }
+
+// useChecks has two new servers each use their 10 checks of a public
+// address from remote, 20 in all.
+func (e *env) useChecks(t *testing.T, remote string) {
+	t.Helper()
+	for range 2 {
+		c, priv := e.newServerKey(t)
+		for i := range 10 {
+			body := `{"lanIP":"192.168.2.6","port":8098,"publicPort":` + []string{"8098", "9443"}[i%2] + `}`
+			if res := addressResponse(t, e.addressRec(priv, c.ID, remote, "", body)); res.PublicCheck != protocol.PublicCheckOK {
+				t.Fatalf("check %d: %+v", i, res)
+			}
+		}
+	}
+}
+
+// Checks are also limited per source address (20 per hour), so one address
+// with many registered servers cannot use up the global budget for everyone.
+func TestPublicCheckLimitPerIP(t *testing.T) {
+	e := newEnv(t)
+	e.useChecks(t, "203.0.113.7:4000")
+	c, priv := e.newServerKey(t)
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicBody))
+	if res.PublicIP != "" || res.PublicCheck != protocol.PublicCheckRateLimited || e.dials.n() != 20 {
+		t.Fatalf("dials %d, response %+v", e.dials.n(), res)
+	}
+	// Another address has its own budget.
+	if res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.8:4000", "", publicBody)); res.PublicCheck != protocol.PublicCheckOK {
+		t.Fatalf("other address: %+v", res)
+	}
+	e.clock.Add(time.Hour)
+	o, privO := e.newServerKey(t)
+	if res := addressResponse(t, e.addressRec(privO, o.ID, "203.0.113.7:4000", "", publicBody)); res.PublicCheck != protocol.PublicCheckOK {
+		t.Fatalf("after an hour: %+v", res)
+	}
+}
+
+// Connect reads at most a few KB of the proof route's answer, headers
+// included, so a server cannot make it buffer an endless header line.
+func TestPublicCheckBoundsTheAnswer(t *testing.T) {
+	e := newEnv(t)
+	e.yomi.setMode("huge_header")
+	c, priv := e.newServerKey(t)
+	res := addressResponse(t, e.addressRec(priv, c.ID, "203.0.113.7:4000", "", publicBody))
+	if res.PublicIP != "" || res.PublicCheck != protocol.PublicCheckNoProof {
+		t.Fatalf("response %+v", res)
+	}
+}

@@ -287,3 +287,27 @@ func TestReachabilitySilentTargetGivesNoTLS(t *testing.T) {
 		t.Fatalf("took %v; the handshake deadline should end the check", el)
 	}
 }
+
+// Reachability checks are also limited per source address (20 per hour), so
+// one address with many registered servers cannot use up the global budget.
+func TestReachabilityLimitPerIP(t *testing.T) {
+	d := &dialRecorder{dial: refused}
+	e := newReachEnv(t, d)
+	for range 2 {
+		c, priv := e.newServerKey(t)
+		for i := range 10 {
+			if rec := e.reachRec(priv, c.ID, "203.0.113.7:4000", `{"port":8098}`); rec.Code != 200 {
+				t.Fatalf("request %d: %d %s", i+1, rec.Code, rec.Body)
+			}
+		}
+	}
+	c, priv := e.newServerKey(t)
+	rec := e.reachRec(priv, c.ID, "203.0.113.7:4000", `{"port":8098}`)
+	if rec.Code != 429 || errorCode(rec) != protocol.CodeRateLimited || d.n() != 20 {
+		t.Fatalf("21st: %d %s, dialed %d times", rec.Code, rec.Body, d.n())
+	}
+	// Another address has its own budget.
+	if rec := e.reachRec(priv, c.ID, "203.0.113.8:4000", `{"port":8098}`); rec.Code != 200 {
+		t.Fatalf("other address: %d %s", rec.Code, rec.Body)
+	}
+}
