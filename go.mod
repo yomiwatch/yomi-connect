@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/tdewolff/minify/v2 v2.25.0
 	github.com/yomiwatch/yomi-connect-sdk-go v0.1.0
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
