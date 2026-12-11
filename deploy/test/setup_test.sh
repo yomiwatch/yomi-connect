@@ -17,9 +17,6 @@ newkey() { ssh-keygen -q -t ed25519 -N '' -C "$1" -f "$WORK/$1" && cut -d' ' -f1
 MANUAL_KEY=$(newkey test-manual)
 SIGN_OWNER=$(newkey release-owner)
 SIGN_CI=$(newkey release-ci)
-TV_DEPLOY=$(newkey yomi-tv-deploy)
-TV_MANUAL=$(newkey yomi-tv-manual-deploy)
-TV_SIGN_CI=$(newkey yomi-tv-release-ci)
 AGE_KEY=age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
 
 # Writes a valid vps.env plus any extra lines given as arguments.
@@ -40,10 +37,6 @@ SECONDARY_AXFR_IPS="216.218.133.2 2001:470:600::2 198.51.100.0/24"
 TSIG_SECRET=c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0
 PSL_TXT=https://github.com/publicsuffix/list/pull/1234
 TMDB_KEY=abc123
-TV_DEPLOY_PUBKEYS="$TV_DEPLOY
-$TV_MANUAL"
-TV_RELEASE_SIGNING_PUBKEYS="$SIGN_OWNER
-$TV_SIGN_CI"
 EOF
 	local line
 	for line in "$@"; do printf '%s\n' "$line" >>"$WORK/vps.env"; done
@@ -85,8 +78,7 @@ example=$(grep -oE '^(# )?[A-Z_0-9]+=' "$DEPLOY_DIR/vps.env.example" | tr -d '=#
 for v in ADMIN_USER ADMIN_SSH_KEY ADMIN_SUDO DEPLOY_SSH_KEY VPS_IPV4 VPS_IPV6 API_HOST ZONE NS_HOST \
 	HOSTMASTER_EMAIL ACME_EMAIL SECONDARY_NS SECONDARY_AXFR_IPS SECONDARY_NOTIFY_IPS TSIG_KEY_NAME \
 	TSIG_ALGORITHM TSIG_SECRET AXFR_ALLOW_UNSIGNED_IPS PSL_TXT TMDB_KEY PDNS_SERIES BACKUP_DIR BACKUP_KEEP_DAYS AUTO_REBOOT_TIME \
-	DEPLOY_PUBKEYS RELEASE_SIGNING_PUBKEYS BACKUP_AGE_RECIPIENTS DNS_RATELIMIT_QPS TV_APP_HOST \
-	TV_DEPLOY_PUBKEYS TV_RELEASE_SIGNING_PUBKEYS; do
+	DEPLOY_PUBKEYS RELEASE_SIGNING_PUBKEYS BACKUP_AGE_RECIPIENTS DNS_RATELIMIT_QPS; do
 	assert_contains "$example" "$v " "vps.env.example variables"
 done
 
@@ -178,26 +170,6 @@ invalid "API_HOST=Connect.Yomi.Watch" "API_HOST"
 invalid "NS_HOST=ns1.yomi.direct" "NS_HOST must be outside ZONE"
 invalid "HOSTMASTER_EMAIL=host.master@yomi.watch" "HOSTMASTER_EMAIL"
 invalid "ACME_EMAIL=not-an-email" "ACME_EMAIL"
-invalid "TV_APP_HOST=TV-App.yomi.watch" "TV_APP_HOST must be a lowercase DNS name"
-invalid "TV_APP_HOST=https://tv-app.yomi.watch" "TV_APP_HOST must be a lowercase DNS name"
-invalid "TV_APP_HOST=connect.yomi.watch" "TV_APP_HOST must differ"
-invalid "TV_APP_HOST=ns1.yomi.watch" "TV_APP_HOST must differ"
-invalid "TV_APP_HOST=tv.yomi.direct" "TV_APP_HOST must be outside ZONE"
-TV=TV_APP_HOST=tv-app.yomi.watch
-invalid "$TV" 'TV_DEPLOY_PUBKEYS=' "TV_DEPLOY_PUBKEYS is required with TV_APP_HOST"
-invalid "$TV" 'TV_RELEASE_SIGNING_PUBKEYS=' "TV_RELEASE_SIGNING_PUBKEYS is required with TV_APP_HOST"
-invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$ADMIN_KEY\"" "TV_DEPLOY_PUBKEYS must be separate keys, not ADMIN_SSH_KEY"
-invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$MANUAL_KEY\"" "is also a Connect deploy key"
-invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$DEPLOY_KEY\"" "is also a Connect deploy key"
-invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$TV_DEPLOY"$'\n'"$TV_DEPLOY\"" "TV_DEPLOY_PUBKEYS: the key"
-invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$SIGN_CI\"" "is also a release signing key"
-invalid "$TV" "TV_DEPLOY_PUBKEYS=\"$TV_SIGN_CI\"" "TV_RELEASE_SIGNING_PUBKEYS: '"
-invalid "$TV" "TV_DEPLOY_PUBKEYS='restrict $TV_DEPLOY'" "TV_DEPLOY_PUBKEYS: 'restrict"
-invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$ADMIN_KEY\"" "TV_RELEASE_SIGNING_PUBKEYS must not contain ADMIN_SSH_KEY"
-invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$DEPLOY_KEY\"" "TV_RELEASE_SIGNING_PUBKEYS: '"
-invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$TV_MANUAL\"" "signing keys must be separate keys"
-invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$TV_SIGN_CI"$'\n'"$TV_SIGN_CI\"" "listed twice"
-invalid "$TV" "TV_RELEASE_SIGNING_PUBKEYS=\"$TV_SIGN_CI"$'\n'"$(cut -d' ' -f1,2 <<<"$SIGN_CI") yomi-tv-release-ci\"" "two keys have the comment 'yomi-tv-release-ci'"
 invalid 'SECONDARY_NS="ns2.he.net bad_name"' "SECONDARY_NS: 'bad_name'"
 invalid 'SECONDARY_AXFR_IPS="1.2.3.4/40"' "SECONDARY_AXFR_IPS"
 invalid 'SECONDARY_AXFR_IPS=""' "SECONDARY_AXFR_IPS is empty"
@@ -289,48 +261,19 @@ caddy=$(rendered render_caddyfile "ACME_EMAIL=ops@yomi.watch" "API_HOST=api.exam
 assert_contains "$caddy" "email ops@yomi.watch"
 assert_contains "$caddy" "api.example.org {"
 
-# The Connect site alone, as render_caddyfile rendered it before TV_APP_HOST.
-connect_site() { render_template "$FILES/Caddyfile.tmpl" CADDY_EMAIL_LINE CADDY_ADMIN_SOCKET API_HOST; }
-
-test_case "Caddyfile without TV_APP_HOST is exactly the Connect site"
-plain=$(rendered connect_site)
-assert_eq "$plain" "$(rendered render_caddyfile)" "Caddyfile without TV_APP_HOST"
-assert_eq "$plain" "$(rendered render_caddyfile "TV_APP_HOST=")" "Caddyfile with an empty TV_APP_HOST"
-assert_not_contains "$plain" "file_server"
-assert_not_contains "$plain" "yomi-tv"
-check_config "TV_APP_HOST="
-assert_eq 0 "$RC" "exit code with an empty TV_APP_HOST"
-
-test_case "Caddyfile with TV_APP_HOST adds a static site for the TV app"
-check_config "TV_APP_HOST=tv-app.yomi.watch."
-assert_eq 0 "$RC" "exit code"
-caddy=$(rendered render_caddyfile "TV_APP_HOST=tv-app.yomi.watch.")
-[[ $caddy == "$plain"$'\n'* ]] || fail_test "the Connect site does not come first, unchanged"
-tv=${caddy#"$plain"}
-assert_contains "$tv" $'\ntv-app.yomi.watch {\n'
-assert_contains "$tv" "root * /var/www/yomi-tv/current"
-assert_contains "$tv" "encode zstd gzip"
-assert_contains "$tv" 'Strict-Transport-Security "max-age=31536000"'
-assert_contains "$tv" 'X-Content-Type-Options "nosniff"'
-assert_contains "$tv" "format json"
-assert_contains "$tv" "@entry path / /index.html"$'\n\t'"header @entry Cache-Control \"no-cache\""
-assert_contains "$tv" "path /assets/*"
-assert_contains "$tv" 'header @hashed Cache-Control "public, max-age=31536000, immutable"'
-assert_contains "$tv" $'\tfile_server\n'
-for no in "Content-Security-Policy \"" "X-Frame-Options \"" try_files reverse_proxy; do
-	assert_not_contains "$tv" "$no" "TV app site"
-done
+test_case "Caddyfile is the Connect site alone (the TV app moved to the website's VPS)"
+caddy=$(rendered render_caddyfile)
+assert_not_contains "$caddy" "file_server"
+assert_not_contains "$caddy" "yomi-tv"
+assert_not_contains "$caddy" "tv-app"
 [[ ! $caddy =~ @[A-Z_]+@ ]] || fail_test "Caddyfile has an unreplaced placeholder ${BASH_REMATCH[0]}"
 # Syntax check with a real Caddy that is recent enough for the Connect site
 # (log_skip needs 2.8+; Debian's own package is older; smoke_container.sh
 # checks with Caddy's repository).
-printf '%s\n' "$plain" >"$WORK/Caddyfile"
-if command -v caddy >/dev/null 2>&1 && caddy adapt --adapter caddyfile --config "$WORK/Caddyfile" >/dev/null 2>&1; then
-	for variant in "TV_APP_HOST=tv-app.yomi.watch" "ACME_EMAIL=ops@yomi.watch"$'\n'"TV_APP_HOST=tv.example.org"; do
-		rendered render_caddyfile "$variant" >"$WORK/Caddyfile"
-		caddy adapt --adapter caddyfile --config "$WORK/Caddyfile" >/dev/null 2>"$WORK/caddy.err" ||
-			fail_test "caddy adapt rejects the Caddyfile ($variant): $(cat "$WORK/caddy.err")"
-	done
+rendered render_caddyfile "ACME_EMAIL=ops@yomi.watch" >"$WORK/Caddyfile"
+if command -v caddy >/dev/null 2>&1 && caddy version 2>/dev/null | grep -qE '^v2\.([89]|[1-9][0-9])\.'; then
+	caddy adapt --adapter caddyfile --config "$WORK/Caddyfile" >/dev/null 2>"$WORK/caddy.err" ||
+		fail_test "caddy adapt rejects the Caddyfile: $(cat "$WORK/caddy.err")"
 else
 	echo "  (no Caddy 2.8+ here; Caddyfile syntax not checked)"
 fi
@@ -497,57 +440,17 @@ else
 	echo "  (visudo not installed; sudoers syntax not checked)"
 fi
 
-test_case "TV app: keys are required with TV_APP_HOST and ignored (with a warning) without it"
+test_case "TV app settings of an old vps.env are ignored, with a warning"
 check_config
 assert_eq 0 "$RC" "exit code"
-assert_contains "$OUT" "TV_DEPLOY_PUBKEYS/TV_RELEASE_SIGNING_PUBKEYS are ignored"
-check_config "TV_APP_HOST=tv-app.yomi.watch"
-assert_eq 0 "$RC" "exit code with TV_APP_HOST"
 assert_not_contains "$OUT" "are ignored"
-# The owner's release key may sign both Connect and TV releases.
-check_config "TV_APP_HOST=tv-app.yomi.watch" "TV_RELEASE_SIGNING_PUBKEYS=\"$SIGN_OWNER\""
-assert_eq 0 "$RC" "exit code with a shared owner signing key"
-
-TVENV=TV_APP_HOST=tv-app.yomi.watch
-test_case "TV app: deploy-tv user with a forced command per key, and sudoers"
-ak=$(rendered render_tv_deploy_authorized_keys "$TVENV")
-assert_contains "$ak" "restrict,command=\"sudo -n /usr/local/sbin/yomi-tv-activate\" $TV_DEPLOY"$'\n'
-assert_contains "$ak" "restrict,command=\"sudo -n /usr/local/sbin/yomi-tv-activate\" $TV_MANUAL"
-assert_eq 2 "$(grep -c '^restrict,command=' <<<"$ak")" "TV deploy keys"
-assert_not_contains "$ak" "yomi-connect-activate"
-assert_not_contains "$ak" "$(cut -d' ' -f2 <<<"$DEPLOY_KEY")" "TV authorized_keys"
-assert_not_contains "$(rendered render_deploy_authorized_keys "$TVENV")" "$(cut -d' ' -f2 <<<"$TV_DEPLOY")" "Connect authorized_keys"
-tv_sudoers=$(rendered render_tv_deploy_sudoers "$TVENV")
-assert_eq "# Managed by yomi-connect setup-vps.sh"$'\n''deploy-tv ALL=(root) NOPASSWD: /usr/local/sbin/yomi-tv-activate ""' "$tv_sudoers" "TV sudoers"
-if command -v visudo >/dev/null 2>&1; then
-	printf '%s\n' "$tv_sudoers" >"$WORK/sudoers"
-	visudo -cqf "$WORK/sudoers" || fail_test "visudo rejects: $tv_sudoers"
-fi
-assert_eq "# Managed by yomi-connect setup-vps.sh: read by yomi-tv-activate."$'\n'"TV_APP_HOST=tv-app.yomi.watch" \
-	"$(rendered render_tv_app_conf "TV_APP_HOST=tv-app.yomi.watch.")" "tv-app.conf"
-
-test_case "TV app: sshd lets deploy-tv log in only with TV_APP_HOST"
-assert_contains "$(rendered render_sshd "$TVENV")" $'\nAllowUsers alice deploy deploy-tv\n'
-assert_contains "$(rendered render_sshd "$TVENV" 'DEPLOY_SSH_KEY=' 'DEPLOY_PUBKEYS=')" $'\nAllowUsers alice deploy-tv\n'
-assert_contains "$(rendered render_sshd)" $'\nAllowUsers alice deploy\n'
-
-test_case "TV app: signers file in the yomi-tv-release namespace only"
-signers=$(rendered render_tv_release_signers "$TVENV")
-assert_contains "$signers" "release-owner namespaces=\"yomi-tv-release\" $(cut -d' ' -f1,2 <<<"$SIGN_OWNER")"$'\n'
-assert_contains "$signers" "yomi-tv-release-ci namespaces=\"yomi-tv-release\" $(cut -d' ' -f1,2 <<<"$TV_SIGN_CI")"
-assert_not_contains "$signers" "yomi-connect-release\""
-assert_not_contains "$signers" "$(cut -d' ' -f2 <<<"$SIGN_CI")" "TV signers (Connect's CI key)"
-printf '%s\n' "$signers" >"$WORK/tv-signers"
-# tv_sig <key> <namespace>: signs the payload afresh.
-tv_sig() { rm -f "$WORK/payload.sig" && ssh-keygen -q -Y sign -f "$WORK/$1" -n "$2" "$WORK/payload" >/dev/null 2>&1; }
-verifies() { ssh-keygen -Y verify -f "$WORK/$1" -I "$2" -n "$3" -s "$WORK/payload.sig" <"$WORK/payload" >/dev/null 2>&1; }
-tv_sig yomi-tv-release-ci yomi-tv-release
-verifies tv-signers yomi-tv-release-ci yomi-tv-release || fail_test "a TV signature does not verify with the rendered TV signers file"
-tv_sig release-owner yomi-connect-release
-! verifies tv-signers release-owner yomi-connect-release || fail_test "a Connect signature verifies with the TV signers file"
-tv_sig release-owner yomi-tv-release
-verifies tv-signers release-owner yomi-tv-release || fail_test "the owner's TV signature does not verify with the TV signers file"
-! verifies signers release-owner yomi-tv-release || fail_test "a TV signature verifies with Connect's signers file"
+for line in "TV_APP_HOST=tv-app.yomi.watch" "TV_DEPLOY_PUBKEYS=\"$MANUAL_KEY\"" "TV_RELEASE_SIGNING_PUBKEYS=\"$SIGN_OWNER\""; do
+	check_config "$line"
+	assert_eq 0 "$RC" "exit code with $line"
+	assert_contains "$OUT" "TV_APP_HOST, TV_DEPLOY_PUBKEYS and TV_RELEASE_SIGNING_PUBKEYS are ignored"
+done
+assert_not_contains "$(rendered render_caddyfile "TV_APP_HOST=tv-app.yomi.watch")" "tv-app"
+assert_contains "$(rendered render_sshd "TV_APP_HOST=tv-app.yomi.watch")" $'\nAllowUsers alice deploy\n'
 
 test_case "NS records and SOA contact"
 out=$(
@@ -609,10 +512,10 @@ assert_eq two "$(cat "$WORK/out/file")" "content"
 test_case "static files are present for every unit and template the script installs"
 for f in yomi-connect.service.tmpl yomi-connect-backup.service.tmpl yomi-connect-backup.timer \
 	yomi-connect-watchdog.service yomi-connect-watchdog.timer sshd-hardening.conf.tmpl \
-	fail2ban-yomi.local powerdns.pref pdns.conf.tmpl Caddyfile.tmpl Caddyfile-tv-app.tmpl unattended-upgrades.conf.tmpl; do
+	fail2ban-yomi.local powerdns.pref pdns.conf.tmpl Caddyfile.tmpl unattended-upgrades.conf.tmpl; do
 	assert_file_exists "$DEPLOY_DIR/files/$f"
 done
-for f in activate.sh backup.sh watchdog.sh tv-activate.sh; do
+for f in activate.sh backup.sh watchdog.sh; do
 	assert_file_exists "$DEPLOY_DIR/$f"
 done
 if command -v systemd-analyze >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then

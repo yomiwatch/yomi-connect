@@ -70,7 +70,7 @@ d=$REMOTE/yomi-connect-deploy
 assert_file_missing "$d/stale.sh"
 assert_file_missing "$d/deploy"
 assert_file_missing "$d.new"
-for f in setup-vps.sh activate.sh backup.sh watchdog.sh tv-activate.sh files/pdns.conf.tmpl vps.env; do
+for f in setup-vps.sh activate.sh backup.sh watchdog.sh files/pdns.conf.tmpl vps.env; do
 	assert_file_exists "$d/$f"
 done
 assert_file_missing "$d/test"

@@ -31,7 +31,7 @@ Yomi Connect pairs TVs with Yomi servers and gives every server a name with a va
 - **One VPS without Docker**: Caddy and PowerDNS from their own Debian repositories, Connect as a static Go binary under a sandboxed systemd unit. Fewer moving parts, and every part is updated by unattended-upgrades.
 - **Own DNS with PowerDNS** (SQLite backend, HTTP API). Hosted DNS limits records per zone (Cloudflare's free plan: 200), which a public product outgrows; CoreDNS has no write API; writing a DNS server ourselves is a correctness and abuse risk. Connect only ever changes rrsets through the API on localhost.
 - **An own secondary name server** (NSD on a second VPS at another location), fed by AXFR and NOTIFY with TSIG, so names keep resolving while the primary reboots or is down.
-- **Releases are signed.** GitHub Actions builds, signs (a separate environment) and deploys over SSH to a user that can only run the activate command, which accepts only binaries signed by a listed key and rolls back when `/healthz` fails. A stolen deploy key alone cannot install code. The same mechanism deploys the TV app.
+- **Releases are signed.** GitHub Actions builds, signs (a separate environment) and deploys over SSH to a user that can only run the activate command, which accepts only binaries signed by a listed key and rolls back when `/healthz` fails. A stolen deploy key alone cannot install code. The TV app, on the website's VPS since December 2026, is deployed the same way.
 - **Backups** are encrypted with age on the VPS and pulled from elsewhere; the VPS holds no credentials for off-site storage.
 
 ## Not done on purpose
