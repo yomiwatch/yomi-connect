@@ -44,3 +44,6 @@ jobs:
           done
           bash scripts/test/release_notes_test.sh
           bash scripts/test/changelog_test.sh
+          bash scripts/test/check_docs_test.sh
+      - name: no server addresses in the docs
+        run: bash scripts/check-docs.sh

@@ -4,10 +4,10 @@ The runbook for the one live installation. The API it serves is in [api.md](api.
 
 ## The machines
 
-| Machine | Address | Runs |
+| Machine | Names | Runs |
 |---|---|---|
-| Primary (`connect.yomi.watch`, `ns1.yomi.watch`) | `46.225.188.65`, `2a01:4f8:1c19:77ae::1` | Caddy, yomi-connect, PowerDNS (primary for `yomi.direct`) |
-| Secondary (`ns2.yomi.watch`) | `5.222.26.46`, `2a01:4f9:c01d:1352::1` | NSD, a secondary for `yomi.direct` |
+| Primary | `connect.yomi.watch`, `ns1.yomi.watch` | Caddy, yomi-connect, PowerDNS (primary for `yomi.direct`) |
+| Secondary | `ns2.yomi.watch` | NSD, a secondary for `yomi.direct` |
 
 Both run Debian 12 or 13, without Docker. On the primary:
 
@@ -17,12 +17,12 @@ Both run Debian 12 or 13, without Docker. On the primary:
 | yomi-connect (static binary under systemd, hardened unit) | GitHub release, `/opt/yomi-connect/releases/<version>/` | 127.0.0.1:8080 |
 | PowerDNS Authoritative 4.9 (SQLite backend, authoritative for `yomi.direct`) | `repo.powerdns.com` (`auth-49`, pinned in `/etc/apt/preferences.d/yomi-powerdns`); Debian 12's own 4.7 is too old for the API's rrset filtering | 53 (tcp + udp); API on 127.0.0.1:8081 |
 
-The settings of both machines are in `deploy/vps.env` and `deploy/secondary.env` (ignored by git; keep them `chmod 600`). The server names live on `yomi.direct`, a domain of their own apart from `yomi.watch`, so a blocklist that acts on a whole domain after abuse of one server never hits the website, `connect.yomi.watch` or its mail.
+The settings of both machines are in `deploy/vps.env` and `deploy/secondary.env` (ignored by git; keep them `chmod 600`). Their addresses and the admin user live only there: this repository is public, so its docs name the machines by host name and the user as `<admin>` (`scripts/check-docs.sh`, run by CI, refuses a public IP address in a document). The server names live on `yomi.direct`, a domain of their own apart from `yomi.watch`, so a blocklist that acts on a whole domain after abuse of one server never hits the website, `connect.yomi.watch` or its mail.
 
 ## Day to day
 
 - Logs: `journalctl -u yomi-connect`, `-u pdns`, `-u caddy`, `-u yomi-connect-watchdog`, `-t yomi-connect-activate`; on the secondary `-u nsd`.
-- Health (`/healthz` answers 404 from outside): `ssh <admin>@46.225.188.65 curl -fsS 127.0.0.1:8080/healthz` gives `{"status":"ok","version":"v1.2.3"}`.
+- Health (`/healthz` answers 404 from outside): `ssh <admin>@connect.yomi.watch curl -fsS 127.0.0.1:8080/healthz` gives `{"status":"ok","version":"v1.2.3"}`.
 - Watchdog (every minute): `curl 127.0.0.1:8080/healthz` and `dig @127.0.0.1 yomi.direct SOA`; after 3 consecutive failures it restarts that service. Services stopped on purpose (`systemctl stop`) are left alone, and yomi-connect is not checked during a deploy. Deploys and the watchdog share the lock `/run/yomi-connect-activate.lock`.
 - Changing settings (TMDB key, secondaries, PSL record, backups): edit `deploy/vps.env` and run `deploy/remote-setup.sh` (see [Setup](#setup)).
 - Revoking a key: remove it from `RELEASE_SIGNING_PUBKEYS` or `DEPLOY_PUBKEYS` and run setup again.
@@ -30,10 +30,10 @@ The settings of both machines are in `deploy/vps.env` and `deploy/secondary.env`
 ### Checks
 
 ```sh
-dig +norecurse @46.225.188.65 yomi.direct SOA   # "aa" flag, serial
-dig +norecurse @5.222.26.46 yomi.direct SOA     # the secondary: same serial
+dig +norecurse @ns1.yomi.watch yomi.direct SOA  # "aa" flag, serial
+dig +norecurse @ns2.yomi.watch yomi.direct SOA  # the secondary: same serial
 dig +trace yomi.direct NS                       # delegation from .direct
-ssh <admin>@46.225.188.65 'sudo systemctl status yomi-connect pdns caddy; sudo ufw status; sudo fail2ban-client status sshd; systemctl list-timers "yomi-connect-*"'
+ssh <admin>@connect.yomi.watch 'sudo systemctl status yomi-connect pdns caddy; sudo ufw status; sudo fail2ban-client status sshd; systemctl list-timers "yomi-connect-*"'
 ```
 
 Then pair a TV from yomi-server with the "Automatic" address option.
@@ -60,7 +60,7 @@ sudo systemd-run --pipe --wait --quiet -p User=yomi-connect -p UMask=0077 -p Env
 ### Backups
 
 - Daily around 03:30: `sqlite3 .backup` of `/var/lib/yomi-connect/yomi-connect.db` and `/var/lib/powerdns/pdns.sqlite3`, checked with `PRAGMA integrity_check`, gzipped and encrypted with age (`/var/backups/yomi-connect/<YYYY-MM-DD>/<name>.sqlite3.gz.age`, recipients in `/etc/yomi-connect/backup-recipients`), 14 days kept. The private key is `~/yomi-backup.agekey` on the Mac and never goes to the VPS. The PowerDNS backup contains the TSIG secret.
-- Off-site: the backups are on the same disk, so pull them: `rsync -a --rsync-path='sudo rsync' <admin>@46.225.188.65:/var/backups/yomi-connect/ ./yomi-backups/`. Keep more than 14 days off-site, so that a compromise noticed late still leaves clean backups. (Better, if this is ever automated: a `backup-pull` user with `restrict,command="rrsync -ro /var/backups/yomi-connect"`, so the puller needs no sudo.)
+- Off-site: the backups are on the same disk, so pull them: `rsync -a --rsync-path='sudo rsync' <admin>@connect.yomi.watch:/var/backups/yomi-connect/ ./yomi-backups/`. Keep more than 14 days off-site, so that a compromise noticed late still leaves clean backups. (Better, if this is ever automated: a `backup-pull` user with `restrict,command="rrsync -ro /var/backups/yomi-connect"`, so the puller needs no sudo.)
 - Restore: stop the service (`yomi-connect` or `pdns`), remove stale `-wal` and `-shm` files next to the database, `age -d -i ~/yomi-backup.agekey <file>.age | gunzip -c > <db>` on the Mac and copy it over, `chown` it to `yomi-connect` or `pdns`, start the service.
 
 ## Releases and deploys
@@ -76,10 +76,10 @@ Publishing a GitHub release (tag `v1.2.3`; the format `v?MAJOR.MINOR.PATCH[-suff
 Manual deploy from the Mac (emergencies; runs vet and tests, builds, signs with your own release key and uses the same activate command):
 
 ```sh
-deploy/deploy.sh --host 46.225.188.65 [--version v1.2.3] [--force-dirty] [--skip-tests]
+deploy/deploy.sh --host connect.yomi.watch [--version v1.2.3] [--force-dirty] [--skip-tests]
 ```
 
-It uses `~/.ssh/yomi-connect-release` to sign, `~/.ssh/yomi-connect-manual-deploy` to log in and `~/.ssh/yomi-connect-known_hosts` for the host key (never accepted on first use); `--signing-key`, `--identity`, `--known-hosts` (or `YOMI_SIGNING_KEY`, `YOMI_DEPLOY_IDENTITY`, `YOMI_KNOWN_HOSTS`) override them, and with a `.pub` file as signing key the key comes from ssh-agent. The working tree must be clean unless `--force-dirty` (the version then ends in `.dirty`).
+It uses `~/.ssh/yomi-connect-release` to sign, `~/.ssh/yomi-connect-manual-deploy` to log in and `~/.ssh/yomi-connect-known_hosts` for the host key (never accepted on first use; it must list the key under the name you pass to `--host`); `--signing-key`, `--identity`, `--known-hosts` (or `YOMI_SIGNING_KEY`, `YOMI_DEPLOY_IDENTITY`, `YOMI_KNOWN_HOSTS`) override them, and with a `.pub` file as signing key the key comes from ssh-agent. The working tree must be clean unless `--force-dirty` (the version then ends in `.dirty`).
 
 Rollback, on the VPS: `sudo yomi-connect-activate --list` and `sudo yomi-connect-activate --switch v1.2.2`.
 

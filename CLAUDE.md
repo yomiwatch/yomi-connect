@@ -34,3 +34,12 @@ current while working:
 - **Update, don't stack:** a later change to something still under `[Unreleased]` edits that
   entry; a fix of something new in this release is not a separate bug fix.
 - Never edit the section of a released version; the release workflow rolls `[Unreleased]`.
+
+## No server addresses in the docs
+
+This repository is public. Never put the IP address of a server (ours or a user's) or the admin
+user's name in a tracked file: name a machine by its host name (`connect.yomi.watch`,
+`ns1.yomi.watch`) and the user as `<admin>`; examples use the documentation ranges (`203.0.113.0/24`,
+`198.51.100.0/24`, `2001:db8::/32`). The real values live only in `deploy/vps.env` and
+`deploy/secondary.env` (ignored by git). `scripts/check-docs.sh` checks the documents (CI runs it;
+on your Mac it also knows the values from those files): run it before you commit a doc change.
