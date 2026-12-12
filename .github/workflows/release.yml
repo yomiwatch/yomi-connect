@@ -237,10 +237,11 @@ jobs:
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
-          if [ -z "$VPS_HOST" ] || [ -z "$VPS_SSH_KEY" ] || [ -z "$VPS_KNOWN_HOSTS" ]; then
-            echo "::error::set the VPS_HOST variable and the VPS_SSH_KEY and VPS_KNOWN_HOSTS secrets of the production environment"
-            exit 1
-          fi
+          missing=0
+          [ -n "$VPS_HOST" ] || { echo "::error::VPS_HOST is empty: set it as a variable (Actions > Variables, not Secrets) of the repository or the production environment"; missing=1; }
+          [ -n "$VPS_SSH_KEY" ] || { echo "::error::VPS_SSH_KEY is empty: set it as an Actions secret of the production environment"; missing=1; }
+          [ -n "$VPS_KNOWN_HOSTS" ] || { echo "::error::VPS_KNOWN_HOSTS is empty: set it as an Actions secret of the production environment"; missing=1; }
+          [ "$missing" = 0 ] || exit 1
           cd dist
           sha256sum -c "$ASSET.sha256"
           sha=$(cut -d' ' -f1 "$ASSET.sha256")

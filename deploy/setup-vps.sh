@@ -1364,7 +1364,7 @@ EOF
 
 3. GitHub (repository Settings). Restrict both environments to tags v*
    (Deployment branches and tags) and add required reviewers:
-    Environment "production":
+    Environment "production", Secrets (not Variables):
       VPS_SSH_KEY         contents of the PRIVATE CI deploy key (~/.ssh/yomi-connect-deploy)
       VPS_KNOWN_HOSTS     these lines:
 EOF
@@ -1372,9 +1372,9 @@ EOF
 	cat <<EOF
     Environment "release-signing" (a different environment, so a leaked
     deploy key alone cannot get a binary accepted):
-      RELEASE_SIGNING_KEY contents of the PRIVATE CI signing key
+      RELEASE_SIGNING_KEY (secret) contents of the PRIVATE CI signing key
                           (~/.ssh/yomi-connect-release-ci; its .pub is in RELEASE_SIGNING_PUBKEYS)
-    Variables (Actions -> Variables):
+    Variables (Actions -> Variables, NOT Secrets: vars.* cannot read a secret):
       VPS_HOST            $VPS_IPV4
       VPS_ARCH            $arch
 EOF
