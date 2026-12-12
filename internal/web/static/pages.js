@@ -39,10 +39,32 @@ function renderServers(list, target) {
     const name = document.createElement("span");
     name.className = "server-name";
     name.textContent = row.name;
-    const host = document.createElement("span");
-    host.className = "server-host";
-    host.textContent = row.detail;
-    a.append(name, host);
+    a.append(name);
+    // The address and the "last used" label side by side, without a
+    // separator glyph; a hidden comma keeps them apart for screen readers.
+    if (row.host || row.label) {
+      const detail = document.createElement("span");
+      detail.className = "server-detail";
+      if (row.host) {
+        const host = document.createElement("span");
+        host.className = "server-host";
+        host.textContent = row.host;
+        detail.append(host);
+      }
+      if (row.label) {
+        if (row.host) {
+          const comma = document.createElement("span");
+          comma.className = "sr-only";
+          comma.textContent = ", ";
+          detail.append(comma);
+        }
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = row.label;
+        detail.append(badge);
+      }
+      a.append(detail);
+    }
     li.append(a);
     ul.append(li);
   });

@@ -97,13 +97,14 @@ function hostOf(url) {
 
 /**
  * The texts of a remembered-server row (C11): the name (the address when
- * there is none) and below it the address, followed by " · last used" on
- * the first row only (the list is most recent first).
+ * there is none), below it the address when there is a name, and on the
+ * first row only (the list is most recent first) the "last used" label.
  */
 export function serverRow(s, index, lastUsedLabel) {
   const host = hostOf(s.url);
-  const parts = [];
-  if (s.name) parts.push(host);
-  if (index === 0 && lastUsedLabel) parts.push(lastUsedLabel);
-  return { name: s.name || host, detail: parts.join(" · ") };
+  return {
+    name: s.name || host,
+    host: s.name ? host : "",
+    label: index === 0 ? lastUsedLabel || "" : "",
+  };
 }

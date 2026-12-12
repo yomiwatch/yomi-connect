@@ -98,11 +98,11 @@ test("only the first row says last used, after its address (C11)", () => {
   const a = { url: "https://a.example:8098", name: "Home", lastUsed: 5 };
   const b = { url: "https://b.example", name: "Grandma", lastUsed: 4 };
   const c = { url: "https://c.example", name: "", lastUsed: 3 };
-  assert.deepEqual(serverRow(a, 0, "last used"), { name: "Home", detail: "a.example:8098 · last used" });
-  assert.deepEqual(serverRow(b, 1, "last used"), { name: "Grandma", detail: "b.example" });
-  assert.deepEqual(serverRow(c, 2, "last used"), { name: "c.example", detail: "" });
-  assert.deepEqual(serverRow(c, 0, "last used"), { name: "c.example", detail: "last used" });
-  assert.deepEqual(serverRow(a, 0, ""), { name: "Home", detail: "a.example:8098" });
+  assert.deepEqual(serverRow(a, 0, "last used"), { name: "Home", host: "a.example:8098", label: "last used" });
+  assert.deepEqual(serverRow(b, 1, "last used"), { name: "Grandma", host: "b.example", label: "" });
+  assert.deepEqual(serverRow(c, 2, "last used"), { name: "c.example", host: "", label: "" });
+  assert.deepEqual(serverRow(c, 0, "last used"), { name: "c.example", host: "", label: "last used" });
+  assert.deepEqual(serverRow(a, 0, ""), { name: "Home", host: "a.example:8098", label: "" });
 });
 
 test("isKnown matches the exact origin only", () => {

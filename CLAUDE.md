@@ -58,3 +58,18 @@ screen, new or changed behavior a user can notice.
 - **Not released yet** (still under `[Unreleased]`): commit on `main` of the docs only; it goes
   live with the release.
 - Not needed for internal changes (tests, refactoring, CI, tooling, developer docs).
+
+## Separators in UI text
+
+The middle dot "·" no longer glues texts together; the same rules hold in yomi-server (web app,
+admin), yomi-tv and yomi-ios.
+
+- **Season and episode code:** the only place for the dot: `S4 · E7`. What comes with it (time
+  left, a title, "New") follows the rules below, never `S4 · E7 · …`.
+- **Facts side by side** (an address and when it was used): separate parts with space, no glyph.
+  The lead part in the normal text colour, the rest dimmed; a hidden ", " between parts for screen
+  readers (`.sr-only` in `internal/web/static/yomi.css`).
+- **Flags** ("Last used"): a label, `.badge`. New is filled in the accent colour, the others are
+  outlined.
+- **Notes are sentences** with normal punctuation: "Link created. It works once, until …".
+- **No separators in translation strings:** each part is its own string; the layout joins them.
